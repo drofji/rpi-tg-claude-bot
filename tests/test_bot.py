@@ -108,6 +108,7 @@ class BotCase(unittest.TestCase):
     def message(self, text=None, sender=USER, chat="private", **extra):
         if text is not None:
             extra["text"] = text
+        extra.setdefault("date", int(time.time()))    # Telegram always sends it
         self.tg.push(message={"from": {"id": sender}, "chat": {"id": sender, "type": chat}, **extra})
 
     def press(self, data, sender=USER, text="menu", message_id=7):
@@ -159,7 +160,7 @@ class TaskTests(BotCase):
     def test_answer_arguments_environment_and_busy(self):
         self.start()
         self.press("p:" + __import__("hashlib").sha1(b"demo").hexdigest()[:12])
-        self.said("is active")
+        self.said("No sessions yet")
         self.message("hello there")
         self.said("answer to hello there")
         self.said("demo · hello there")
@@ -263,6 +264,7 @@ class RestartTests(BotCase):
         (self.tmp / "state" / "state.json").write_text("{ broken")
         self.start()
         self.said("state file was damaged")
+        self.wait((self.tmp / "state" / "state.json").exists, "state written again")
         self.assertIn(SID, self.state()["sessions"])
         self.assertTrue(list((self.tmp / "state").glob("state.json.damaged-*")))
 
@@ -272,7 +274,7 @@ class NetworkTests(BotCase):
         self.tg.faults["sendMessage"] = ["429", "502", "drop"]
         self.start(old_state())
         self.message("/status")
-        self.said("Version: 0.3.0")
+        self.said("Version: 0.4.0")
         self.assertNotIn(TOKEN, (self.tmp / "bot.log").read_text())
 
     def test_undelivered_answer_goes_to_outbox(self):
@@ -578,7 +580,7 @@ class InterfaceTests(FeatureCase):
                          ["mode", "style", "detail"])
         self.message("/help")
         self.assertLessEqual(len(self.last("How it works")["text"].split("\n")), 12)
-        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.3.0" in t]), 1)
+        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.4.0" in t]), 1)
         keys = [p["reply_markup"] for p in self.tg.of("sendMessage")
                 if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
         self.assertEqual([[b["text"] for b in row] for row in keys][1], ["🎛 Settings", "📊 Usage", "⛔ Stop"])
@@ -586,8 +588,10 @@ class InterfaceTests(FeatureCase):
     def test_state_of_0_1_0(self):
         self.start(old_state(queues={}, uploads={}, running={}, interrupted={}, retry={}, skipped={}, jobs=[]))
         self.message("➕ New session")
-        self.press("p:" + __import__("hashlib").sha1(b"demo").hexdigest()[:12])
-        self.assertIn("new", self.buttons(self.last("is active")))
+        self.said("New session in")    # one project: no question
+        demo = hashlib.sha1(b"demo").hexdigest()[:12]
+        self.press("p:" + demo)
+        self.assertIn(f"np:{demo}", self.buttons(self.last("Tap a session")))
         self.assertEqual(self.state().get("style"), "std")
 
 
@@ -629,18 +633,147 @@ class SessionListTests(BotCase):
         self.assertEqual(first[4:10], [used(n) for n in range(10, 4, -1)])
         second = view("sess:1", "(2/2)")
         self.assertEqual(second[:5], [[demo]] + [used(n) for n in range(4, 0, -1)][:4])
-        opened = view(demo, "is active")
+        opened = view(demo, "Tap a session")
         self.assertIn(used(10), opened)
-        self.assertIn("seen", self.state()["sessions"][sid_of(10)])
 
-    def test_project_button_opens_the_page_of_the_current_session(self):
+    def test_project_page_pages_and_changes_nothing(self):
         (self.tmp / "home/projects/other").mkdir()
-        sessions = {sid_of(n): session("demo", 100 + n) for n in range(1, 9)}
+        sessions = {sid_of(n): session("demo", 100 + n) for n in range(1, 11)}
         sessions[sid_of(20)] = session("other", 20)
-        self.start(old_state(sessions=sessions))
-        self.press("p:" + hashlib.sha1(b"other").hexdigest()[:12])
-        self.said("is active")
+        self.start(old_state(sessions=sessions, current=sid_of(20), project="other"))
+        demo = hashlib.sha1(b"demo").hexdigest()[:12]
+        self.press("p:" + demo)
+        self.said("10 sessions (1/2)")
+        first = rows(self.tg.of("editMessageText")[-1])
+        self.assertEqual(first[0], [f"use:{sid_of(10)}", f"del:{sid_of(10)}"])
+        self.assertEqual(first[8:], [[f"pp:{demo}:1"], [f"np:{demo}"], ["sessions", "projects"]])
+        self.press(f"pp:{demo}:1")
         self.said("(2/2)")
+        self.assertEqual(rows(self.tg.of("editMessageText")[-1])[:3],
+                         [[f"use:{sid_of(2)}", f"del:{sid_of(2)}"], [f"use:{sid_of(1)}", f"del:{sid_of(1)}"],
+                          [f"pp:{demo}:0"]])
+        self.sync()
+        state = self.state()
+        self.assertEqual((state["current"], state["project"]), (sid_of(20), "other"))
+        self.assertEqual(set(state["sessions"]), set(sessions))
+        self.assertNotIn("seen", state["sessions"][sid_of(10)])
+
+
+class ProjectChoiceTests(FeatureCase):
+    def setUp(self):
+        super().setUp()
+        for name in ("alpha", "other", "zulu"):
+            (self.tmp / "home/projects" / name).mkdir()
+
+    def empty(self, **extra):
+        return old_state(sessions={}, current=None, project=None, **extra)
+
+    def np(self, project, pid=None):
+        return f"np:{hashlib.sha1(project.encode()).hexdigest()[:12]}" + (f":{pid}" if pid else "")
+
+    def pid(self):
+        return next(iter(self.wait(lambda: self.state().get("waiting"), "waiting")))
+
+    def prompts(self, count):
+        self.wait(lambda: len(self.claude_calls()) >= count, "claude")
+        time.sleep(0.3)
+        return [c["prompt"] for c in self.claude_calls()]
+
+    def test_picker_order_and_choice(self):
+        sessions = {sid_of(1): session("demo", 10), sid_of(2): session("other", 20)}
+        self.start(old_state(sessions=sessions, current=sid_of(1)))
+        self.message("➕ New")
+        view = self.last("In which project")
+        self.assertEqual(rows(view), [[self.np("other"), self.np("demo")], [self.np("alpha"), self.np("zulu")],
+                                      ["clone"], ["cancel"]])
+        self.assertEqual(view["reply_markup"]["inline_keyboard"][0][1]["text"], "✅ demo")
+        self.press(self.np("zulu"))
+        self.said("What should Claude do?")
+        self.sync()
+        state = self.state()
+        self.assertEqual(state["sessions"][state["current"]]["project"], "zulu")
+        self.assertEqual(state["project"], "zulu")
+        self.press("np:gone")
+        self.said("no longer exists")
+        self.press("projects")
+        view = self.last("Tap a project")
+        self.assertEqual([r[0]["text"] for r in view["reply_markup"]["inline_keyboard"][:4]],
+                         ["✅ zulu (1)", "📁 other (1)", "📁 demo (1)", "📁 alpha (0)"])
+
+    def test_message_is_kept_and_sent_once(self):
+        self.start(self.empty())
+        self.message("first")
+        view = self.last("In which project")
+        pid = self.pid()
+        data = self.buttons(view)
+        self.assertIn(self.np("demo", pid), data)
+        self.assertEqual(data[-1], f"npcancel:{pid}")
+        self.assertLessEqual(max(len(d.encode()) for d in data), 64)
+        self.message("second")
+        self.said("Your 2 messages")
+        self.assertEqual((self.state()["sessions"], self.claude_calls()), ({}, []))
+        self.press(self.np("demo", pid))
+        self.press(self.np("demo", pid))
+        self.said("Already sent or cancelled.")
+        self.said("answer to second")
+        self.assertEqual(self.prompts(2), ["first", "second"])
+        self.assertEqual(len(self.state()["sessions"]), 1)
+        self.assertEqual(self.state()["waiting"], {})
+
+    def test_forgotten_message_is_not_sent_with_a_new_one(self):
+        self.start(self.empty(waiting={"0ld": [{"text": "forgotten", "date": int(time.time()) - 7200}]}))
+        self.message("fresh")
+        self.said("Your message will be sent there")
+        self.sync()
+        waiting = self.state()["waiting"]
+        self.assertEqual([[m["text"] for m in w] for w in waiting.values()], [["forgotten"], ["fresh"]])
+        self.press(self.np("demo", list(waiting)[1]))
+        self.said("answer to fresh")
+        self.assertEqual(self.prompts(1), ["fresh"])
+        self.assertEqual(list(self.state()["waiting"]), ["0ld"])
+
+    def test_file_then_text_keep_order(self):
+        self.tg.files["f1"] = b"data"
+        self.tg.delays["f1"] = 0.5
+        self.start(self.empty())
+        self.message(document={"file_id": "f1", "file_name": "a.txt", "file_size": 4})
+        self.message("read it")
+        self.said("Your 2 messages")
+        self.press(self.np("other", self.pid()))
+        self.said("answer to read it")
+        self.assertIn("Uploaded files: uploads/a.txt", self.claude_calls()[0]["prompt"])
+        self.assertTrue((self.tmp / "home/projects/other/uploads/a.txt").exists())
+
+    def test_cancel_and_missing_project(self):
+        self.start(self.empty())
+        self.message("never mind")
+        pid = self.pid()
+        self.press(self.np("gone", pid))
+        self.said("This project no longer exists.")
+        self.sync()
+        self.assertIn(pid, self.state()["waiting"])
+        self.press(f"npcancel:{pid}")
+        self.said("not sent")
+        self.press(self.np("demo", pid))
+        self.said("Already sent or cancelled.")
+        self.assertEqual((self.state()["waiting"], self.state()["sessions"]), ({}, {}))
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_restart_before_the_choice(self):
+        self.start(self.empty())
+        self.message("/unknown x")
+        pid = self.pid()
+        self.sync()
+        self.restart()
+        self.press(self.np("demo", pid))
+        self.assertEqual(self.prompts(1), ["/unknown x"])
+
+    def test_auto_deleted_session_leads_to_the_picker(self):
+        self.start(old_state(sessions={sid_of(1): session("demo", 1)}, current=sid_of(1), cleanup_since=1))
+        self.wait(lambda: not self.state()["sessions"], "cleanup")
+        self.message("fresh start")
+        self.said("In which project")
+        self.assertEqual((self.state()["sessions"], self.claude_calls()), ({}, []))
 
 
 class CleanupTests(BotCase):

@@ -87,9 +87,16 @@ Prompt style, Work mode, Send later, Scheduled, and under More: Compact, Delete
 session, Clone project, Updates, Usage, Status.
 Settings: Work mode, Prompt style, Progress detail, Auto-delete after 12 h.
 
-Sessions lists the sessions of all projects. The most recently used project
-comes first, its newest session on top. Tap `📁 project` to make a project
-active; `➕ New session` creates a session in the active project.
+The active session determines the active project.
+
+- `➕ New` asks in which project the new session should start (with only one
+  project it starts at once).
+- A message, file or voice message sent while no session is active is kept until
+  you choose the project, then sent there. `Cancel` discards it.
+- `📁 Projects` lists the projects, most recently used first. Tapping one shows
+  its sessions and `➕ New session here`; looking changes nothing.
+- `💬 Sessions` lists the sessions of all projects, grouped by project, the most
+  recently used project first. Tap a session to continue it.
 
 Auto-delete (on by default) removes sessions unused for 12 hours together with
 their history, without a message. Running sessions and sessions with queued or

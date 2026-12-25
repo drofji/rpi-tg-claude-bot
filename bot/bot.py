@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -69,8 +69,8 @@ MODES = {
 }
 COMMANDS = {
     "menu": "Main menu",
-    "projects": "Choose a project",
-    "new": "New session in the current project",
+    "projects": "Projects and their sessions",
+    "new": "New session in a chosen project",
     "sessions": "Show and switch sessions",
     "rename": "Rename the session: /rename Text",
     "history": "History of the current session",
@@ -127,16 +127,19 @@ DETAILS = {"normal": "Normal", "detailed": "Detailed", "compact": "Compact"}
 WINDOWS = {"five_hour": ("5h", "5-hour window"), "seven_day": ("week", "Week (all models)")}
 HELP = """**How it works**
 Just write: your message goes to Claude in the current session.
-📁 Projects: choose a folder. 💬 Sessions: switch. ➕ New: fresh session.
+📁 Projects: see the sessions of a folder. 💬 Sessions: all of them.
+➕ New: fresh session, you choose the project.
 🎛 Settings: work mode, prompt style, progress detail.
 📊 Usage: your 5-hour and weekly limits.
 ⛔ Stop: end the running task. ☰ Menu: everything else.
 /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.3.0**
+WHATS_NEW = """**What's new in 0.4.0**
+➕ New sessions ask for the project.
+📁 Tapping a project shows its sessions.
 💬 Sessions shows all projects, grouped by project.
-🧹 Sessions unused for 12 hours are now deleted together with their history.
+🧹 Sessions unused for 12 hours are deleted together with their history.
 You can switch this off in 🎛 Settings."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
@@ -144,6 +147,8 @@ CONTINUE = "Continue the last task exactly where you left off."
 LATER = {"1h": "in 1 h", "3h": "in 3 h", "8am": "tomorrow 08:00"}
 YEAR = 365 * 86400
 PAGE = 8
+MAX_WAITING = 10    # unanswered project choices that keep their messages
+WAITING_TIME = 3600    # messages this close together share one choice
 CLEANUP_AGE = 12 * 3600    # sessions unused this long are deleted (if switched on)
 CLEANUP_EVERY = 600
 # Messages starting with these carry results and are never overwritten by a menu.
@@ -448,7 +453,7 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("jobs", []), ("queues", {}), ("uploads", {}), ("running", {}),
                     ("interrupted", {}), ("retry", {}), ("skipped", {}),
                     ("usage", {}), ("warned", {}), ("styles", {}), ("style", "std"), ("progress", "normal"),
-                    ("cleanup", True)):
+                    ("cleanup", True), ("waiting", {})):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
@@ -479,6 +484,25 @@ def projects():
 
 def key(name):
     return hashlib.sha1(name.encode()).hexdigest()[:12]
+
+
+def find_project(project_key):
+    return next((n for n in projects() if key(n) == project_key), None)
+
+
+def ordered_projects():
+    """Most recently used first; projects without sessions last, by name."""
+    last = {}
+    with lock:
+        for s in state["sessions"].values():
+            last[s["project"]] = max(last.get(s["project"], 0), s["updated"])
+    return sorted(projects(), key=lambda n: (-last.get(n, 0), n.lower()))
+
+
+def active_project():
+    """The project of the active session, or None."""
+    s = state["sessions"].get(state["current"])
+    return s["project"] if s else None
 
 
 def new_session(project):
@@ -516,10 +540,14 @@ def touch(sid):
 
 
 def open_session():
-    """The current session, marked as in use, or a new one."""
+    """The current session, marked as in use, or a new one in the only project.
+    None if there is no project or the user has to choose one."""
     with lock:
         sid = state["current"]
-        return sid if touch(sid) else new_session(state["project"])
+        if touch(sid):
+            return sid
+        names = projects()
+        return new_session(names[0]) if len(names) == 1 else None
 
 
 def title(sid):
@@ -1540,12 +1568,13 @@ def stop(sid):
 
 def show_menu():
     cur = state["current"]
+    project = active_project()
     refresh_usage()
     with lock:
         tasks = [(sid, time.time() - started_at.get(sid, time.time())) for sid in running]
     lines_ = "".join(f"\n⏳ {label(sid)} ({elapsed(t)})" for sid, t in tasks)
     limits = usage_line()
-    show(f"**Claude Code** {__version__}\nProject: {state['project'] or 'none'}\n"
+    show(f"**Claude Code** {__version__}\nProject: {project or 'none'}\n"
          f"Session: {title(cur)}\nWork mode: {MODES[state['mode']][0]}\n"
          f"Prompt style: {style_name(state['style'])}\n"
          f"Running: {len(tasks) or 'nothing'}{lines_}\n"
@@ -1697,44 +1726,143 @@ def show_steps(rid):
     send(f"🧾 {name}\n" + "\n".join(steps))
 
 
+def project_mark(name):
+    return "✅ " if name == active_project() else "📁 "
+
+
 def show_projects():
-    names = projects()
-    rows = [[(("✅ " if n == state["project"] else "📁 ") + n, f"p:{key(n)}")] for n in names]
-    show("Choose a project. Add more with /clone URL" if names else
-         "No projects yet. Add one with /clone URL", rows or None)
+    names = ordered_projects()
+    rows = [[(f"{project_mark(n)}{shorten(n, 45)} ({len(project_sessions(n))})", f"p:{key(n)}")]
+            for n in names]
+    rows.append([("📥 Clone project", "clone"), ("💬 Sessions", "sessions")])
+    show("Tap a project to see its sessions or start one." if names else
+         "No projects yet. Add one with /clone URL", rows)
 
 
-def show_sessions(page=0, header=""):
-    """All sessions grouped by project; page None shows the current session."""
-    items = grouped_sessions()
-    project = state["project"]
-    if not items and not project:
-        return show_projects()
-    if page is None:
-        page = next((n for n, (sid, _) in enumerate(items) if sid == state["current"]), 0) // PAGE
+def session_row(sid, s):
+    icon = "✅" if sid == state["current"] else "⏳" if sid in running else "💬"
+    updated = time.strftime("%d.%m. %H:%M", time.localtime(s["updated"]))
+    return [(f"{icon} {title(sid)} ({updated})", f"use:{sid}"), ("🗑", f"del:{sid}")]
+
+
+def paginate(items, page, callback):
+    """(items of this page, navigation rows, " (2/3)" or "")."""
     pages = max(1, (len(items) + PAGE - 1) // PAGE)
     page = min(max(page, 0), pages - 1)
+    nav = ([("‹ Newer", f"{callback}:{page - 1}")] if page else []) + \
+          ([("Older ›", f"{callback}:{page + 1}")] if page < pages - 1 else [])
+    count = f" ({page + 1}/{pages})" if pages > 1 else ""
+    return items[page * PAGE:(page + 1) * PAGE], [nav] if nav else [], count
+
+
+def show_sessions(page=0):
+    """All sessions grouped by project."""
+    items = grouped_sessions()
+    if not items and not state["project"]:
+        return show_projects()
+    shown, nav, count = paginate(items, page, "sess")
     rows, group = [], None
-    for sid, s in items[page * PAGE:(page + 1) * PAGE]:
+    for sid, s in shown:
         if s["project"] != group:
             group = s["project"]
             rows.append([(f"📁 {group}", f"p:{key(group)}")])
-        icon = "✅" if sid == state["current"] else "⏳" if sid in running else "💬"
-        updated = time.strftime("%d.%m. %H:%M", time.localtime(s["updated"]))
-        rows.append([(f"{icon} {title(sid)} ({updated})", f"use:{sid}"), ("🗑", f"del:{sid}")])
-    nav = ([("‹ Newer", f"sess:{page - 1}")] if page else []) + \
-          ([("Older ›", f"sess:{page + 1}")] if page < pages - 1 else [])
-    if nav:
-        rows.append(nav)
-    rows.append([("➕ New session", "new")])
-    count = f" ({page + 1}/{pages})" if pages > 1 else ""
-    text = f"{header}Sessions of all projects{count}\n"
-    text += "Tap one to continue it. Rename the current one: /rename Text" if items else "No sessions yet."
-    if project:
-        text += f"\nNew sessions go to **{project}**."
+        rows.append(session_row(sid, s))
+    rows += nav + [[("➕ New session", "new")]]
+    text = f"Sessions of all projects{count}\n"
+    text += ("Tap one to continue it, or a project to see only its sessions. "
+             "Rename the current one: /rename Text") if items else "No sessions yet."
     if state["cleanup"]:
         text += "\nSessions unused for 12 hours are deleted automatically."
     show(text, rows)
+
+
+def show_project(project, page=0):
+    """The sessions of one project. Looking changes nothing."""
+    with lock:
+        items = project_sessions(project)
+    shown, nav, count = paginate(items, page, f"pp:{key(project)}")
+    rows = [session_row(sid, s) for sid, s in shown] + nav
+    rows.append([("➕ New session here", f"np:{key(project)}")])
+    rows.append([("⬅️ All sessions", "sessions"), ("📁 Projects", "projects")])
+    number_of = f"{len(items)} session{'' if len(items) == 1 else 's'}{count}"
+    hint = "Tap a session to continue it." if items else "No sessions yet."
+    show(f"📁 **{project}**\n{number_of}\n{hint}", rows)
+
+
+# ---------------------------------------------------------------- New sessions
+
+def ask_project(pid=None, note=""):
+    """Let the user choose where a new session starts; pid names kept messages."""
+    suffix = f":{pid}" if pid else ""
+    buttons = [(project_mark(n) + n, f"np:{key(n)}{suffix}") for n in ordered_projects()]
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows += [[("📥 Clone project", "clone")], [("Cancel", f"npcancel:{pid}" if pid else "cancel")]]
+    text = note + "In which project should the new session start?"
+    if pid:
+        count = len(state["waiting"].get(pid, []))
+        what = "Your message" if count == 1 else f"Your {count} messages"
+        text += f"\n📨 {what} will be sent there."
+    show(text, rows)
+
+
+def new_in_project(project):
+    new_session(project)
+    show(f"➕ New session in **{project}**. What should Claude do?")
+
+
+def choose_new():
+    names = projects()
+    if not names:
+        show_projects()
+    elif len(names) == 1:
+        new_in_project(names[0])
+    else:
+        ask_project()
+
+
+def hold_message(msg):
+    """Keep a message until the user has chosen a project for it."""
+    with lock:
+        waiting = state["waiting"]
+        pid = next(reversed(waiting), None)
+        # An old, forgotten message must not be sent along with a new one.
+        if not pid or time.time() - waiting[pid][-1].get("date", 0) > WAITING_TIME:
+            pid = uuid.uuid4().hex[:8]
+        waiting.setdefault(pid, []).append(msg)
+        for old in list(waiting)[:-MAX_WAITING]:
+            del waiting[old]
+        save()
+    ask_project(pid)
+
+
+def send_waiting(project, pid):
+    """Start a session in the chosen project and deliver the kept messages."""
+    with lock:
+        messages = state["waiting"].get(pid)
+        if messages and project:
+            del state["waiting"][pid]
+            sid = new_session(project)    # saves both changes at once
+    if not messages:
+        return send("Already sent or cancelled.")
+    if not project:
+        return ask_project(pid, "This project no longer exists.\n")
+    show(f"➕ New session in **{project}**.")
+    for msg in messages:
+        try:
+            deliver_message(msg, sid)
+        except Exception as e:    # the others must still arrive
+            log("delivery failed:", repr(e))
+            send(f"⚠️ A message could not be delivered: {redact(e)}")
+
+
+def drop_waiting(pid):
+    with lock:
+        messages = state["waiting"].pop(pid, None)
+        save()
+    if not messages:
+        return send("Already sent or cancelled.")
+    show("Cancelled. " + ("The message was" if len(messages) == 1 else f"{len(messages)} messages were")
+         + " not sent.")
 
 
 def show_history(sid):
@@ -1778,7 +1906,7 @@ def forget(sid):
 def delete(sid):
     if sid in running or sid in lanes:
         return send("This session is working. Stop it first with /stop.")
-    name = label(sid)
+    name, project = label(sid), state["sessions"][sid]["project"]
     remove_transcript(sid)
     with lock:
         forget(sid)
@@ -1786,7 +1914,8 @@ def delete(sid):
             rest = project_sessions(state["project"])
             state["current"] = rest[0][0] if rest else None
         save()
-    show(f"🗑 Deleted: {name}\nCurrent: {label(state['current']) if state['current'] else 'no session'}")
+    show(f"🗑 Deleted: {name}\nCurrent: {label(state['current']) if state['current'] else 'no session'}",
+         [[(f"📁 {project}", f"p:{key(project)}"), ("💬 Sessions", "sessions")]])
 
 
 def expired(sid):
@@ -1880,15 +2009,15 @@ def commit_line():
 def show_status():
     refresh_usage()
     tasks = [label(s) for s in list(running)]
-    branch = "-"
-    if state["project"]:
+    branch, project = "-", active_project()
+    if project:
         try:
-            r = subprocess.run(["git", "-C", str(PROJECTS / state["project"]), "status", "-sb"],
+            r = subprocess.run(["git", "-C", str(PROJECTS / project), "status", "-sb"],
                                capture_output=True, text=True, errors="replace", timeout=20, env=child_env())
             branch = "\n".join(r.stdout.splitlines()[:15]) or "not a git repository"
         except (OSError, subprocess.SubprocessError) as e:
             log("git status failed:", repr(e))
-    show(f"Version: {__version__}\nProject: {state['project'] or 'none'}\n"
+    show(f"Version: {__version__}\nProject: {project or 'none'}\n"
          f"Session: {label(state['current']) if state['current'] else 'none'}\n"
          f"Mode: {MODES[state['mode']][0]}\n"
          f"Prompt style: {style_name(state['style'])}\n"
@@ -2041,7 +2170,7 @@ def action(name, arg=""):
     if name in ("use", "del", "delyes", "export") and arg not in state["sessions"]:
         return send("This session no longer exists.")
     if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not cur:
-        return send("No active session. Choose a project first with /projects.")
+        return send("No active session. Use ➕ New or 💬 Sessions.")
     if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not touch(cur):
         return send("This session no longer exists.")
     if name in ("start", "menu"):
@@ -2070,23 +2199,25 @@ def action(name, arg=""):
         show_more()
     elif name == "projects":
         show_projects()
-    elif name == "p":
-        project = next((n for n in projects() if key(n) == arg), None)
+    elif name in ("p", "pp"):
+        project_key, _, page = arg.partition(":")
+        project = find_project(project_key)
         if not project:
             return send("This project no longer exists.")
-        with lock:
-            rest = project_sessions(project)
-            state["project"], state["current"] = project, rest[0][0] if rest else None
-            if rest:
-                touch(rest[0][0])
-            else:
-                new_session(project)
-        show_sessions(None, header=f"📁 **{project}** is active.\n")
+        show_project(project, int(page) if page.isdigit() else 0)
     elif name == "new":
-        if not state["project"]:
-            return show_projects()
-        new_session(state["project"])
-        show(f"➕ New session in **{state['project']}**. What should Claude do?")
+        choose_new()
+    elif name == "np":
+        project_key, _, pid = arg.partition(":")
+        project = find_project(project_key)
+        if pid:
+            send_waiting(project, pid)
+        elif project:
+            new_in_project(project)
+        else:
+            send("This project no longer exists.")
+    elif name == "npcancel":
+        drop_waiting(arg)
     elif name == "sessions":
         show_sessions()
     elif name == "sess" and arg.isdigit():
@@ -2105,7 +2236,9 @@ def action(name, arg=""):
                 return send("This session no longer exists.")
             state["current"], state["project"] = arg, state["sessions"][arg]["project"]
             save()
-        show(f"↪️ Active: **{label(arg)}**", [[("📜 History", "history")]])
+        project = state["sessions"][arg]["project"]
+        show(f"↪️ Active: **{label(arg)}**",
+             [[("📜 History", "history"), (f"➕ New in {project}", f"np:{key(project)}")]])
     elif name == "history":
         show_history(cur)
     elif name == "export":
@@ -2189,6 +2322,41 @@ def welcome():
         send(WHATS_NEW)
 
 
+def is_media(msg):
+    return any(msg.get(k) for k in ("document", "photo", "video", "audio", "voice", "animation"))
+
+
+def deliver_message(msg, sid):
+    """Hand a text, file or voice message to a session, keeping their order."""
+    if is_media(msg):
+        if msg.get("voice"):
+            send("🎙 Transcribing …")
+            return in_lane(sid, lambda: receive_voice(msg, sid))
+        return in_lane(sid, lambda: receive_file(msg, sid))
+    text = msg["text"].strip()
+
+    def deliver():
+        if not take_later(sid, text):
+            submit(sid, text if text.startswith("/") else styled(with_uploads(sid, text)))
+    with lock:
+        behind = sid in lanes    # a file or voice message of this session comes first
+    if behind:
+        in_lane(sid, deliver)
+    else:
+        deliver()
+
+
+def route(msg):
+    """Deliver to the active session, or ask where the new one should start."""
+    sid = open_session()
+    if sid:
+        deliver_message(msg, sid)
+    elif projects():
+        hold_message(msg)
+    else:
+        show_projects()
+
+
 def handle(update):
     global last_ignored
     view.edit = view.source = None
@@ -2212,16 +2380,10 @@ def handle(update):
         action(name, arg)
         return
     welcome()
-    if any(msg.get(k) for k in ("document", "photo", "video", "audio", "voice", "animation")):
+    if is_media(msg):
         if state.pop("input", None):
             save()
-        if not state["project"]:
-            return show_projects()
-        sid = open_session()
-        if msg.get("voice"):
-            send("🎙 Transcribing …")
-            return in_lane(sid, lambda: receive_voice(msg, sid))
-        return in_lane(sid, lambda: receive_file(msg, sid))
+        return route(msg)
     text = (msg.get("text") or "").strip()
     if not text:
         return send("I only understand text and files.")
@@ -2239,19 +2401,7 @@ def handle(update):
     elif take_input(text):
         return
     # Everything else, including other slash commands, goes to Claude Code.
-    if not state["project"]:
-        return show_projects()
-    sid = open_session()
-
-    def deliver():
-        if not take_later(sid, text):
-            submit(sid, text if text.startswith("/") else styled(with_uploads(sid, text)))
-    with lock:
-        behind = sid in lanes    # a file or voice message of this session comes first
-    if behind:
-        in_lane(sid, deliver)
-    else:
-        deliver()
+    route(msg)
 
 
 # ---------------------------------------------------------------- Start

@@ -17,7 +17,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
   `usage`, `warned`, `styles`, `style`, `progress`, `input`, `whatsnew`,
   `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
-  counts as unused since before this time). A session may have `seen`, its last
+  counts as unused since before this time), `waiting` (messages sent without an
+  active session, kept until a project is chosen: id to Telegram messages, the
+  newest 10). A session may have `seen`, its last
   use, which does not affect the order.
 - `outbox.json`: messages that could not be delivered, sent again later.
 
@@ -28,6 +30,9 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
+- The active session determines the active project. Looking at a project changes
+  nothing. A new session is always created in a chosen project; with only one
+  project folder it is chosen without asking.
 - Every 10 minutes, if switched on, sessions unused for 12 hours are deleted
   with their transcript. Sessions that are running or have queued or scheduled
   messages are kept.
