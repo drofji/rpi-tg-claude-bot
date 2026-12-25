@@ -21,11 +21,12 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
   counts as unused since before this time), `waiting` (messages sent without an
   active session, kept until a project is chosen: id to Telegram messages, the
-  newest 10), `config` (`common`: `values`, `rules`; `projects`: name to
-  `values`, `rules`, `off` = switched off common rule ids, `tips`; `mode`,
+  newest 10), `config` (`common`: `values`, `rules`, `instructions`;
+  `projects`: name to `values`, `rules`, `instructions`, `off` = switched off
+  common rule ids, `tips`; `mode`,
   `style` and `cleanup` keep their common value in the top-level keys). A session
   may have `seen`, its last use, which does not affect the order, and `rules`,
-  the hash of the Git rules Claude last received.
+  the hash of the Git and work rules Claude last received.
 - `outbox.json`: messages that could not be delivered, sent again later.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
@@ -53,10 +54,15 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   prompt cache. `visible()` removes it wherever a prompt is shown.
 - Command rules reach Claude as `permissions` in `--settings`. Rules with hours
   and deny rules for Bash are also checked by a `PreToolUse` hook,
-  `bot.py --hook <base64 JSON>`, which reads no environment and no state.
-- Git settings are appended to the user message as a `<git-rules>` block, only
-  when the session has not got them yet (again after compaction); `visible()`
-  removes it.
+  `bot.py --hook <base64 JSON>`, which reads no environment and no state. The
+  JSON is a list of rules, or `{"rules": […], "agents": {…}}`; for `Agent` calls
+  the hook then fills a missing model or effort (`updatedInput`) and refuses
+  calls made inside a subagent. It runs before every matching tool, so only
+  the few modules it needs are imported before it exits.
+- Git settings (`<git-rules>`, projects with Git) and work settings
+  (`<work-rules>`, all projects) are appended to the user message only when the
+  session has not got them yet (one hash for both; again after compaction);
+  `visible()` removes them.
 - Claude is run with stream-json input and `--permission-prompt-tool stdio`.
   Its `control_request` lines (permissions, `AskUserQuestion`, `ExitPlanMode`)
   become messages; a thread per process writes to stdin. Open requests live in

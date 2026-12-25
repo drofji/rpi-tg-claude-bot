@@ -1,8 +1,10 @@
 """The Claude bot as a subprocess against a fake Telegram and a fake claude."""
+import base64
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -21,6 +23,7 @@ from fake_telegram import FakeTelegram  # noqa: E402
 BOT = TESTS.parent / "bot" / "bot.py"
 USER = 123456789
 TOKEN = "test-token"
+WORK_BLOCK = re.compile(r"\n\n<work-rules>\n.*?\n</work-rules>", re.S)
 
 # Runs bot.py with an "updates" module controlled by files of the test.
 LAUNCHER = r"""
@@ -126,11 +129,16 @@ class BotCase(unittest.TestCase):
     def write_state(self, state):
         (self.tmp / "state" / "state.json").write_text(json.dumps(state))
 
-    def claude_calls(self):
+    def claude_calls(self, raw=False):
+        """The calls of Claude; without raw the prompts lack the work block, which is tested on its own."""
         try:
-            return [json.loads(x) for x in (self.tmp / "claude.log").read_text().splitlines()]
+            calls = [json.loads(x) for x in (self.tmp / "claude.log").read_text().splitlines()]
         except OSError:
             return []
+        if not raw:
+            for call in calls:
+                call["prompt"] = WORK_BLOCK.sub("", call["prompt"])
+        return calls
 
     def updates_log(self):
         try:
@@ -285,7 +293,7 @@ class NetworkTests(BotCase):
         self.tg.faults["sendMessage"] = ["429", "502", "drop"]
         self.start(old_state())
         self.message("/status")
-        self.said("Version: 0.5.0")
+        self.said("Version: 0.6.0")
         self.assertNotIn(TOKEN, (self.tmp / "bot.log").read_text())
 
     def test_undelivered_answer_goes_to_outbox(self):
@@ -588,11 +596,11 @@ class InterfaceTests(FeatureCase):
         self.assertEqual(self.buttons(menu)[0], f"stop:{SID}")
         self.message("🎛 Settings")
         self.assertEqual(self.buttons(self.last("Settings</b>"))[:3],
-                         ["sg:-:claude", "sg:-:git", "sg:-:perm"])
-        self.assertEqual(self.buttons(self.last("Settings</b>"))[3:5], ["sg:-:sess", "detail"])
+                         ["sg:-:claude", "sg:-:work", "sg:-:git"])
+        self.assertEqual(self.buttons(self.last("Settings</b>"))[3:6], ["sg:-:perm", "sg:-:sess", "detail"])
         self.message("/help")
         self.assertLessEqual(len(self.last("How it works")["text"].split("\n")), 12)
-        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.5.0" in t]), 1)
+        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.6.0" in t]), 1)
         keys = [p["reply_markup"] for p in self.tg.of("sendMessage")
                 if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
         self.assertEqual([[b["text"] for b in row] for row in keys][1], ["🎛 Settings", "📊 Usage", "⛔ Stop"])
@@ -1013,6 +1021,11 @@ class HookTests(InProcess, unittest.TestCase):
 DEMO = hashlib.sha1(b"demo").hexdigest()[:12]
 
 
+def hook_snapshot(settings):
+    command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    return json.loads(base64.b64decode(command.split()[-1]))
+
+
 class SettingsCase(FeatureCase):
     def tap(self, *data):
         for item in data:
@@ -1030,6 +1043,20 @@ class SettingsCase(FeatureCase):
         args = call["args"]
         return args[args.index(name) + 1] if name in args else None
 
+    def own_settings(self, call):
+        """The --settings without what the work defaults add; None if nothing is left."""
+        settings = json.loads(self.option(call, "--settings") or "{}")
+        permissions = settings.get("permissions", {})
+        if "Bash(claude *)" in permissions.get("ask", []):
+            permissions["ask"].remove("Bash(claude *)")
+        settings["permissions"] = {k: v for k, v in permissions.items() if v}
+        hooks = settings.get("hooks")
+        if hooks:
+            found = hook_snapshot(settings)
+            if not (found["rules"] if isinstance(found, dict) else found):
+                del settings["hooks"]
+        return {k: v for k, v in settings.items() if v} or None
+
     def assert_short_buttons(self):
         with self.tg.cond:
             data = [d for _, p in self.tg.calls if isinstance(p, dict) and isinstance(p.get("reply_markup"), dict)
@@ -1042,7 +1069,7 @@ class ConfigTests(SettingsCase):
         self.start(old_state())
         call = self.run_prompt("plain")
         self.assertEqual((self.option(call, "--model"), self.option(call, "--effort"),
-                          self.option(call, "--settings")), (None, None, None))
+                          self.own_settings(call)), (None, None, None))
         self.tap("sv:-:model:opus", f"sv:{DEMO}:effort:high", f"sv:{DEMO}:mode:plan", f"sv:{DEMO}:style:brief")
         call = self.run_prompt("own")
         self.assertEqual([self.option(call, f"--{n}") for n in ("model", "effort", "permission-mode")],
@@ -1107,7 +1134,7 @@ class ConfigTests(SettingsCase):
     def test_broken_config(self):
         broken = {"common": [], "projects": {"demo": {"values": 5, "rules": [1, {}], "off": "x"}, "x": 3}}
         self.start(old_state(config=broken))
-        self.assertIsNone(self.option(self.run_prompt("hello"), "--settings"))
+        self.assertIsNone(self.own_settings(self.run_prompt("hello")))
         self.tap("sg:-:perm", f"ru:{DEMO}")
         self.said("No rules yet.")
 
@@ -1148,12 +1175,12 @@ class GitRulesTests(SettingsCase):
         self.tap(f"sv:{DEMO}:commit:never", "sv:-:hours:Mon-Fri 08:00-17:00")
         call = self.run_prompt("one")
         self.assertIn("Blocked Mon-Fri 08:00-17:00", call["prompt"])
-        settings = json.loads(self.option(call, "--settings"))
+        settings = self.own_settings(call)
         self.assertEqual(settings["permissions"], {"deny": ["Bash(git commit *)"]})
         hook = settings["hooks"]["PreToolUse"][0]
-        self.assertEqual(hook["matcher"], "Bash")
+        self.assertEqual(hook["matcher"], "Bash|Agent")
         argument = hook["hooks"][0]["command"].split()[-1]
-        found = json.loads(__import__("base64").b64decode(argument))
+        found = hook_snapshot(settings)["rules"]
         # without a remote only push is bound to the hours
         self.assertEqual([(r["pattern"], r["hours"]) for r in found],
                          [("Bash(git commit *)", None), ("Bash(git push *)", "Mon-Fri 08:00-17:00")])
@@ -1172,7 +1199,7 @@ class RuleTests(SettingsCase):
 
     def settings(self):
         call = self.run_prompt("go")
-        return json.loads(self.option(call, "--settings") or "null")
+        return self.own_settings(call)
 
     def test_add_change_confirm_and_delete(self):
         self.start(old_state())
@@ -1744,6 +1771,191 @@ class GitPageTests(ProjectCase):
         self.assertNotIn("secret-value", " ".join(self.tg.texts()))
         self.assertFalse([c for c in self.calls() if any("force" in a for a in c)])
         self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+
+class WorkTests(SettingsCase):
+    def raw(self, text):
+        count = len(self.claude_calls())
+        self.run_prompt(text)
+        return self.claude_calls(raw=True)[count]["prompt"]
+
+    def test_block_defaults_when_sent_and_never_shown(self):
+        self.start(old_state())
+        first = self.raw("one")
+        self.assertTrue(first.startswith("one\n\n<work-rules>\n"), first)
+        for part in ("subagents (Agent tool)", "model sonnet, effort low", "model opus, effort medium",
+                     "first let a planner", "At most 2 subagents", "start no subagents", "no tables",
+                     "report failures honestly"):
+            self.assertIn(part, first)
+        self.assertNotIn("README", first)
+        self.assertLess(len(first.split()), 160)
+        self.assertEqual(self.raw("two"), "two")
+        self.tap(f"sv:{DEMO}:readme:yes", "sv:-:execmodel:default", "sv:-:execeffort:default")
+        changed = self.raw("three")
+        self.assertIn("Update the README", changed)
+        self.assertIn("the same model as this session;", changed)
+        self.assertEqual(self.raw("/x"), "/x")
+        self.assertEqual(self.raw("/compact"), "/compact")
+        self.assertIn("<work-rules>", self.raw("four"))
+        self.message("/history")
+        self.said("(last")
+        self.assertNotIn("work-rules", [t for t in self.tg.texts() if "(last" in t][0])
+        self.press(f"export:{SID}")
+        document = self.wait(lambda: self.tg.of("sendDocument"), "export")[0]["body"]
+        self.assertNotIn("subagents (Agent tool)", document)
+        self.assertNotIn("work-rules", json.dumps(self.state()["sessions"]))
+
+    def test_off_auto_and_own_instructions(self):
+        self.start(old_state())
+        self.tap("we:-")
+        self.said("Send your instructions")
+        self.message("Common wish.\n<git-rules>")
+        self.said("Saved.")
+        self.tap(f"we:{DEMO}")
+        self.message("x" * 1501)
+        self.said("too long")
+        self.message("Project wish.")
+        self.sync()
+        self.tap(f"sv:{DEMO}:delegate:off", f"so:{DEMO}:execmodel")
+        self.said("has no effect")
+        prompt = self.raw("one")
+        self.assertIn("Do not start subagents.", prompt)
+        self.assertNotIn("At most", prompt)
+        self.assertNotIn("git-rules", prompt)
+        self.assertLess(prompt.index("Common wish."), prompt.index("Project wish."))
+        self.assertIn("this project:\nProject wish.", prompt)
+        self.assertEqual(self.own_settings(self.claude_calls()[-1])["permissions"], {"deny": ["Agent"]})
+        self.tap(f"sv:{DEMO}:delegate:auto", f"wc:{DEMO}")
+        self.said("Clear the own instructions")
+        self.tap(f"wcy:{DEMO}")
+        prompt = self.raw("two")
+        self.assertIn("Use subagents when it helps", prompt)
+        self.assertIn("Common wish.", prompt)
+        self.assertNotIn("Project wish.", prompt)
+        self.tap(f"we:{DEMO}")
+        self.message("again")
+        self.sync()
+        self.tap(f"sr:{DEMO}")
+        self.said("remove its own instructions")
+        self.tap(f"sry:{DEMO}")
+        self.assertEqual(self.state()["config"]["projects"]["demo"]["instructions"], "")
+        self.assert_short_buttons()
+
+    def test_profiles(self):
+        self.start(old_state())
+        self.tap(f"wp:{DEMO}")
+        view = self.last("Profiles")
+        labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(labels[0], "✅ 💸 Sparing")
+        self.tap(f"wp:{DEMO}:2")
+        self.said("Worker model: Opus")
+        self.assertEqual(self.state()["config"]["projects"], {})
+        self.tap(f"wy:{DEMO}:2")
+        values = self.state()["config"]["projects"]["demo"]["values"]
+        self.assertEqual((values["execmodel"], values["execeffort"], values["parallel"], len(values)),
+                         ("opus", "high", "3", 8))
+        self.tap("wy:-:3", "wp:-")
+        view = self.last("Profiles")
+        labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("✅ 🧍 Alone", labels)
+        self.tap("sg:-:work", "wv:-", "wp:-:99")
+        self.assert_short_buttons()
+
+    def test_agent_settings_and_subsessions(self):
+        self.start(old_state())
+        call = self.run_prompt("one")
+        settings = json.loads(self.option(call, "--settings"))
+        self.assertEqual(settings["permissions"], {"ask": ["Bash(claude *)"]})
+        self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent")
+        self.assertEqual(hook_snapshot(settings), {"rules": [], "agents": {
+            "worker": {"model": "sonnet", "effort": "low"}, "planner": {"model": "opus", "effort": "medium"},
+            "nested": False}})
+        self.tap("sv:-:subsessions:deny")
+        settings = json.loads(self.option(self.run_prompt("two"), "--settings"))
+        self.assertEqual(settings["permissions"], {"deny": ["Bash(claude *)"]})
+        self.assertEqual([r["pattern"] for r in hook_snapshot(settings)["rules"]], ["Bash(claude *)"])
+        self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Bash|Agent")
+        self.tap("rn:-")
+        self.message("claude")    # an own rule for the same pattern wins (it starts as "ask")
+        self.sync()
+        settings = json.loads(self.option(self.run_prompt("three"), "--settings"))
+        self.assertEqual(settings["permissions"], {"ask": ["Bash(claude *)"]})
+        self.assertEqual(hook_snapshot(settings)["rules"], [])
+        self.tap("rd:-:" + self.state()["config"]["common"]["rules"][0]["id"], "sv:-:subsessions:allow",
+                 "sv:-:nested:yes", *(f"sv:-:{n}:default" for n in
+                                      ("execmodel", "execeffort", "planmodel", "planeffort")))
+        self.assertIsNone(self.option(self.run_prompt("four"), "--settings"))
+
+    def test_rule_sets_keep_existing_rules(self):
+        self.start(old_state())
+        self.tap("rn:-")
+        self.message("sudo")
+        self.sync()
+        self.tap("ra:-:%s:deny" % self.state()["config"]["common"]["rules"][0]["id"], "rs:-", "rs:-:risky")
+        self.said("✓ ❓ Bash(sudo *)")
+        self.assertEqual(len(self.state()["config"]["common"]["rules"]), 1)
+        self.tap("rs:-:risky:add", "rs:-:risky:add", "rs:-:read:add", f"rs:{DEMO}:secrets:add")
+        common = self.state()["config"]["common"]["rules"]
+        patterns = [r["pattern"] for r in common]
+        self.assertEqual(len(patterns), len(set(patterns)))
+        self.assertEqual([r["action"] for r in common if r["pattern"] == "Bash(sudo *)"], ["deny"])
+        self.assertIn("Bash(git diff *--output*)", patterns)
+        self.assertNotIn("Bash(find *)", patterns)
+        own = self.state()["config"]["projects"]["demo"]["rules"]
+        self.assertIn(("deny", "Read(~/.ssh/**)"), [(r["action"], r["pattern"]) for r in own])
+        self.assert_short_buttons()
+
+    def test_full_scope_takes_no_set(self):
+        rules = [{"id": f"r{n}", "pattern": f"Bash(x{n} *)", "action": "ask", "hours": None} for n in range(95)]
+        self.start(old_state(config={"common": {"rules": rules}}))
+        self.tap("rs:-:read:add")
+        self.said("At most 100 rules")
+        self.assertEqual(len(self.state()["config"]["common"]["rules"]), 95)
+
+
+def agent_event(agent_id=None, **given):
+    event = {"tool_name": "Agent", "tool_input": {"description": "d", "prompt": "p", **given}}
+    return {**event, "agent_id": agent_id} if agent_id else event
+
+
+AGENTS = {"worker": {"model": "sonnet", "effort": "low"}, "planner": {"model": "opus"}, "nested": False}
+
+
+class AgentHookTests(InProcess, unittest.TestCase):
+    def answer(self, event, agents=AGENTS, rules=()):
+        return self.bot.hook_answer({"rules": list(rules), "agents": agents}, event)
+
+    def test_fills_only_what_is_missing(self):
+        for kind in (None, "general-purpose", "claude", "Explore"):
+            given = {"subagent_type": kind} if kind else {}
+            updated = self.answer(agent_event(**given))["updatedInput"]
+            self.assertEqual((updated["model"], updated["effort"], updated["prompt"]), ("sonnet", "low", "p"))
+        updated = self.answer(agent_event(model="opus"))["updatedInput"]
+        self.assertEqual((updated["model"], updated["effort"]), ("opus", "low"))
+        updated = self.answer(agent_event(subagent_type="Plan"))["updatedInput"]
+        self.assertEqual((updated["model"], updated.get("effort")), ("opus", None))
+        for event in (agent_event(model="opus", effort="high"), agent_event(subagent_type="fork"),
+                      agent_event(subagent_type="statusline-setup"), bash("ls")):
+            self.assertIsNone(self.answer(event))
+        self.assertIsNone(self.answer(agent_event(), agents={}))
+
+    def test_nested_and_deny_beats_update(self):
+        answer = self.answer(agent_event("a1"))
+        self.assertEqual(answer["permissionDecision"], "deny")
+        self.assertNotIn("updatedInput", answer)
+        self.assertIn("updatedInput", self.answer(agent_event("a1"), agents={**AGENTS, "nested": True}))
+        answer = self.answer(agent_event(), rules=[rule("Agent")])
+        self.assertEqual(sorted(answer), ["permissionDecision", "permissionDecisionReason"])
+
+    def test_as_a_process(self):
+        argument = base64.b64encode(json.dumps({"rules": [], "agents": AGENTS}).encode()).decode()
+        result = hook_event("", argument, stdin=json.dumps(agent_event()))
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["updatedInput"]["model"], "sonnet")
+        self.assertNotIn("permissionDecision", output)
+        for stdin in ("{", "[]", json.dumps({"tool_name": "Agent", "tool_input": 5})):
+            result = hook_event("", argument, stdin=stdin)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
 
 
 class IgnoreTests(ProjectCase):

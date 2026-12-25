@@ -2,34 +2,15 @@
 # LANGUAGE RULE: this bot is ALWAYS in English. Every message, button, command description, log line and comment must be written in English, whatever language the user or developer writes in.
 """Telegram front end for the Claude Code CLI. Standard library only."""
 import base64
-import collections
-import datetime
-import fnmatch
-import hashlib
-import html
-import http.client
 import json
-import os
-import queue
 import re
-import select
 import shlex
-import shutil
-import signal
-import stat
-import subprocess
 import sys
-import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
-import uuid
-import zoneinfo
-from pathlib import Path
 
 # ---------------------------------------------------------------- Command rules, also run as a hook
-# Everything up to the hook's exit is pure: no environment, no state.
+# Everything up to the hook's exit is pure: no environment, no state. Only the imports above: the hook
+# runs before every command, the rest is imported after it.
 
 DAYS = "Mon Tue Wed Thu Fri Sat Sun".split()
 PUNCTUATION = ";&|()<>\n`"
@@ -201,14 +182,37 @@ def hook_decision(rules, event, now=None):
     return None
 
 
+def agent_input(agents, given):
+    """The input of an Agent call with the missing model and effort filled in, or None if unchanged."""
+    kind = given.get("subagent_type")
+    role = "planner" if kind == "Plan" else "worker" if kind in (None, "", "general-purpose", "claude",
+                                                                  "Explore") else None
+    wanted = agents.get(role) if role else None
+    missing = {k: v for k, v in (wanted or {}).items() if not given.get(k)}
+    return {**given, **missing} if missing else None
+
+
+def hook_answer(config, event, now=None):
+    """What the hook has to say about a tool call, or None. config: the rules, or {"rules", "agents"}."""
+    rules, agents = (config, None) if isinstance(config, list) else (config.get("rules", []), config.get("agents"))
+    reason = hook_decision(rules, event, now)
+    call = agents and event.get("tool_name") == "Agent"
+    if not reason and call and event.get("agent_id") and not agents.get("nested", True):
+        reason = ("Blocked by a setting in the Telegram bot: subagents must not start subagents. "
+                  "Do this part yourself.")
+    if reason:
+        return {"permissionDecision": "deny", "permissionDecisionReason": reason}
+    given = event.get("tool_input")
+    updated = agent_input(agents, given) if call and isinstance(given, dict) else None
+    return {"updatedInput": updated} if updated else None
+
+
 def hook_main(argument):
-    """PreToolUse hook: print a deny decision or nothing. Never fails."""
+    """PreToolUse hook: print a deny decision, a changed input or nothing. Never fails."""
     try:
-        reason = hook_decision(json.loads(base64.b64decode(argument)), json.load(sys.stdin))
-        if reason:
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": reason}}))
+        answer = hook_answer(json.loads(base64.b64decode(argument)), json.load(sys.stdin))
+        if answer:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", **answer}}))
     except Exception:
         pass
     return 0
@@ -217,11 +221,32 @@ def hook_main(argument):
 if __name__ == "__main__" and sys.argv[1:2] == ["--hook"]:
     sys.exit(hook_main(sys.argv[2] if len(sys.argv) > 2 else ""))
 
+import collections  # noqa: E402
+import datetime  # noqa: E402
+import fnmatch  # noqa: E402
+import hashlib  # noqa: E402
+import html  # noqa: E402
+import http.client  # noqa: E402
+import os  # noqa: E402
+import queue  # noqa: E402
+import select  # noqa: E402
+import shutil  # noqa: E402
+import signal  # noqa: E402
+import stat  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+import uuid  # noqa: E402
+import zoneinfo  # noqa: E402
+from pathlib import Path  # noqa: E402
+
 # realpath: the running release must not change when the "current" symlink moves.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -329,12 +354,28 @@ MODELS = {"default": "Default", "opus": "Opus", "sonnet": "Sonnet", "haiku": "Ha
 EFFORTS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High"}
 WHEN = {"asked": "when I ask", "done": "when work is finished", "never": "never"}
 WORK_HOURS = "Mon-Fri 08:00-17:00"
-GROUPS = {"claude": "🤖 Claude", "git": "🌿 Git", "perm": "🔐 Permissions", "sess": "💬 Sessions"}
+WORKERS = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus", "default": "Like the session"}
+YES_NO = {"yes": "yes", "no": "no"}
+GROUPS = {"claude": "🤖 Claude", "work": "🤝 Work", "git": "🌿 Git", "perm": "🔐 Permissions",
+          "sess": "💬 Sessions"}
 SETTINGS = {    # name: (title, group, {value: label}, default); every one can differ per project
     "mode": ("Work mode", "claude", {k: v[0] for k, v in MODES.items()}, "auto"),
     "style": ("Prompt style", "claude", None, "std"),    # options: built-in and own styles
     "model": ("Model", "claude", MODELS, "default"),
     "effort": ("Effort", "claude", EFFORTS, "default"),
+    "delegate": ("Subagents", "work",
+                 {"sparing": "Delegate the work", "auto": "Claude decides", "off": "None"}, "sparing"),
+    "execmodel": ("Worker model", "work", WORKERS, "sonnet"),
+    "execeffort": ("Worker effort", "work", EFFORTS, "low"),
+    "planmodel": ("Planner model", "work", WORKERS, "opus"),
+    "planeffort": ("Planner effort", "work", EFFORTS, "medium"),
+    "parallel": ("Subagents at once", "work", {n: n for n in "1234"}, "2"),
+    "nested": ("Subagents of subagents", "work", YES_NO, "no"),
+    "planfirst": ("Plan big tasks first", "work", YES_NO, "yes"),
+    "subsessions": ("Claude inside Claude", "work", {"ask": "ask", "allow": "allow", "deny": "deny"}, "ask"),
+    "phone": ("Short answers for the phone", "work", YES_NO, "yes"),
+    "verify": ("Check work before finishing", "work", YES_NO, "yes"),
+    "readme": ("Keep READMEs current", "work", YES_NO, "no"),
     "commit": ("Commit", "git", WHEN, "asked"),
     "push": ("Push", "git", WHEN, "asked"),
     "message": ("Commit messages", "git", {"short": "one short line", "free": "free"}, "short"),
@@ -354,6 +395,34 @@ SUGGESTIONS = (("ask", "rm -rf *"), ("ask", "git push --force *"), ("ask", "git 
                ("ask", "sudo *"), ("deny", "shutdown *"), ("deny", "reboot *"), ("deny", "mkfs*"),
                ("allow", "npm test *"), ("allow", "git status *"), ("allow", "git diff *"))
 MAX_RULES = 100
+MAX_OWN = 1500    # characters of own instructions per scope
+DELEGATION = ("delegate", "execmodel", "execeffort", "planmodel", "planeffort", "parallel", "nested",
+              "planfirst")    # what a profile sets
+PROFILES = tuple((name, {**{n: SETTINGS[n][3] for n in DELEGATION}, **changes}) for name, changes in (
+    ("💸 Sparing", {}),
+    ("⚖️ Balanced", {"delegate": "auto", "execeffort": "medium", "planeffort": "high", "parallel": "3"}),
+    ("🔬 Thorough", {"execmodel": "opus", "execeffort": "high", "planeffort": "high", "parallel": "3"}),
+    ("🧍 Alone", {"delegate": "off"})))
+# Only what can really only read; where an option writes a file, an ask rule covers it.
+RULE_SETS = {    # id: (name, ((action, pattern), ...))
+    "read": ("👀 Read-only without asking",
+             tuple(("allow", p) for p in ("git status *", "git diff *", "git log *", "git show *",
+                                          "git ls-files *", "git rev-parse *", "ls *", "pwd", "wc *", "du *",
+                                          "df *", "stat *", "which *"))
+             + tuple(("ask", f"git {what} *--output*") for what in ("diff", "log", "show"))),
+    "risky": ("🛟 Ask before risky",
+              tuple(("ask", p) for p in (
+                  "rm -r *", "rm -R *", "rm -rf *", "rm -fr *", "rm --recursive *", "git push *--force*",
+                  "git push -f *", "git push * -f *", "git reset --hard *", "git clean *", "sudo *",
+                  "apt install *", "apt remove *", "apt purge *", "apt-get install *", "apt-get remove *",
+                  "apt-get purge *", "dpkg -i *", "snap install *", "npm install -g *", "npm i -g *",
+                  "pip install *--break-system-packages*", "chmod -R *", "chmod * -R *", "dd *", "mkfs*",
+                  "shutdown *", "reboot *", "systemctl *"))),
+    "secrets": ("🔒 Protect secrets",
+                tuple(("deny", f"Read({p})") for p in (
+                    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ecdsa*",
+                    "**/id_ed25519*", "~/.ssh/**"))),
+}
 GIT_SENTENCES = {
     "commit": "- Commit: ", "push": "- Push: ",
     "when": {"asked": "only when the user asks.",
@@ -366,22 +435,23 @@ GIT_SENTENCES = {
                      "do not change the Git identity."},
 }
 RULES_BLOCK = re.compile(r'\n*<git-rules>\n.*?\n</git-rules>\s*$', re.S)
+WORK_BLOCK = re.compile(r'\n*<work-rules>\n.*?\n</work-rules>\s*$', re.S)
 HELP = """**How it works**
 Just write: your message goes to Claude in the current session.
 📁 Projects: sessions, 🌿 Git, ⚙️ own settings, ➕ New project. 💬 Sessions: all of them.
 ➕ New: fresh session, you choose the project.
-🎛 Settings: work mode, prompt style, Git, permissions. 📊 Usage: your limits.
+🎛 Settings: mode, style, subagents, Git, permissions. 📊 Usage: your limits.
 🔐 Claude asks for permission and shows questions with buttons.
 ⛔ Stop: end the running task. ☰ Menu: everything else.
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.5.0**
-🔐 Claude asks for permission and shows questions with buttons.
-⚙️ Settings for each project, 📜 command rules, 🌿 Git rules.
-➕ New project: local, with Git or cloned. 💡 Tips and .gitignore templates.
-Requests without an answer are denied after 1 h (🎛 Settings → 🔐 Permissions).
-From 0.4.0: new sessions ask for the project, 💬 Sessions groups them by project, unused ones are deleted after 12 h (can be switched off)."""
+WHATS_NEW = """**What's new in 0.6.0**
+🤝 Settings → Work: subagents, their models, own instructions, profiles.
+On by default: Claude delegates to subagents and asks before running `claude`.
+📜 Command rules → 💡 Suggestions: ready-made sets.
+From 0.5.0: approvals and questions with buttons, project settings, Git rules.
+From 0.4.0: choose the project of a new session; unused ones go after 12 h."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -759,9 +829,10 @@ def scope_config(found=None):
     def items(name, test):
         value = found.get(name)
         return [x for x in value if test(x)] if isinstance(value, list) else []
-    values = found.get("values")
+    values, extra = found.get("values"), found.get("instructions")
     return {"values": values if isinstance(values, dict) else {}, "rules": items("rules", valid_rule),
-            "off": items("off", lambda x: isinstance(x, str)), "tips": items("tips", lambda x: isinstance(x, str))}
+            "off": items("off", lambda x: isinstance(x, str)), "tips": items("tips", lambda x: isinstance(x, str)),
+            "instructions": extra if isinstance(extra, str) and len(extra) <= MAX_OWN else ""}
 
 
 def clean_config(found):
@@ -901,6 +972,79 @@ def git_rules(project):
     return rules
 
 
+# ---------------------------------------------------------------- Work rules
+
+def subagent(model, effort):
+    """'model sonnet, effort low' for the text to Claude."""
+    text = "the same model as this session" if model == "default" else f"model {model}"
+    return text if effort == "default" else f"{text}, effort {effort}"
+
+
+def work_text(project):
+    """The user's settings for how Claude works."""
+    with lock:
+        value = {n: effective(project, n) for n, s in SETTINGS.items() if s[1] == "work"}
+        own = [("Own instructions of the user", state["config"]["common"]["instructions"]),
+               ("Own instructions of the user for this project",
+                project_config(project)["instructions"] if project else "")]
+    worker = subagent(value["execmodel"], value["execeffort"])
+    planner = subagent(value["planmodel"], value["planeffort"])
+    text = ["<work-rules>", "The user's settings from the Telegram bot. They replace rules about the same topics "
+            "in CLAUDE.md files (except stricter system-wide ones) and earlier work-rules blocks."]
+    delegate = value["delegate"]
+    if delegate == "sparing":
+        text.append("- The user explicitly wants you to work with subagents (Agent tool) to keep this session's "
+                    f"context small: give execution (writing code or texts, search, analysis) to a subagent with "
+                    f"{worker}; planning to one with {planner}; decide, check the results and answer yourself. "
+                    "Give complete, unambiguous orders and ask for a short report. Answer simple questions directly.")
+    elif delegate == "auto":
+        text.append(f"- Use subagents when it helps: for execution with {worker}; for planning with {planner}.")
+    else:
+        text.append("- Do not start subagents.")
+    if delegate != "off":
+        if value["planfirst"] == "yes":
+            text.append("- Big tasks: first let a planner subagent plan, then decide, then have it executed.")
+        text.append(f"- At most {value['parallel']} subagents at once.")
+        if value["nested"] == "no":
+            text.append("- Subagents start no subagents.")
+    for name, line in (("phone", "- The user reads this on a phone in Telegram: keep it short, no tables."),
+                       ("verify", "- Run tests or checks before saying something is done; report failures honestly."),
+                       ("readme", "- Update the README of what you changed.")):
+        if value[name] == "yes":
+            text.append(line)
+    for heading, extra in own:
+        extra = re.sub(r"</?(work|git)-rules>", "", extra).strip()
+        if extra:
+            text.append(f"{heading}:\n{extra}")
+    return "\n\n" + "\n".join(text + ["</work-rules>"])
+
+
+def agent_settings(project):
+    """What the hook enforces for Agent calls; empty if there is nothing to do."""
+    if effective(project, "delegate") == "off":
+        return {}    # the Agent tool is denied altogether
+    found = {}
+    for role, prefix in (("worker", "exec"), ("planner", "plan")):
+        chosen = {k: effective(project, prefix + k) for k in ("model", "effort")}
+        chosen = {k: v for k, v in chosen.items() if v != "default"}
+        if chosen:
+            found[role] = chosen
+    if effective(project, "nested") == "no":
+        found["nested"] = False
+    return found
+
+
+def work_rules(project, rules):
+    """The rules that follow from the work settings; an own rule for the same pattern wins."""
+    found = []
+    if effective(project, "delegate") == "off":
+        found.append({"pattern": "Agent", "action": "deny", "hours": None})
+    action = effective(project, "subsessions")
+    if action != "allow" and not any(r["pattern"] == "Bash(claude *)" for r in rules):
+        found.append({"pattern": "Bash(claude *)", "action": action, "hours": None})
+    return found
+
+
 # ---------------------------------------------------------------- Command rules
 
 def parse_pattern(text):
@@ -935,7 +1079,9 @@ def compile_rules(project):
     """The --settings for a run, or None if there is nothing to enforce."""
     repository = git_rules(project)    # runs git: before taking the lock
     with lock:
-        rules = [dict(r) for r, _ in effective_rules(project)] + repository
+        rules = [dict(r) for r, _ in effective_rules(project)]
+        rules += work_rules(project, rules) + repository
+        agents = agent_settings(project)
     permissions, hook = {}, []
     for rule in rules:
         action, pattern, hours = rule["action"], rule["pattern"], rule.get("hours")
@@ -949,9 +1095,11 @@ def compile_rules(project):
             if item not in hook:
                 hook.append(item)
     settings = {"permissions": permissions} if permissions else {}
-    if hook:
-        matcher = "Bash" if all(r["pattern"].partition("(")[0] == "Bash" for r in hook) else "*"
-        snapshot = base64.b64encode(json.dumps(hook).encode()).decode()
+    if hook or agents:
+        tools = {r["pattern"].partition("(")[0] for r in hook} | ({"Agent"} if agents else set())
+        matcher = "|".join(sorted(tools, reverse=True)) if tools <= {"Bash", "Agent"} else "*"
+        snapshot = {"rules": hook, "agents": agents} if agents else hook
+        snapshot = base64.b64encode(json.dumps(snapshot).encode()).decode()
         command = f"/usr/bin/python3 -I {shlex.quote(os.path.realpath(__file__))} --hook {snapshot}"
         settings["hooks"] = {"PreToolUse": [{"matcher": matcher, "hooks": [
             {"type": "command", "command": command, "timeout": 10}]}]}
@@ -1078,8 +1226,8 @@ def installing():
 # ---------------------------------------------------------------- Prompt styles
 
 def visible(prompt):
-    """A prompt as the user wrote it, without the style and Git blocks."""
-    return BLOCK.sub("", RULES_BLOCK.sub("", prompt))
+    """A prompt as the user wrote it, without the style, Git and work blocks."""
+    return BLOCK.sub("", RULES_BLOCK.sub("", WORK_BLOCK.sub("", prompt)))
 
 
 def style_name(style):
@@ -2147,8 +2295,8 @@ def follow(sid, prompt, s, progress):
     settings = compile_rules(project)
     if settings:
         args += ["--settings", json.dumps(settings)]
-    # Git rules are part of a message, and only sent when this session has not got them yet.
-    block = "" if prompt.startswith("/") else git_text(project)
+    # Git and work rules are part of a message, and only sent when this session has not got them yet.
+    block = "" if prompt.startswith("/") else git_text(project) + work_text(project)
     digest = hashlib.sha1(block.encode()).hexdigest()[:12] if block else None
     if not block or s.get("rules") == digest:
         block = digest = None
@@ -2225,7 +2373,7 @@ def follow(sid, prompt, s, progress):
                         usage_from_event(e.get("rate_limit_info") or {})
                 except Exception as error:
                     log("event not understood:", repr(error))
-                if kind == "assistant" and digest:    # Claude has received the Git rules
+                if kind == "assistant" and digest:    # Claude has received the rules
                     with lock:
                         s["rules"], digest = digest, None
                         save()
@@ -2719,7 +2867,7 @@ def show_project_settings(project):
     config, scope = project_config(project), key(project)
     own = sum(is_own(project, name) for name in SETTINGS)
     rows = [[(title_, f"sg:{scope}:{group}")] for group, title_ in GROUPS.items()]
-    if own or config["rules"] or config["off"]:
+    if own or config["rules"] or config["off"] or config["instructions"]:
         rows.append([("🌐 Reset all to common", f"sr:{scope}")])
     rows.append([("⬅️ Back", f"p:{scope}")])
     show(f"⚙️ **{project}** settings\n🌐 common · 📌 only this project\n"
@@ -2738,12 +2886,18 @@ def show_group(project, group):
             text += f" · 📌 {len(overriding(name))}"
         view_name = name if not project and name in ("mode", "style") else f"so:{scope}:{name}"
         rows.append([(text, view_name)])
+    if group == "work":
+        rows.append([("✏️ Own instructions" + (": set" if project_config(project)["instructions"] else ""),
+                      f"wv:{scope}"), ("⚡ Profiles", f"wp:{scope}")])
     if group == "perm":
         rows.append([(f"📜 Command rules ({len(effective_rules(project))})", f"ru:{scope}")])
     rows.append([("⬅️ Back", f"sg:{scope}" if project else "settings")])
     text = [f"⚙️ **{project}** · {GROUPS[group]}" if project else f"🎛 **{GROUPS[group]}**"]
     if project:
         text.append("🌐 common · 📌 only this project")
+    if group == "work":
+        text.append("Claude gets these with the first message of a session and after changes. "
+                    "Stricter rules of the system still apply.")
     if group == "git":
         text.append("Claude gets these rules in projects with Git. Stricter rules of the system still apply.")
     if group == "perm":
@@ -2773,6 +2927,8 @@ def show_options(project, name):
     text = [f"**{title_}**" + (f" · {project}" if project else "")]
     if name == "mode":
         text += [f"{t}: {why}" for t, why in MODES.values()]
+    if name in DELEGATION[1:] and effective(project, "delegate") == "off":
+        text.append("Subagents are off, so this has no effect.")
     if not project and overriding(name):
         text.append("📌 Own value in: " + ", ".join(overriding(name)))
     show("\n".join(text), rows)
@@ -2791,10 +2947,11 @@ def settings_action(name, arg):
         if name == "sr":
             config = project_config(project)
             count = sum(is_own(project, n) for n in SETTINGS)
+            extra = " and remove its own instructions" if config["instructions"] else ""
             return show(f"Reset {count} settings and {len(config['rules'])} command rules of **{project}** "
-                        "to common?", [[("🌐 Yes, reset", f"sry:{scope}"), ("Cancel", f"sg:{scope}")]])
+                        f"to common{extra}?", [[("🌐 Yes, reset", f"sry:{scope}"), ("Cancel", f"sg:{scope}")]])
         with lock:
-            project_config(project, True).update(values={}, rules=[], off=[])
+            project_config(project, True).update(values={}, rules=[], off=[], instructions="")
             state["cleanup_since"] = time.time()
             save()
         return show_project_settings(project)
@@ -2814,6 +2971,79 @@ def settings_action(name, arg):
     else:
         return send("This option no longer exists.")
     show_group(project, SETTINGS[setting][1])
+
+
+def set_instructions(project, text):
+    with lock:
+        project_config(project, True)["instructions"] = text
+        save()
+
+
+def show_instructions(project, note=""):
+    scope = scope_of(project)
+    own = project_config(project)["instructions"]
+    common = state["config"]["common"]["instructions"]
+    rows = [[("✏️ Edit" if own else "➕ Add", f"we:{scope}")] + ([("🗑 Clear", f"wc:{scope}")] if own else [])]
+    rows.append([("⬅️ Back", f"sg:{scope}:work")])
+    text = [f"{note}✏️ **Own instructions**" + (f" · {project}" if project else ""),
+            "Claude gets the common and the project's text, both."]
+    if project:
+        text.append(f"🌐 Common:\n{common}" if common else "🌐 Common: none")
+        text.append(f"📌 This project:\n{own}" if own else "📌 This project: none")
+    else:
+        text.append(own or "None yet.")
+    show("\n".join(text), rows)
+
+
+def input_instructions(pending, text):
+    found, project = resolve_scope(pending["scope"])
+    if found:
+        set_instructions(project, text)
+        show_instructions(project, "Saved.\n")
+    return True
+
+
+def profile_matches(project, values):
+    if values["delegate"] == "off":
+        return effective(project, "delegate") == "off"
+    return all(effective(project, n) == v for n, v in values.items())
+
+
+def show_profiles(project):
+    scope = scope_of(project)
+    rows = [[(("✅ " if profile_matches(project, values) else "") + name, f"wp:{scope}:{n}")]
+            for n, (name, values) in enumerate(PROFILES)]
+    rows.append([("⬅️ Back", f"sg:{scope}:work")])
+    show("⚡ **Profiles**" + (f" · {project}" if project else "")
+         + "\nOne tap sets how subagents are used. You see the values first.", rows)
+
+
+def work_action(name, arg):
+    scope, _, rest = arg.partition(":")
+    found, project = resolve_scope(scope)
+    if not found:
+        return
+    if name == "wv":
+        show_instructions(project)
+    elif name == "we":
+        ask_input("instructions", cancel=f"wv:{scope}", scope=scope)
+    elif name == "wc":
+        show("Clear the own instructions" + (f" of **{project}**" if project else "") + "?",
+             [[("🗑 Yes, clear", f"wcy:{scope}"), ("Cancel", f"wv:{scope}")]])
+    elif name == "wcy":
+        set_instructions(project, "")
+        show_instructions(project)
+    elif rest.isdigit() and int(rest) < len(PROFILES):
+        title_, values = PROFILES[int(rest)]
+        if name == "wy":
+            for setting, value in values.items():
+                set_value(project, setting, value)
+            return show_group(project, "work")
+        text = [f"**{title_}**" + (f" · {project}" if project else " · all projects")]
+        text += [f"{SETTINGS[n][0]}: {value_label(n, v)}" for n, v in values.items()]
+        show("\n".join(text), [[("✅ Set", f"wy:{scope}:{rest}"), ("Cancel", f"wp:{scope}")]])
+    else:
+        show_profiles(project)
 
 
 def rule_line(rule, mark_):
@@ -2927,8 +3157,37 @@ def show_suggestions(project):
     for n, (action, text) in enumerate(SUGGESTIONS):
         mark_ = "✓ " if parse_pattern(text) in have else ""
         rows.append([(f"{mark_}{ACTIONS[action]} {text}", f"rs:{scope}:{n}")])
+    rows += [[(f"Set: {title_}", f"rs:{scope}:{ident}")] for ident, (title_, _) in RULE_SETS.items()]
     rows.append([("⬅️ Back", f"ru:{scope}")])
-    show("💡 **Suggestions**\nTap one to add it. ✓ is already there.", rows)
+    show("💡 **Suggestions**\nTap one to add it. ✓ is already there. A set shows its rules first.", rows)
+
+
+def missing_rules(project, ident):
+    """The rules of a set whose pattern has no rule yet: existing ones are never replaced."""
+    have = {r["pattern"] for r, _ in effective_rules(project)}
+    found = [(action, parse_pattern(text)) for action, text in RULE_SETS[ident][1]]
+    return [(action, pattern) for action, pattern in found if pattern not in have]
+
+
+def show_rule_set(project, ident):
+    scope = scope_of(project)
+    have = {r["pattern"] for r, _ in effective_rules(project)}
+    lines_ = [f"{'✓ ' if parse_pattern(text) in have else ''}{ACTIONS[action]} {parse_pattern(text)}"
+              for action, text in RULE_SETS[ident][1]]
+    rows = [[("➕ Add all", f"rs:{scope}:{ident}:add")]] if missing_rules(project, ident) else []
+    rows.append([("⬅️ Back", f"rs:{scope}")])
+    show(f"**{RULE_SETS[ident][0]}**" + (f" · {project}" if project else "")
+         + "\n✓ there is already a rule, it stays as it is.\n```\n" + "\n".join(lines_) + "\n```", rows)
+
+
+def add_rule_set(project, ident):
+    with lock:
+        missing = missing_rules(project, ident)
+        if len(project_config(project)["rules"]) + len(missing) > MAX_RULES:
+            return too_many_rules()
+        for action, pattern in missing:
+            add_rule(project, pattern, action)
+    show_rule_set(project, ident)
 
 
 def show_rule_hours(project, ident):
@@ -2954,6 +3213,9 @@ def rule_action(name, arg):
     if name == "rn":
         return ask_input("rule", cancel=f"ru:{scope}", scope=scope)
     if name == "rs":
+        ident, _, add = rest.partition(":")
+        if ident in RULE_SETS:
+            return add_rule_set(project, ident) if add == "add" else show_rule_set(project, ident)
         if rest.isdigit() and int(rest) < len(SUGGESTIONS):
             action, text = SUGGESTIONS[int(rest)]
             pattern = parse_pattern(text)
@@ -3040,6 +3302,7 @@ def input_rule(pending, text):
 
 REQUEST_INPUTS = ("reason", "changes", "reply")    # their handler tells when the request is gone
 INPUT_HANDLERS = {"hours": input_hours, "rulehours": input_hours, "rule": input_rule,
+                  "instructions": input_instructions,
                   **dict.fromkeys(REQUEST_INPUTS, input_request)}
 INPUTS = {    # kind: (what to send, longest text)
     "reason": ("the reason", 3000),
@@ -3049,6 +3312,7 @@ INPUTS = {    # kind: (what to send, longest text)
     "rename": (f"the name (at most {MAX_NAME} characters)", MAX_NAME),
     "text": (f"the instruction text (at most {MAX_TEXT} characters)", MAX_TEXT),
     "retext": (f"the instruction text (at most {MAX_TEXT} characters)", MAX_TEXT),
+    "instructions": (f"your instructions for Claude (at most {MAX_OWN} characters)", MAX_OWN),
     "hours": (f"the hours, for example {WORK_HOURS}", 60),
     "rulehours": (f"the hours, for example {WORK_HOURS}", 60),
     "rule": ("the command, for example npm * or rm -rf *. A tool name such as WebFetch works too", 200),
@@ -4242,6 +4506,8 @@ def action(name, arg=""):
         show_settings()
     elif name in ("sg", "so", "sv", "sr", "sry"):
         settings_action(name, arg)
+    elif name in ("wv", "we", "wc", "wcy", "wp", "wy"):
+        work_action(name, arg)
     elif name in ("ru", "rv", "rn", "ra", "rh", "rd", "rx", "rc", "ry", "rs"):
         rule_action(name, arg)
     elif name == "detail":

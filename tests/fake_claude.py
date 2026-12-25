@@ -20,7 +20,9 @@ if args[:2] == ["-p", "/usage"]:
                           "Current week (all models): 8% used \u00b7 day 4 of 7 \u00b7 resets Dec 28, 12pm (Europe/Berlin)"}))
     sys.exit(0)
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
-words = prompt.split("\n\n<prompt-style")[0].split("\n\n<git-rules")[0]    # these texts select nothing
+words = prompt    # the added blocks select nothing
+for block in ("prompt-style", "git-rules", "work-rules"):
+    words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ)}) + "\n")

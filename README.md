@@ -13,6 +13,7 @@ Telegram chat. The bot serves exactly one Telegram user.
 - Messages are queued per session; a limited number of sessions run in parallel.
 - A Git page per project, `.gitignore` templates and scripted tips.
 - Settings for all projects or one, command rules, Git rules.
+- Work settings: subagents and their models, own instructions, profiles.
 - Claude's requests for permission and its questions as buttons.
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
 - Live progress while Claude works, and the list of steps afterwards.
@@ -89,7 +90,7 @@ Keyboard: `📁 Projects`, `💬 Sessions`, `➕ New` / `🎛 Settings`, `📊 U
 Menu: Stop buttons for running tasks, Projects, Sessions, New session, History,
 Prompt style, Work mode, Send later, Scheduled, and under More: Compact, Delete
 session, New project, Updates, Usage, Status.
-Settings: the groups Claude (work mode, prompt style, model, effort), Git,
+Settings: the groups Claude (work mode, prompt style, model, effort), Work, Git,
 Permissions (command rules) and Sessions (auto-delete after 12 h), plus
 Progress detail.
 
@@ -132,6 +133,34 @@ repository. They are added to your message when Claude does not have them yet.
 Blocked hours use the system's local time and accept own input such as
 `Mon-Fri 08:00-17:00`. Stricter rules of the system still apply.
 
+## Work settings
+
+`🤝 Work` sets how Claude works, for all projects or one:
+
+- **Subagents**: Delegate the work (default), Claude decides or None.
+- **Worker** model and effort (Sonnet, low) and **planner** model and effort
+  (Opus, medium); `Like the session` and `Default` set nothing.
+- Subagents at once (2), subagents of subagents (no), plan big tasks first
+  (yes), short answers for the phone (yes), check work before finishing (yes),
+  keep READMEs current (no).
+- **Claude inside Claude** (`claude` run in the shell): ask (default), allow or
+  deny. An own command rule for `claude *` wins.
+- **Own instructions**: free text, up to 1500 characters. The common and the
+  project's text are both sent.
+- **Profiles**: 💸 Sparing (the defaults), ⚖️ Balanced, 🔬 Thorough, 🧍 Alone.
+  The values are shown before they are set.
+
+Claude gets these as text with the first message of a session, again after a
+change or a compaction. On top of that the bot enforces by script: `None` denies
+the `Agent` tool, nested subagents are refused, and a missing model or effort of
+`general-purpose`, `claude`, `Explore` and `Plan` subagents is filled in (values
+Claude chose stay). The number of subagents at once is **only asked of Claude**,
+not enforced.
+
+These are on by default, also after an update: Claude delegates to subagents and
+asks before it runs `claude`. This changes how your limits are used; choose
+`Subagents` → `None` or `Claude decides` if you prefer.
+
 ## Projects and Git
 
 `➕ New project` creates a local folder, a folder with Git (branch `main`) or a
@@ -166,7 +195,16 @@ projects or one, optionally only at certain hours. `npm *` means every `npm`
 command; a tool name such as `WebFetch` works too. Deny wins over ask, ask over
 allow. A project rule replaces the common rule with the same pattern, and a
 project can switch a common rule off. `💡 Suggestions` adds common rules with
-one tap; nothing is on by default.
+one tap; nothing is on by default. It also has sets, which show their rules
+before `Add all` and never replace a rule you have:
+
+- 👀 Read-only without asking: `git status`, `diff`, `log`, `show`, `ls`, `wc`
+  and similar; `--output`, which writes a file, is still asked.
+- 🛟 Ask before risky: `rm -r`, forced push, `git reset --hard`, `git clean`,
+  `sudo`, system package installs, `chmod -R`, `dd`, `mkfs`, `shutdown`,
+  `systemctl`.
+- 🔒 Protect secrets: Claude may not read `.env*` files (also examples), private
+  keys or `~/.ssh` with its Read tool; shell commands are not covered by this.
 
 With hours, ✅ and ❓ rules deny the command outside the window; a ⛔ rule with
 hours counts only inside it.
