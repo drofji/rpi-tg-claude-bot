@@ -1,4 +1,6 @@
 """The Claude bot as a subprocess against a fake Telegram and a fake claude."""
+import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -10,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
@@ -269,7 +272,7 @@ class NetworkTests(BotCase):
         self.tg.faults["sendMessage"] = ["429", "502", "drop"]
         self.start(old_state())
         self.message("/status")
-        self.said("Version: 0.2.0")
+        self.said("Version: 0.3.0")
         self.assertNotIn(TOKEN, (self.tmp / "bot.log").read_text())
 
     def test_undelivered_answer_goes_to_outbox(self):
@@ -318,7 +321,7 @@ class CompatibilityTests(BotCase):
         self.wait(lambda: self.tg.of("editMessageText"), "edit")
         page = self.tg.of("editMessageText")[0]
         self.assertIn("(1/2)", page["text"])
-        self.assertEqual(len(page["reply_markup"]["inline_keyboard"]), 10)
+        self.assertEqual(len(page["reply_markup"]["inline_keyboard"]), 11)
         self.assertIn("New session", json.dumps(page["reply_markup"]))
         self.press(f"use:{SID}", text="✅ demo · answer")
         self.said("Active:")
@@ -575,7 +578,7 @@ class InterfaceTests(FeatureCase):
                          ["mode", "style", "detail"])
         self.message("/help")
         self.assertLessEqual(len(self.last("How it works")["text"].split("\n")), 12)
-        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.2.0" in t]), 1)
+        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.3.0" in t]), 1)
         keys = [p["reply_markup"] for p in self.tg.of("sendMessage")
                 if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
         self.assertEqual([[b["text"] for b in row] for row in keys][1], ["🎛 Settings", "📊 Usage", "⛔ Stop"])
@@ -586,6 +589,144 @@ class InterfaceTests(FeatureCase):
         self.press("p:" + __import__("hashlib").sha1(b"demo").hexdigest()[:12])
         self.assertIn("new", self.buttons(self.last("is active")))
         self.assertEqual(self.state().get("style"), "std")
+
+
+def sid_of(n):
+    return f"{n:08d}-0000-0000-0000-000000000000"
+
+
+def session(project, updated, **extra):
+    return {"project": project, "title": f"T{int(updated)}", "created": updated, "updated": updated, **extra}
+
+
+def rows(call):
+    markup = call["reply_markup"]
+    markup = json.loads(markup) if isinstance(markup, str) else markup
+    return [[b["callback_data"] for b in row] for row in markup["inline_keyboard"]]
+
+
+class SessionListTests(BotCase):
+    def test_groups_headers_pages_and_project_button(self):
+        (self.tmp / "home/projects/other").mkdir()
+        sessions = {sid_of(n): session("demo", n) for n in range(1, 11)}
+        sessions[sid_of(20)] = session("other", 20)
+        sessions[sid_of(0)] = session("other", 0.5)
+        self.start(old_state(sessions=sessions))
+        demo, other = (f"p:{hashlib.sha1(n).hexdigest()[:12]}" for n in (b"demo", b"other"))
+
+        def view(data, part):
+            self.tg.calls.clear()
+            self.press(data)
+            self.said(part)
+            return rows([p for m in ("sendMessage", "editMessageText") for p in self.tg.of(m)
+                         if part in p["text"]][-1])
+
+        def used(n):
+            return [f"use:{sid_of(n)}", f"del:{sid_of(n)}"]
+
+        first = view("sessions", "(1/2)")
+        self.assertEqual(first[:4], [[other], used(20), used(0), [demo]])
+        self.assertEqual(first[4:10], [used(n) for n in range(10, 4, -1)])
+        second = view("sess:1", "(2/2)")
+        self.assertEqual(second[:5], [[demo]] + [used(n) for n in range(4, 0, -1)][:4])
+        opened = view(demo, "is active")
+        self.assertIn(used(10), opened)
+        self.assertIn("seen", self.state()["sessions"][sid_of(10)])
+
+    def test_project_button_opens_the_page_of_the_current_session(self):
+        (self.tmp / "home/projects/other").mkdir()
+        sessions = {sid_of(n): session("demo", 100 + n) for n in range(1, 9)}
+        sessions[sid_of(20)] = session("other", 20)
+        self.start(old_state(sessions=sessions))
+        self.press("p:" + hashlib.sha1(b"other").hexdigest()[:12])
+        self.said("is active")
+        self.said("(2/2)")
+
+
+class CleanupTests(BotCase):
+    def transcript(self, sid, age):
+        path = self.tmp / "home/.claude/projects/x" / f"{sid}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+        os.utime(path, (time.time() - age, time.time() - age))
+        return path
+
+    def test_deletes_only_unused_sessions(self):
+        now = time.time()
+        old, recent, seen, written, job = (sid_of(n) for n in range(1, 6))
+        sessions = {old: session("demo", 1), recent: session("demo", now - 3600),
+                    seen: session("demo", 2, seen=now - 3600), written: session("demo", 3),
+                    job: session("demo", 4)}
+        gone, kept = self.transcript(old, 13 * 3600), self.transcript(written, 3600)
+        self.start(old_state(sessions=sessions, current=old, cleanup_since=1,
+                             jobs=[{"id": "j", "sid": job, "at": now + 3600, "prompt": "x", "kind": "user"}]))
+        self.wait(lambda: old not in self.state()["sessions"] and not gone.exists(), "cleanup")
+        self.assertEqual(set(self.state()["sessions"]), {recent, seen, written, job})
+        self.assertTrue(kept.exists())
+        self.assertIsNone(self.state()["current"])
+        self.message("fresh start")
+        self.said("answer to fresh start")
+        current = self.state()["current"]
+        self.assertNotIn(current, sessions)
+        self.assertEqual(self.state()["sessions"][current]["project"], "demo")
+
+    def test_grace_period_after_update(self):
+        before = time.time()
+        self.start(old_state())
+        time.sleep(0.5)
+        self.assertEqual(len(self.state()["sessions"]), 10)
+        since = self.state()["cleanup_since"]
+        self.assertGreaterEqual(since, before)
+        self.restart()
+        self.assertEqual(self.state()["cleanup_since"], since)
+
+    def test_switch_off_and_on(self):
+        self.start(old_state(cleanup=False, cleanup_since=1))
+        time.sleep(0.5)
+        self.assertEqual(len(self.state()["sessions"]), 10)
+        before = time.time()
+        self.press("cleanup")
+        self.said("Settings")
+        self.sync()
+        time.sleep(0.5)
+        self.assertTrue(self.state()["cleanup"])
+        self.assertGreaterEqual(self.state()["cleanup_since"], before)
+        self.assertEqual(len(self.state()["sessions"]), 10)
+        self.press("cleanup")
+        self.sync()
+        self.assertFalse(self.state()["cleanup"])
+
+
+class CleanupProtectionTests(unittest.TestCase):
+    """In process: a task that runs for more than 12 hours cannot be waited for."""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "token").write_text(TOKEN)
+        env = {"HOME": str(tmp), "STATE_DIRECTORY": str(tmp / "state"),
+               "CREDENTIALS_DIRECTORY": str(tmp), "ALLOWED_USER": str(USER)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "path", list(sys.path)):
+            spec = importlib.util.spec_from_file_location("bot_under_test", BOT)
+            self.bot = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(self.bot)
+
+    def test_busy_sessions_are_kept_and_one_failure_stops_nothing(self):
+        bot = self.bot
+        ids = [sid_of(n) for n in range(1, 8)]
+        running, lane, queued, scheduled, later, broken, idle = ids
+        bot.state.update(sessions={s: session("demo", 1) for s in ids}, cleanup_since=1,
+                         later={"sid": later, "choice": "1h"},
+                         jobs=[{"id": "j", "sid": scheduled, "at": 0, "prompt": "x", "kind": "user"}])
+        bot.running[running], bot.lanes[lane], bot.queues[queued] = None, [], ["x"]
+
+        def remove(sid):
+            if sid == broken:
+                raise OSError("no")
+        with mock.patch.object(bot, "remove_transcript", remove), mock.patch.object(bot, "log") as log:
+            bot.cleanup_sessions()
+        self.assertEqual(set(bot.state["sessions"]), {running, lane, queued, scheduled, later})
+        log.assert_called_with("unused sessions deleted:", 2)
 
 
 class UpdateTests(BotCase):

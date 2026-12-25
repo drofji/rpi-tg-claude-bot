@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -134,17 +134,18 @@ Just write: your message goes to Claude in the current session.
 /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.2.0**
-📊 Usage: limits and time until reset, also below answers.
-🔎 Progress: steps, tasks and agents while Claude works.
-✨ Prompt styles, including your own.
-🎛 Settings and a new keyboard. /help shows a short guide."""
+WHATS_NEW = """**What's new in 0.3.0**
+💬 Sessions shows all projects, grouped by project.
+🧹 Sessions unused for 12 hours are now deleted together with their history.
+You can switch this off in 🎛 Settings."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
 LATER = {"1h": "in 1 h", "3h": "in 3 h", "8am": "tomorrow 08:00"}
 YEAR = 365 * 86400
 PAGE = 8
+CLEANUP_AGE = 12 * 3600    # sessions unused this long are deleted (if switched on)
+CLEANUP_EVERY = 600
 # Messages starting with these carry results and are never overwritten by a menu.
 NO_EDIT = ("✅", "⚠", "⏸", "⏳")
 
@@ -167,6 +168,7 @@ views = {}        # message id -> name of the view it shows
 usage_refresh = {"running": False, "tried": 0.0}
 polled = False
 last_report = None
+last_cleanup = float("-inf")    # time.monotonic() of the last cleanup
 closing = False
 
 
@@ -445,7 +447,8 @@ state, load_warning = load()
 for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode", "auto"),
                     ("jobs", []), ("queues", {}), ("uploads", {}), ("running", {}),
                     ("interrupted", {}), ("retry", {}), ("skipped", {}),
-                    ("usage", {}), ("warned", {}), ("styles", {}), ("style", "std"), ("progress", "normal")):
+                    ("usage", {}), ("warned", {}), ("styles", {}), ("style", "std"), ("progress", "normal"),
+                    ("cleanup", True)):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
@@ -462,6 +465,11 @@ uploads = state["uploads"]  # session id -> files to mention in the next message
 def save():
     with lock:
         write_json(STATE_FILE, state, BACKUP_FILE)
+
+
+if "cleanup_since" not in state:
+    state["cleanup_since"] = time.time()    # nothing is deleted sooner than 12 hours from now
+    save()    # at once, so that restarts do not extend it
 
 
 def projects():
@@ -486,6 +494,32 @@ def new_session(project):
 def project_sessions(project):
     items = [(k, v) for k, v in state["sessions"].items() if v["project"] == project]
     return sorted(items, key=lambda x: -x[1]["updated"])
+
+
+def grouped_sessions():
+    """All sessions, project by project; the most recently used project first."""
+    groups = {}
+    with lock:
+        for sid, s in sorted(state["sessions"].items(), key=lambda x: -x[1]["updated"]):
+            groups.setdefault(s["project"], []).append((sid, s))
+    return [item for group in groups.values() for item in group]
+
+
+def touch(sid):
+    """Note that a session is in use; False if it no longer exists."""
+    with lock:
+        s = state["sessions"].get(sid)
+        if s:
+            s["seen"] = time.time()
+            save()
+        return bool(s)
+
+
+def open_session():
+    """The current session, marked as in use, or a new one."""
+    with lock:
+        sid = state["current"]
+        return sid if touch(sid) else new_session(state["project"])
 
 
 def title(sid):
@@ -1001,6 +1035,8 @@ def worker(sid, prompt):
             return
         with lock:
             stopped.discard(sid)    # a stop never reaches messages sent after it
+            if sid in state["sessions"]:
+                state["sessions"][sid]["seen"] = time.time()
             slots.discard(sid)
             slot_free.notify_all()
             q = queues.get(sid)
@@ -1234,6 +1270,7 @@ def start_due_jobs():
                     continue
                 resumed.add(j["sid"])
             state["jobs"].remove(j)
+            touch(j["sid"])    # without its job the session must not look unused
             start.append(j)
             if j["kind"] == "limit":
                 break
@@ -1267,7 +1304,7 @@ def announce_update():
 def scheduler():
     while True:
         time.sleep(TICK)
-        for step in (flush_outbox, start_due_jobs, announce_update):
+        for step in (flush_outbox, start_due_jobs, announce_update, cleanup_sessions):
             try:
                 step()
             except Exception as e:
@@ -1410,6 +1447,7 @@ def with_uploads(sid, text):
 
 
 def receive_file(msg, sid):
+    touch(sid)
     kind = next((k for k in ("document", "video", "audio", "voice", "animation") if msg.get(k)), None)
     f = msg[kind] if kind else msg["photo"][-1]
     if f.get("file_size", 0) > 20 * 1024 * 1024:
@@ -1445,6 +1483,7 @@ def receive_file(msg, sid):
 
 
 def receive_voice(msg, sid):
+    touch(sid)
     f = msg["voice"]
     if f.get("file_size", 0) > 20 * 1024 * 1024:
         return send("The file is too large. Telegram lets bots load at most 20 MB.")
@@ -1532,7 +1571,16 @@ def show_settings():
          [[(f"Work mode: {MODES[state['mode']][0]}", "mode")],
           [(f"Prompt style: {style_name(state['style'])}", "style")],
           [(f"Progress detail: {DETAILS[state['progress']]}", "detail")],
+          [(f"Auto-delete after 12 h: {'on' if state['cleanup'] else 'off'}", "cleanup")],
           [("⬅️ Back", "menu")]])
+
+
+def toggle_cleanup():
+    with lock:
+        state["cleanup"] = not state["cleanup"]
+        if state["cleanup"]:
+            state["cleanup_since"] = time.time()
+        save()
 
 
 def next_detail():
@@ -1657,13 +1705,20 @@ def show_projects():
 
 
 def show_sessions(page=0, header=""):
-    if not state["project"]:
+    """All sessions grouped by project; page None shows the current session."""
+    items = grouped_sessions()
+    project = state["project"]
+    if not items and not project:
         return show_projects()
-    items = project_sessions(state["project"])
+    if page is None:
+        page = next((n for n, (sid, _) in enumerate(items) if sid == state["current"]), 0) // PAGE
     pages = max(1, (len(items) + PAGE - 1) // PAGE)
     page = min(max(page, 0), pages - 1)
-    rows = []
+    rows, group = [], None
     for sid, s in items[page * PAGE:(page + 1) * PAGE]:
+        if s["project"] != group:
+            group = s["project"]
+            rows.append([(f"📁 {group}", f"p:{key(group)}")])
         icon = "✅" if sid == state["current"] else "⏳" if sid in running else "💬"
         updated = time.strftime("%d.%m. %H:%M", time.localtime(s["updated"]))
         rows.append([(f"{icon} {title(sid)} ({updated})", f"use:{sid}"), ("🗑", f"del:{sid}")])
@@ -1673,7 +1728,13 @@ def show_sessions(page=0, header=""):
         rows.append(nav)
     rows.append([("➕ New session", "new")])
     count = f" ({page + 1}/{pages})" if pages > 1 else ""
-    show(f"{header}Sessions in **{state['project']}**{count}\nTap one to continue it. Rename the current one: /rename Text", rows)
+    text = f"{header}Sessions of all projects{count}\n"
+    text += "Tap one to continue it. Rename the current one: /rename Text" if items else "No sessions yet."
+    if project:
+        text += f"\nNew sessions go to **{project}**."
+    if state["cleanup"]:
+        text += "\nSessions unused for 12 hours are deleted automatically."
+    show(text, rows)
 
 
 def show_history(sid):
@@ -1697,24 +1758,72 @@ def ask_delete(sid):
          [[("🗑 Yes, delete", f"delyes:{sid}"), ("Cancel", "cancel")]])
 
 
-def delete(sid):
-    if sid in running or sid in lanes:
-        return send("This session is working. Stop it first with /stop.")
-    name = label(sid)
+def remove_transcript(sid):
     path = transcript(sid)
     if path:
         path.unlink()
         shutil.rmtree(path.with_suffix(""), ignore_errors=True)
-    drop_jobs(lambda j: j["sid"] == sid)
+
+
+def forget(sid):
+    """Remove everything the state knows about a session."""
     with lock:
+        drop_jobs(lambda j: j["sid"] == sid)
         state["sessions"].pop(sid, None)
         for store in (queues, uploads, state["interrupted"]):
             store.pop(sid, None)
+        save()
+
+
+def delete(sid):
+    if sid in running or sid in lanes:
+        return send("This session is working. Stop it first with /stop.")
+    name = label(sid)
+    remove_transcript(sid)
+    with lock:
+        forget(sid)
         if state["current"] == sid:
             rest = project_sessions(state["project"])
             state["current"] = rest[0][0] if rest else None
         save()
     show(f"🗑 Deleted: {name}\nCurrent: {label(state['current']) if state['current'] else 'no session'}")
+
+
+def expired(sid):
+    """Unused for too long and nothing is waiting for it. Call with the lock held."""
+    s, limit = state["sessions"].get(sid), time.time() - CLEANUP_AGE
+    if not s or max(s["updated"], s.get("seen", 0), state["cleanup_since"]) >= limit:
+        return False
+    if sid in running or sid in lanes or sid in queues or (state.get("later") or {}).get("sid") == sid \
+            or any(j["sid"] == sid for j in state["jobs"]):
+        return False
+    path = transcript(sid)    # last, because it searches the disk
+    return not path or path.stat().st_mtime < limit
+
+
+def cleanup_sessions():
+    """Delete sessions unused for 12 hours, looking at most every 10 minutes."""
+    global last_cleanup
+    if not state["cleanup"] or time.monotonic() - last_cleanup < CLEANUP_EVERY:
+        return
+    last_cleanup = time.monotonic()
+    with lock:
+        found = list(state["sessions"])
+    count = 0
+    for sid in found:
+        try:
+            with lock:    # a message cannot arrive between the check and the removal
+                if not state["cleanup"] or not expired(sid):
+                    continue
+                if state["current"] == sid:
+                    state["current"] = None
+                forget(sid)
+            count += 1
+            remove_transcript(sid)
+        except Exception as e:
+            log("cleanup failed:", repr(e))
+    if count:
+        log("unused sessions deleted:", count)
 
 
 def clone(url):
@@ -1933,11 +2042,16 @@ def action(name, arg=""):
         return send("This session no longer exists.")
     if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not cur:
         return send("No active session. Choose a project first with /projects.")
+    if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not touch(cur):
+        return send("This session no longer exists.")
     if name in ("start", "menu"):
         show_menu()
     elif name == "help":
         send(HELP)
     elif name == "settings":
+        show_settings()
+    elif name == "cleanup":
+        toggle_cleanup()
         show_settings()
     elif name == "detail":
         next_detail()
@@ -1960,13 +2074,14 @@ def action(name, arg=""):
         project = next((n for n in projects() if key(n) == arg), None)
         if not project:
             return send("This project no longer exists.")
-        rest = project_sessions(project)
         with lock:
+            rest = project_sessions(project)
             state["project"], state["current"] = project, rest[0][0] if rest else None
-            save()
-        if not rest:
-            new_session(project)
-        show_sessions(header=f"📁 **{project}** is active.\n")
+            if rest:
+                touch(rest[0][0])
+            else:
+                new_session(project)
+        show_sessions(None, header=f"📁 **{project}** is active.\n")
     elif name == "new":
         if not state["project"]:
             return show_projects()
@@ -1986,6 +2101,8 @@ def action(name, arg=""):
         send(f"✏️ Renamed: {label(cur)}")
     elif name == "use":
         with lock:
+            if not touch(arg):
+                return send("This session no longer exists.")
             state["current"], state["project"] = arg, state["sessions"][arg]["project"]
             save()
         show(f"↪️ Active: **{label(arg)}**", [[("📜 History", "history")]])
@@ -2012,7 +2129,7 @@ def action(name, arg=""):
         with lock:
             prompts = state["interrupted"].pop(arg, None)
             save()
-        if not prompts or arg not in state["sessions"]:
+        if not prompts or not touch(arg):
             return send("Nothing to continue.")
         quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=view.source)
         for prompt in prompts:
@@ -2021,7 +2138,7 @@ def action(name, arg=""):
         with lock:
             item = state["retry"].pop(arg, None)
             save()
-        if not item or item["sid"] not in state["sessions"]:
+        if not item or not touch(item["sid"]):
             return send("Nothing to retry.")
         quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=view.source)
         submit(item["sid"], item["prompt"])
@@ -2100,7 +2217,7 @@ def handle(update):
             save()
         if not state["project"]:
             return show_projects()
-        sid = state["current"] if state["current"] in state["sessions"] else new_session(state["project"])
+        sid = open_session()
         if msg.get("voice"):
             send("🎙 Transcribing …")
             return in_lane(sid, lambda: receive_voice(msg, sid))
@@ -2124,7 +2241,7 @@ def handle(update):
     # Everything else, including other slash commands, goes to Claude Code.
     if not state["project"]:
         return show_projects()
-    sid = state["current"] if state["current"] in state["sessions"] else new_session(state["project"])
+    sid = open_session()
 
     def deliver():
         if not take_later(sid, text):
@@ -2150,6 +2267,7 @@ def recover():
             if sid not in state["sessions"]:
                 continue
             state["interrupted"][sid] = [resume_prompt(sid, prompt)] + waiting
+            state["sessions"][sid]["seen"] = time.time()
             save()
         send(f"⚠️ {label(sid)}\nInterrupted by a restart."
              + (f" {len(waiting)} queued message(s) are kept." if waiting else ""),

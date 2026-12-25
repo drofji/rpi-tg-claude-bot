@@ -15,7 +15,10 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `styles`, `style`, `progress`, `input`, `whatsnew`.
+  `usage`, `warned`, `styles`, `style`, `progress`, `input`, `whatsnew`,
+  `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
+  counts as unused since before this time). A session may have `seen`, its last
+  use, which does not affect the order.
 - `outbox.json`: messages that could not be delivered, sent again later.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
@@ -25,6 +28,9 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
+- Every 10 minutes, if switched on, sessions unused for 12 hours are deleted
+  with their transcript. Sessions that are running or have queued or scheduled
+  messages are kept.
 - A progress message is edited by its own thread, at most every 4 s (more slowly
   after a Telegram 429), so Claude's output is always read.
 - The prompt style is appended to the user message as a

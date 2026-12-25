@@ -7,6 +7,8 @@ Telegram chat. The bot serves exactly one Telegram user.
 
 - Projects (folders under `~/projects`, add with `/clone URL`) and several
   sessions per project; history, export, rename, compact, delete.
+- Sessions of all projects in one list, grouped by project.
+- Sessions unused for 12 hours are deleted automatically (can be switched off).
 - Messages are queued per session; a limited number of sessions run in parallel.
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
 - Live progress while Claude works, and the list of steps afterwards.
@@ -83,7 +85,16 @@ Keyboard: `📁 Projects`, `💬 Sessions`, `➕ New` / `🎛 Settings`, `📊 U
 Menu: Stop buttons for running tasks, Projects, Sessions, New session, History,
 Prompt style, Work mode, Send later, Scheduled, and under More: Compact, Delete
 session, Clone project, Updates, Usage, Status.
-Settings: Work mode, Prompt style, Progress detail.
+Settings: Work mode, Prompt style, Progress detail, Auto-delete after 12 h.
+
+Sessions lists the sessions of all projects. The most recently used project
+comes first, its newest session on top. Tap `📁 project` to make a project
+active; `➕ New session` creates a session in the active project.
+
+Auto-delete (on by default) removes sessions unused for 12 hours together with
+their history, without a message. Running sessions and sessions with queued or
+scheduled messages are kept. After the update that added this, and after
+switching it on again, nothing is deleted for 12 hours.
 
 - `/menu`, `/projects`, `/new`, `/sessions`, `/history`, `/status`, `/mode`
 - `/settings`, `/style`, `/usage`, `/help`
