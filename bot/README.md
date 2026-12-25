@@ -4,6 +4,8 @@
   menus. Standard library only.
 - `updates.py`: update status, requests to the updater and `sd_notify`.
 
+Everything new belongs into `bot.py`: the updater installs only these two files.
+
 `__version__` and `REQUIRES_SYSTEM` are read by the updater with a regular
 expression; keep them as plain assignments at the start of a line.
 
@@ -19,14 +21,22 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
   counts as unused since before this time), `waiting` (messages sent without an
   active session, kept until a project is chosen: id to Telegram messages, the
-  newest 10). A session may have `seen`, its last
-  use, which does not affect the order.
+  newest 10), `config` (`common`: `values`, `rules`; `projects`: name to
+  `values`, `rules`, `off` = switched off common rule ids, `tips`; `mode`,
+  `style` and `cleanup` keep their common value in the top-level keys). A session
+  may have `seen`, its last use, which does not affect the order, and `rules`,
+  the hash of the Git rules Claude last received.
 - `outbox.json`: messages that could not be delivered, sent again later.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 
 ## Behaviour
 
+- `➕ New project` makes the folder itself. Creating or cloning a project drops
+  stored settings of an earlier project with the same name.
+- The Git page runs `git` from `PATH` in its own thread (one job per project,
+  counted as busy), without a terminal prompt and with redacted output. The
+  chosen `.gitignore` templates are kept in memory only.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
@@ -41,6 +51,18 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - The prompt style is appended to the user message as a
   `<prompt-style name="…">` block, not as a system prompt, to keep the session's
   prompt cache. `visible()` removes it wherever a prompt is shown.
+- Command rules reach Claude as `permissions` in `--settings`. Rules with hours
+  and deny rules for Bash are also checked by a `PreToolUse` hook,
+  `bot.py --hook <base64 JSON>`, which reads no environment and no state.
+- Git settings are appended to the user message as a `<git-rules>` block, only
+  when the session has not got them yet (again after compaction); `visible()`
+  removes it.
+- Claude is run with stream-json input and `--permission-prompt-tool stdio`.
+  Its `control_request` lines (permissions, `AskUserQuestion`, `ExitPlanMode`)
+  become messages; a thread per process writes to stdin. Open requests live in
+  memory only and count as denied after a restart.
+- Stdin is closed after a result once nothing more is expected; with background
+  tasks every result is sent as it arrives.
 - Usage comes from `rate_limit_event` in the stream and from
   `claude -p /usage` (in an empty directory, at most every 5 minutes, or every
   30 s with Refresh).
@@ -61,7 +83,8 @@ Optional:
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
   `EXIT_GRACE` (30), `CLONE_TIMEOUT` (900), `PROGRESS_EVERY` (4),
-  `PROGRESS_IDLE` (15)
+  `PROGRESS_IDLE` (15), `IDLE_CLOSE` (0.3), `BACKGROUND_TIME` (3600),
+  `TIME_FACTOR` (1, scales the answer and task time limits)
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,

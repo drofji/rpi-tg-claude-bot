@@ -71,7 +71,8 @@ class BotCase(unittest.TestCase):
                "FAKE_CLAUDE_LOG": str(self.tmp / "claude.log"),
                "FAKE_UPDATES": str(self.tmp / "updates"),
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
-               "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5", **self.env}
+               "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
+               "IDLE_CLOSE": "0.05", **self.env}
         self.output = open(self.tmp / "bot.log", "a")
         self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT)], env=env,
                                      stdout=self.output, stderr=subprocess.STDOUT)
@@ -166,8 +167,9 @@ class TaskTests(BotCase):
         self.said("demo · hello there")
         call = self.claude_calls()[0]
         self.assertEqual(call["args"][:4], ["-p", "--output-format", "stream-json", "--verbose"])
-        self.assertEqual(call["args"][4:8], ["--permission-mode", "auto", "--permission-prompts", "none"])
-        self.assertEqual(call["args"][8], "--session-id")
+        self.assertEqual(call["args"][4:11], ["--permission-mode", "auto", "--input-format", "stream-json",
+                                             "--permission-prompt-tool", "stdio", "--session-id"])
+        self.assertNotIn("--permission-prompts", call["args"])
         for name in ("ALLOWED_USER", "CREDENTIALS_DIRECTORY", "STATE_DIRECTORY", "TELEGRAM_API"):
             self.assertNotIn(name, call["env"])
         self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
@@ -223,6 +225,15 @@ class TaskTests(BotCase):
         self.said("answer to wait for me")
 
 
+class CompactTests(BotCase):
+    def test_answer_survives_automatic_compaction(self):
+        self.start(old_state())
+        self.message("autocompact")
+        self.said("answer to autocompact")
+        self.message("/compact")
+        self.said("Session compacted.")
+
+
 class SlotTests(BotCase):
     env = {"MAX_PARALLEL": "1"}
 
@@ -274,7 +285,7 @@ class NetworkTests(BotCase):
         self.tg.faults["sendMessage"] = ["429", "502", "drop"]
         self.start(old_state())
         self.message("/status")
-        self.said("Version: 0.4.0")
+        self.said("Version: 0.5.0")
         self.assertNotIn(TOKEN, (self.tmp / "bot.log").read_text())
 
     def test_undelivered_answer_goes_to_outbox(self):
@@ -577,10 +588,11 @@ class InterfaceTests(FeatureCase):
         self.assertEqual(self.buttons(menu)[0], f"stop:{SID}")
         self.message("🎛 Settings")
         self.assertEqual(self.buttons(self.last("Settings</b>"))[:3],
-                         ["mode", "style", "detail"])
+                         ["sg:-:claude", "sg:-:git", "sg:-:perm"])
+        self.assertEqual(self.buttons(self.last("Settings</b>"))[3:5], ["sg:-:sess", "detail"])
         self.message("/help")
         self.assertLessEqual(len(self.last("How it works")["text"].split("\n")), 12)
-        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.4.0" in t]), 1)
+        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.5.0" in t]), 1)
         keys = [p["reply_markup"] for p in self.tg.of("sendMessage")
                 if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
         self.assertEqual([[b["text"] for b in row] for row in keys][1], ["🎛 Settings", "📊 Usage", "⛔ Stop"])
@@ -646,7 +658,8 @@ class SessionListTests(BotCase):
         self.said("10 sessions (1/2)")
         first = rows(self.tg.of("editMessageText")[-1])
         self.assertEqual(first[0], [f"use:{sid_of(10)}", f"del:{sid_of(10)}"])
-        self.assertEqual(first[8:], [[f"pp:{demo}:1"], [f"np:{demo}"], ["sessions", "projects"]])
+        self.assertEqual(first[8:], [[f"pp:{demo}:1"], [f"np:{demo}"], [f"gg:{demo}", f"sg:{demo}"], [f"tp:{demo}"],
+                                      ["sessions", "projects"]])
         self.press(f"pp:{demo}:1")
         self.said("(2/2)")
         self.assertEqual(rows(self.tg.of("editMessageText")[-1])[:3],
@@ -685,7 +698,7 @@ class ProjectChoiceTests(FeatureCase):
         self.message("➕ New")
         view = self.last("In which project")
         self.assertEqual(rows(view), [[self.np("other"), self.np("demo")], [self.np("alpha"), self.np("zulu")],
-                                      ["clone"], ["cancel"]])
+                                      ["newproj"], ["cancel"]])
         self.assertEqual(view["reply_markup"]["inline_keyboard"][0][1]["text"], "✅ demo")
         self.press(self.np("zulu"))
         self.said("What should Claude do?")
@@ -830,8 +843,8 @@ class CleanupTests(BotCase):
         self.assertFalse(self.state()["cleanup"])
 
 
-class CleanupProtectionTests(unittest.TestCase):
-    """In process: a task that runs for more than 12 hours cannot be waited for."""
+class InProcess:
+    """Loads bot.py as a module with a private state folder."""
 
     def setUp(self):
         tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
@@ -843,6 +856,10 @@ class CleanupProtectionTests(unittest.TestCase):
             spec = importlib.util.spec_from_file_location("bot_under_test", BOT)
             self.bot = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.bot)
+
+
+class CleanupProtectionTests(InProcess, unittest.TestCase):
+    """In process: a task that runs for more than 12 hours cannot be waited for."""
 
     def test_busy_sessions_are_kept_and_one_failure_stops_nothing(self):
         bot = self.bot
@@ -920,6 +937,910 @@ class RealUpdatesTests(unittest.TestCase):
         while b"STATUS=polling busy=0" not in seen:
             seen += sock.recv(4096) + b"\n"
         self.assertIn(b"READY=1", seen)
+
+
+def bash(command):
+    return {"tool_name": "Bash", "tool_input": {"command": command}}
+
+
+def rule(pattern="Bash(git push *)", action="deny", hours=None):
+    return {"pattern": pattern, "action": action, "hours": hours}
+
+
+def at(day, hour, minute=0):
+    """A local time; day 0 is a Monday."""
+    return time.struct_time((2024, 1, 1 + day, hour, minute, 0, day % 7, 1 + day, -1))
+
+
+def hook_event(command, argument, stdin=None):
+    data = json.dumps(bash(command)) if stdin is None else stdin
+    return subprocess.run(command_line(argument), input=data, capture_output=True, text=True, env={}, timeout=20)
+
+
+def command_line(argument):
+    return [sys.executable, "-I", str(BOT), "--hook", argument]
+
+
+class HookTests(InProcess, unittest.TestCase):
+    def test_hours(self):
+        bot = self.bot
+        for text, canonical in (("mon-fri 8-17", "Mon-Fri 08:00-17:00"), ("Sat,Sun 10:00-12:00", "Sat,Sun 10:00-12:00"),
+                                ("22-6", "Mon-Sun 22:00-06:00"), ("daily 0-24", "Mon-Sun 00:00-24:00"),
+                                ("Fri-Mon 9:30-10", "Mon,Fri-Sun 09:30-10:00")):
+            self.assertEqual(bot.hours_text(bot.parse_hours(text)), canonical)
+            self.assertEqual(bot.parse_hours(canonical), bot.parse_hours(text))
+        for text in ("", "8", "17-17", "25-26", "24-8", "8:60-9", "Foo 8-9", "8-24:30"):
+            self.assertIsNone(bot.parse_hours(text), text)
+        work = "Mon-Fri 08:00-17:00"
+        self.assertEqual([bot.in_hours(work, t) for t in (at(0, 7, 59), at(0, 8), at(4, 16, 59), at(4, 17), at(5, 9))],
+                         [False, True, True, False, False])
+        night = "Fri 22:00-06:00"
+        self.assertEqual([bot.in_hours(night, t) for t in (at(4, 23), at(5, 5, 59), at(5, 6), at(4, 5), at(5, 23))],
+                         [True, True, False, False, False])
+        self.assertFalse(bot.in_hours("nonsense", at(0, 9)))
+
+    def test_commands(self):
+        bot = self.bot
+        for command in ("git push", "git push origin main", "cd x && git push", "FOO=1 git push", "git -C a push",
+                        "git -c a=b push", "/usr/bin/git push", 'bash -c "git push"', 'echo "$(git push)"',
+                        "echo `git push`", "true | git push", "ls\ngit push", "sudo git push", "sudo -u x git push",
+                        "timeout 5 git push", 'git push "unclosed', "eval git push", "(git push)", "git \\\npush"):
+            self.assertTrue(bot.hook_decision([rule()], bash(command)), command)
+        for command in ("git pushx", "git-later commit --push", "git stash push", "echo git push", "ls > git",
+                        "cat <<EOF\ngit push\nEOF"):
+            self.assertIsNone(bot.hook_decision([rule()], bash(command)), command)
+        self.assertTrue(bot.hook_decision([rule("Bash(sudo *)")], bash("sudo ls")))
+        self.assertTrue(bot.hook_decision([rule("WebFetch")], {"tool_name": "WebFetch"}))
+        self.assertIsNone(bot.hook_decision([rule("Write(/x)")], {"tool_name": "Write"}))
+        self.assertTrue(bot.hook_decision([rule("mcp__a*")], {"tool_name": "mcp__a__b"}))
+
+    def test_hours_of_each_action(self):
+        inside, outside = at(0, 9), at(0, 18)
+        for action, blocked in (("deny", [True, False]), ("allow", [False, True]), ("ask", [False, True])):
+            rules = [rule(action=action, hours="Mon-Fri 08:00-17:00")]
+            found = [bool(self.bot.hook_decision(rules, bash("git push"), t)) for t in (inside, outside)]
+            self.assertEqual(found, blocked, action)
+        self.assertIsNone(self.bot.hook_decision([rule(action="allow")], bash("git push")))
+
+    def test_as_a_process(self):
+        argument = __import__("base64").b64encode(json.dumps([rule()]).encode()).decode()
+        result = hook_event("git push", argument)
+        self.assertEqual(json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+        for result in (hook_event("ls", argument), hook_event("", "###"), hook_event("", argument, stdin="{")):
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+
+DEMO = hashlib.sha1(b"demo").hexdigest()[:12]
+
+
+class SettingsCase(FeatureCase):
+    def tap(self, *data):
+        for item in data:
+            self.press(item)
+        self.sync()
+
+    def run_prompt(self, text):
+        count = len(self.claude_calls())
+        self.message(text)
+        self.wait(lambda: len(self.claude_calls()) > count, "claude")
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+        return self.claude_calls()[-1]
+
+    def option(self, call, name):
+        args = call["args"]
+        return args[args.index(name) + 1] if name in args else None
+
+    def assert_short_buttons(self):
+        with self.tg.cond:
+            data = [d for _, p in self.tg.calls if isinstance(p, dict) and isinstance(p.get("reply_markup"), dict)
+                    for d in self.buttons(p)]
+        self.assertLessEqual(max(len(d.encode()) for d in data), 64)
+
+
+class ConfigTests(SettingsCase):
+    def test_common_and_own_values_reach_claude(self):
+        self.start(old_state())
+        call = self.run_prompt("plain")
+        self.assertEqual((self.option(call, "--model"), self.option(call, "--effort"),
+                          self.option(call, "--settings")), (None, None, None))
+        self.tap("sv:-:model:opus", f"sv:{DEMO}:effort:high", f"sv:{DEMO}:mode:plan", f"sv:{DEMO}:style:brief")
+        call = self.run_prompt("own")
+        self.assertEqual([self.option(call, f"--{n}") for n in ("model", "effort", "permission-mode")],
+                         ["opus", "high", "plan"])
+        self.assertIn('<prompt-style name="⚡ Brief">', call["prompt"])
+        self.tap(f"sg:{DEMO}:claude")
+        view = self.last("Claude")
+        labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertIn("📌 Effort: High", labels)
+        self.assertIn("🌐 Model: Opus", labels)
+        self.message("☰ Menu")
+        self.said("Work mode: 📋 Plan only 📌")
+        # old buttons change the common values, the own ones stay
+        self.tap("m:acceptEdits", "st:ask")
+        self.said("demo uses its own")
+        self.assertEqual((self.state()["mode"], self.state()["style"]), ("acceptEdits", "ask"))
+        self.restart()
+        self.assertEqual(self.option(self.run_prompt("again"), "--permission-mode"), "plan")
+        self.tap("so:-:mode")
+        self.said("Own value in: demo")
+        self.tap(f"sv:{DEMO}:mode:~")
+        self.assertEqual(self.option(self.run_prompt("back"), "--permission-mode"), "acceptEdits")
+        self.tap(f"sg:{DEMO}", f"sr:{DEMO}")
+        self.said("Reset 2 settings and 0 command rules")
+        self.tap(f"sry:{DEMO}")
+        self.assertEqual(self.state()["config"]["projects"]["demo"]["values"], {})
+        self.tap("sv:-:model:gpt", "sg:gone")
+        self.said("This option no longer exists.")
+        self.said("This project no longer exists.")
+        self.assert_short_buttons()
+
+    def cleanup_case(self, common, own):
+        (self.tmp / "home/projects/other").mkdir()
+        sessions = {sid_of(1): session("demo", 1), sid_of(2): session("other", 2)}
+        config = {"projects": {"demo": {"values": {"cleanup": own}}}}
+        self.start(old_state(sessions=sessions, current=None, cleanup=common, cleanup_since=1, config=config))
+        self.wait(lambda: len(self.state()["sessions"]) == 1, "cleanup")
+        return set(self.state()["sessions"])
+
+    def test_project_keeps_its_sessions(self):
+        self.assertEqual(self.cleanup_case(True, "off"), {sid_of(1)})
+
+    def test_project_deletes_although_common_is_off(self):
+        self.assertEqual(self.cleanup_case(False, "on"), {sid_of(2)})
+
+    def test_own_hours_as_input(self):
+        self.start(old_state())
+        self.tap(f"sv:{DEMO}:hours:own")
+        self.said("Send the hours")
+        self.message("whenever")
+        self.said("Not understood.")
+        self.message("sat 9-12")
+        view = self.last("Claude gets these rules")
+        self.assertIn("📌 Commit/push blocked: Sat 09:00-12:00",
+                      [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row])
+        self.assertEqual(self.state()["config"]["projects"]["demo"]["values"], {"hours": "Sat 09:00-12:00"})
+        self.tap(f"so:{DEMO}:hours", f"sv:{DEMO}:hours:Mon-Fri 08:00-17:00")
+        self.assertEqual(self.state()["config"]["projects"]["demo"]["values"], {"hours": "Mon-Fri 08:00-17:00"})
+        self.assertEqual(self.claude_calls(), [])
+        self.assert_short_buttons()
+
+    def test_broken_config(self):
+        broken = {"common": [], "projects": {"demo": {"values": 5, "rules": [1, {}], "off": "x"}, "x": 3}}
+        self.start(old_state(config=broken))
+        self.assertIsNone(self.option(self.run_prompt("hello"), "--settings"))
+        self.tap("sg:-:perm", f"ru:{DEMO}")
+        self.said("No rules yet.")
+
+
+class GitRulesTests(SettingsCase):
+    def setUp(self):
+        super().setUp()
+        subprocess.run(["git", "init", "-q", str(self.tmp / "home/projects/demo")], check=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(self.tmp / "home")})
+
+    def test_block_is_sent_when_needed_and_never_shown(self):
+        self.start(old_state())
+        first = self.run_prompt("one")["prompt"]
+        self.assertTrue(first.startswith("one\n\n<git-rules>\n"), first)
+        for part in ("Commit: only when the user asks.", "Push: only when", "one short", "earlier commits",
+                     "only author"):
+            self.assertIn(part, first)
+        self.assertNotIn("Blocked", first)
+        self.assertEqual(self.run_prompt("two")["prompt"], "two")
+        self.tap(f"sv:{DEMO}:commit:done", f"sv:{DEMO}:message:free")
+        changed = self.run_prompt("three")["prompt"]
+        self.assertIn("without asking", changed)
+        self.assertNotIn("one short", changed)
+        self.assertEqual(self.run_prompt("/x")["prompt"], "/x")
+        self.assertEqual(self.run_prompt("/compact")["prompt"], "/compact")
+        self.assertIn("<git-rules>", self.run_prompt("four")["prompt"])
+        self.message("/history")
+        self.said("(last")
+        self.press(f"export:{SID}")
+        document = self.wait(lambda: self.tg.of("sendDocument"), "export")[0]["body"]
+        history_text = [t for t in self.tg.texts() if "(last" in t][0]
+        self.assertNotIn("git-rules", history_text)
+        self.assertNotIn("<git-rules>\nThe user", document.replace("answer to", ""))
+        self.assertNotIn("git-rules", json.dumps(self.state()["sessions"]))
+
+    def test_never_and_hours_are_enforced(self):
+        self.start(old_state())
+        self.tap(f"sv:{DEMO}:commit:never", "sv:-:hours:Mon-Fri 08:00-17:00")
+        call = self.run_prompt("one")
+        self.assertIn("Blocked Mon-Fri 08:00-17:00", call["prompt"])
+        settings = json.loads(self.option(call, "--settings"))
+        self.assertEqual(settings["permissions"], {"deny": ["Bash(git commit *)"]})
+        hook = settings["hooks"]["PreToolUse"][0]
+        self.assertEqual(hook["matcher"], "Bash")
+        argument = hook["hooks"][0]["command"].split()[-1]
+        found = json.loads(__import__("base64").b64decode(argument))
+        # without a remote only push is bound to the hours
+        self.assertEqual([(r["pattern"], r["hours"]) for r in found],
+                         [("Bash(git commit *)", None), ("Bash(git push *)", "Mon-Fri 08:00-17:00")])
+        self.assertIn('"deny"', hook_event("git -C . commit -m x", argument).stdout)
+
+
+class RuleTests(SettingsCase):
+    def rules(self, project=None):
+        config = self.state()["config"]
+        return (config["projects"].get(project, {}) if project else config["common"]).get("rules", [])
+
+    def add(self, scope, text):
+        self.tap(f"rn:{scope}")
+        self.message(text)
+        self.sync()
+
+    def settings(self):
+        call = self.run_prompt("go")
+        return json.loads(self.option(call, "--settings") or "null")
+
+    def test_add_change_confirm_and_delete(self):
+        self.start(old_state())
+        self.add("-", "sudo")
+        self.said("Added. Choose")
+        first = self.rules()[0]
+        self.assertEqual((first["pattern"], first["action"], first["hours"]), ("Bash(sudo *)", "ask", None))
+        self.add("-", "sudo *")
+        self.said("exists already")
+        self.add("-", "x" * 201)
+        self.said("too long")
+        self.add("-", "*")
+        everything = self.rules()[1]["id"]
+        self.tap(f"ra:-:{everything}:allow")
+        self.said("Sure?")
+        self.assertEqual(self.rules()[1]["action"], "ask")
+        self.tap(f"ry:-:{everything}")
+        self.assertEqual(self.rules()[1]["action"], "allow")
+        self.tap(f"rd:-:{everything}", f"rh:-:{first['id']}:own")
+        self.message("Mon-Fri 8-17")
+        self.said("Asks first Mon-Fri 08:00-17:00")
+        self.assertEqual([r["hours"] for r in self.rules()], ["Mon-Fri 08:00-17:00"])
+        self.assert_short_buttons()
+
+    def test_project_overrides_and_suggestions(self):
+        self.start(old_state())
+        self.tap("rs:-", "rs:-:0", "rs:-:0", "rs:-:7")
+        self.assertEqual([(r["action"], r["pattern"]) for r in self.rules()],
+                         [("ask", "Bash(rm -rf *)"), ("allow", "Bash(npm test *)")])
+        remove, test = (r["id"] for r in self.rules())
+        self.assertEqual(self.settings()["permissions"],
+                         {"ask": ["Bash(rm -rf *)"], "allow": ["Bash(npm test *)"]})
+        self.tap(f"rx:{DEMO}:{test}", f"rc:{DEMO}:{remove}")
+        own = self.rules("demo")[0]["id"]
+        self.tap(f"ra:{DEMO}:{own}:deny", f"ra:{DEMO}:{remove}:allow")
+        self.said("This rule no longer exists.")
+        settings = self.settings()
+        self.assertEqual(settings["permissions"], {"deny": ["Bash(rm -rf *)"]})
+        self.assertIn("--hook", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        self.tap(f"ru:{DEMO}")
+        view = self.last("switched off here")
+        labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(labels[:2], ["🚫 ✅ Bash(npm test *)", "📌 ⛔ Bash(rm -rf *)"])
+        self.tap(f"rd:-:{test}")
+        self.assertEqual(self.state()["config"]["projects"]["demo"]["off"], [])
+        self.assert_short_buttons()
+
+
+class RequestCase(SettingsCase):
+    def ask_for(self, word, part):
+        """Send a prompt that makes Claude ask; return the message with the buttons."""
+        self.message(word)
+        return self.shown(part)
+
+    def shown(self, part):
+        return self.wait(lambda: next((p for p in self.tg.of("sendMessage")
+                                       if part in p["text"] and self.buttons(p)[:1][0:1]
+                                       and self.buttons(p)[0].startswith("rq:")), None), f"request {part!r}")
+
+    def button(self, view, label):
+        return next(b["callback_data"] for row in view["reply_markup"]["inline_keyboard"]
+                    for b in row if b["text"] == label)
+
+    def answer(self, view, label, icon="🔐"):
+        self.press(self.button(view, label), text=f"{icon} x", message_id=view["message_id_sent"])
+
+    def replies(self, count=1):
+        path = self.tmp / "replies.log"
+
+        def read():
+            found = path.read_text().splitlines() if path.exists() else []
+            return len(found) >= count and [json.loads(x) for x in found]
+        return self.wait(read, f"{count} replies")
+
+    def reply(self):
+        return self.replies()[-1]["response"]
+
+    def closed(self, part):
+        return self.wait(lambda: next((p for p in self.tg.of("editMessageText") if part in p["text"]), None),
+                         f"closed {part!r}")
+
+    def idle(self):
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+
+class ApprovalTests(RequestCase):
+    def test_allow_once_and_double_tap(self):
+        self.start(old_state())
+        view = self.ask_for("askperm", "wants to use Bash")
+        for part in ("Make a folder", "<pre>mkdir abc &amp;&amp; touch x", "Bash(mkdir abc *)\nBash(touch x)", "denied at"):
+            self.assertIn(part, view["text"])
+        self.said("🔐 Waiting for your answer")
+        self.message("another")
+        self.said("waiting for your answer above")
+        self.message("yes please, allow it")    # text is never an approval
+        self.sync()
+        self.press(self.button(view, "✅ Allow once"), sender=999, text="🔐 x")
+        self.sync()
+        self.assertFalse((self.tmp / "replies.log").exists())
+        self.answer(view, "✅ Allow once")
+        self.answer(view, "✅ Allow once")
+        self.answer(view, "❌ Deny")
+        self.said("answer to askperm")
+        self.said("answer to another")
+        self.assertEqual([r["response"] for r in self.replies()],
+                         [{"behavior": "allow", "updatedInput": {"command": "mkdir abc && touch x",
+                                                                "description": "Make a folder"}}])
+        self.assertEqual(self.closed("Allowed once.")["reply_markup"], {"inline_keyboard": []})
+        self.assertNotIn("No longer open.", self.tg.texts())
+        self.assertEqual(self.state()["config"]["projects"].get("demo", {}).get("rules", []), [])
+        self.assert_short_buttons()
+
+    def test_deny_and_deny_with_a_reason(self):
+        self.start(old_state())
+        self.answer(self.ask_for("askperm", "wants to use"), "❌ Deny")
+        self.said("answer to askperm")
+        self.assertEqual(self.reply()["behavior"], "deny")
+        self.idle()
+        view = self.ask_for("askrule", "rm -rf build")
+        self.assertNotIn("✅ Always in this project", json.dumps(view, ensure_ascii=False))
+        self.answer(view, "✏️ Deny and say why")
+        self.said("Send the reason.")
+        self.message("keep that folder")
+        self.said("answer to askrule")
+        self.assertIn("keep that folder", self.replies(2)[1]["response"]["message"])
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_always_stores_the_shown_rules(self):
+        self.start(old_state())
+        self.answer(self.ask_for("askperm", "wants to use"), "✅ Always in this project")
+        self.said("answer to askperm")
+        self.assertEqual(self.reply()["updatedPermissions"], [{
+            "type": "addRules", "behavior": "allow", "destination": "session",
+            "rules": [{"toolName": "Bash", "ruleContent": "mkdir abc *"},
+                      {"toolName": "Bash", "ruleContent": "touch x"}]}])
+        self.assertEqual([(r["action"], r["pattern"]) for r in self.state()["config"]["projects"]["demo"]["rules"]],
+                         [("allow", "Bash(mkdir abc *)"), ("allow", "Bash(touch x)")])
+
+    def test_long_command_is_a_file(self):
+        self.start(old_state())
+        view = self.ask_for("asklong", "complete in the file above")
+        self.assertIn("x" * 5000, self.tg.of("sendDocument")[0]["body"])
+        self.assertNotIn("xxxx", view["text"])
+        self.answer(view, "❌ Deny")
+        self.said("answer to asklong")
+
+    def test_command_that_cannot_be_shown_is_denied(self):
+        self.tg.faults["sendDocument"] = ["400"]
+        self.start(old_state())
+        self.message("asklong")
+        self.said("answer to asklong")
+        self.assertEqual(self.reply()["behavior"], "deny")
+
+    def test_automatic_deny_shows_nothing(self):
+        self.start(old_state())
+        self.tap(f"sv:{DEMO}:approvals:deny")
+        self.run_prompt("askperm")
+        self.assertIn("Approvals are switched off", self.reply()["message"])
+        self.assertNotIn("wants to use", " ".join(self.tg.texts("sendMessage")))
+
+    def test_two_at_once_answered_in_reverse(self):
+        self.start(old_state())
+        self.message("asktwice")
+        first, second = self.shown("first one"), self.shown("second one")
+        self.assertIn("(subagent)", second["text"])
+        self.answer(second, "✅ Allow once")
+        self.answer(first, "❌ Deny")
+        self.said("answer to asktwice")
+        self.assertEqual([(r["request_id"], r["response"]["behavior"]) for r in self.replies(2)],
+                         [("r2", "allow"), ("r1", "deny")])
+
+    def test_stop_closes_the_request(self):
+        self.start(old_state())
+        view = self.ask_for("askperm", "wants to use")
+        self.message("/stop")
+        self.said("Stopped.")
+        self.closed("Closed, the task was stopped.")
+        self.answer(view, "✅ Allow once")
+        self.sync()
+        self.assertNotIn("No longer open.", self.tg.texts())
+
+    def test_old_button_after_a_restart(self):
+        self.start(old_state())
+        view = self.ask_for("askperm", "wants to use")
+        self.restart()
+        self.answer(view, "✅ Allow once")
+        self.said("No longer open.")
+        self.assertFalse((self.tmp / "replies.log").exists())
+
+    def test_unknown_and_cancelled_requests(self):
+        self.start(old_state())
+        self.message("oddrequest")
+        self.said("answer to oddrequest")
+        self.assertEqual(self.replies()[0]["subtype"], "error")
+        self.idle()
+        self.ask_for("cancelled", "never mind")
+        (self.tmp / "cancel").touch()
+        self.closed("No longer needed.")
+        self.said("answer to cancelled")
+
+
+class TimeoutTests(RequestCase):
+    env = {"TIME_FACTOR": "0.0005"}    # 1 h -> 1.8 s
+
+    def test_no_answer_is_a_denial(self):
+        self.start(old_state())
+        view = self.ask_for("askperm", "wants to use")
+        self.said("answer to askperm")
+        self.assertIn("No answer in time", self.reply()["message"])
+        self.closed("No answer in time, denied.")
+        self.answer(view, "✅ Allow once")
+        self.sync()
+        self.assertEqual(len(self.replies()), 1)
+
+    def test_reason_after_the_request_has_closed(self):
+        self.start(old_state())
+        self.answer(self.ask_for("askperm", "wants to use"), "✏️ Deny and say why")
+        self.said("answer to askperm")
+        self.idle()
+        self.message("too late")
+        self.said("no longer open, your text goes to Claude")
+        self.said("answer to too late")
+
+
+class QuestionTests(RequestCase):
+    def test_three_in_turn(self):
+        self.start(old_state())
+        view = self.ask_for("askmany", "(1/3) · One")
+        self.assertIn("• A: about A", view["text"])
+        self.answer(view, "B", "❓")
+        second = self.shown("(2/3)")
+        self.answer(view, "A", "❓")    # a second tap on the old question
+        self.answer(second, "Done", "❓")
+        self.said("Choose something")
+        self.answer(second, "E", "❓")
+        self.answer(second, "C", "❓")
+        markup = self.wait(lambda: len(self.tg.of("editMessageReplyMarkup")) == 2
+                           and self.tg.of("editMessageReplyMarkup")[-1], "marks")
+        self.assertEqual([row[0]["text"] for row in markup["reply_markup"]["inline_keyboard"]][:3],
+                         ["✅ C", "D", "✅ E"])
+        self.answer(second, "Done", "❓")
+        self.answer(self.shown("(3/3)"), "Skip", "❓")
+        self.said("answer to askmany")
+        answers = self.reply()["updatedInput"]["answers"]
+        self.assertEqual((answers["First?"], answers["Second?"]), ("B", "C, E"))
+        self.assertIn("skipped", answers["Third?"])
+        self.assertNotIn("Not allowed", " ".join(self.tg.texts()))
+        self.assert_short_buttons()
+
+    def test_own_answer_by_button_and_as_plain_text(self):
+        self.start(old_state())
+        view = self.ask_for("askone", "Which colour?")
+        self.answer(view, "✏️ Own answer", "❓")
+        self.said("Send your answer.")
+        self.message("green")
+        self.said("answer to askone")
+        self.idle()
+        self.ask_for("askone again", "Which colour?")
+        self.wait(lambda: len([p for p in self.tg.of("sendMessage") if "Which colour?" in p["text"]]) == 2, "second")
+        time.sleep(0.2)
+        self.message("/x")    # commands are queued, never an answer
+        self.said("waiting for your answer above")
+        self.message("yellow")
+        self.said("Taken as your answer")
+        self.said("answer to askone again")
+        self.assertEqual([r["response"]["updatedInput"]["answers"]["Which colour?"] for r in self.replies(2)],
+                         ["green", "yellow"])
+
+    def test_text_of_another_session_is_no_answer(self):
+        self.start(old_state())
+        view = self.ask_for("askone", "Which colour?")
+        self.press(f"use:{9:08d}-0000-0000-0000-000000000000")
+        self.message("hello")
+        self.said("answer to hello")
+        self.assertFalse((self.tmp / "replies.log").exists())
+        self.answer(view, "Red", "❓")
+        self.said("answer to askone")
+
+    def test_send_later_wins(self):
+        self.start(old_state())
+        view = self.ask_for("askone", "Which colour?")
+        self.press("later:1h")
+        self.message("do this later")
+        self.said("Scheduled for")
+        self.answer(view, "Red", "❓")
+        self.said("answer to askone")
+        self.assertEqual(self.reply()["updatedInput"]["answers"], {"Which colour?": "Red"})
+
+
+class PlanTests(RequestCase):
+    def plan(self, label):
+        view = self.ask_for("askplan", "has a plan")
+        self.assertIn("Do the thing.", view["text"])
+        self.answer(view, label, "📋")
+
+    def test_approve(self):
+        self.start(old_state())
+        for label, mode in (("✅ Approve, continue in Auto", "auto"),
+                            ("✏️ Approve, ask before commands", "acceptEdits")):
+            (self.tmp / "replies.log").unlink(missing_ok=True)
+            self.plan(label)
+            self.assertEqual(self.reply()["updatedPermissions"],
+                             [{"type": "setMode", "mode": mode, "destination": "session"}])
+            self.idle()
+            self.tg.calls.clear()
+
+    def test_keep_planning_with_a_comment(self):
+        self.start(old_state())
+        self.plan("🔁 Keep planning")
+        self.said("Send what should change")
+        self.message("smaller steps")
+        self.said("answer to askplan")
+        self.assertIn("smaller steps", self.reply()["message"])
+
+    def test_keep_planning_without_comment(self):
+        self.start(old_state())
+        self.plan("🔁 Keep planning")
+        self.said("Send what should change")
+        prompt = self.tg.of("sendMessage")[-1]
+        self.press(self.button(prompt, "No comment"))
+        self.said("answer to askplan")
+        self.assertEqual(self.reply()["behavior"], "deny")
+
+
+class BackgroundTests(RequestCase):
+    def test_answers_arrive_one_by_one(self):
+        self.start(old_state())
+        self.message("background")
+        self.said("Still running in the background: dev server")
+        self.assertNotIn("background finished", " ".join(self.tg.texts()))
+        (self.tmp / "task-done").touch()
+        self.said("background finished")
+        self.idle()
+        answers = [t for t in self.tg.texts("sendMessage") if t.startswith("✅")]
+        self.assertEqual(len(answers), 2, answers)
+        self.assertNotIn("Done.", answers[1])
+
+    def test_queued_message_ends_an_endless_command(self):
+        self.start(old_state())
+        self.message("endless")
+        self.said("Still running")
+        self.message("next")
+        self.said("Background tasks were ended: sleep forever")
+        self.said("answer to next")
+
+
+class BackgroundLimitTests(RequestCase):
+    env = {"BACKGROUND_TIME": "0.5"}
+
+    def test_silent_background_work_is_ended(self):
+        self.start(old_state())
+        self.message("endless")
+        self.said("Background tasks were ended")
+        self.idle()
+
+
+class TaskTimeTests(RequestCase):
+    env = {"TIME_FACTOR": "0.0008"}    # 30 min -> 1.44 s, answer limit 1 h -> 2.9 s
+
+    def test_note_continue_and_queue(self):
+        self.start(old_state())
+        self.tap(f"sv:{DEMO}:tasktime:30m")
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+        self.message("next")
+        self.said("Stopped after 30 min (longest task time).")
+        self.said("answer to next")
+        stop = [p for p in self.tg.of("sendMessage") if "longest task time" in p["text"]][0]
+        data = stop["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(data["text"], "▶️ Continue")
+        self.press(data["callback_data"], text="⛔ x")
+        self.said("answer to Continue the last task")
+
+    def test_waiting_for_the_user_does_not_count(self):
+        self.start(old_state())
+        self.tap(f"sv:{DEMO}:tasktime:30m")
+        view = self.ask_for("askperm", "wants to use")
+        time.sleep(2)
+        self.answer(view, "✅ Allow once")
+        self.said("answer to askperm")
+        self.assertNotIn("longest task time", " ".join(self.tg.texts()))
+
+
+def project_id(name):
+    return hashlib.sha1(name.encode()).hexdigest()[:12]
+
+
+GIT_IDENTITY = {"GIT_AUTHOR_NAME": "Tester", "GIT_AUTHOR_EMAIL": "tester@example.com",
+                "GIT_COMMITTER_NAME": "Tester", "GIT_COMMITTER_EMAIL": "tester@example.com"}
+
+# Stands in for git: logs its arguments and never calls the real one.
+STUB_GIT = r"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+box = Path(__file__).parent
+args = sys.argv[3:] if sys.argv[1] == "-C" else sys.argv[1:]
+with open(box / "log", "a") as f:
+    f.write(json.dumps(args) + "\n")
+if "status" in args:
+    print("# branch.oid abc\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +2 -0\n? a.txt")
+elif args[:2] == ["remote", "get-url"]:
+    print("https://example.com/me/demo")
+elif args == ["remote"]:
+    print("origin")
+elif args[0] == "clone":
+    Path(args[-1]).mkdir()
+elif args[0] == "pull" and (box / "fail").exists():
+    print("refused by the device: https://secret-value@example.com/me/demo")
+    sys.exit(1)
+"""
+
+
+class ProjectCase(SettingsCase):
+    def setUp(self):
+        super().setUp()
+        self.demo = self.tmp / "home/projects/demo"
+        self.env = {**self.env, **GIT_IDENTITY}
+
+    def folders(self):
+        return sorted(p.name for p in (self.tmp / "home/projects").iterdir())
+
+    def git(self, *args, check=True):
+        return subprocess.run(["git", "-C", str(self.demo), *args], check=check, capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"], "HOME": str(self.tmp / "home"), **GIT_IDENTITY})
+
+    def use_stub(self):
+        box = self.tmp / "stub"
+        box.mkdir()
+        (box / "git").write_text(STUB_GIT)
+        (box / "git").chmod(0o755)
+        self.env["PATH"] = f"{box}{os.pathsep}{os.environ['PATH']}"
+        return box
+
+    def calls(self):
+        try:
+            return [json.loads(x) for x in (self.tmp / "stub/log").read_text().splitlines()]
+        except OSError:
+            return []
+
+
+class ProjectTests(ProjectCase):
+    def test_three_kinds_names_and_command(self):
+        self.start(old_state())
+        self.tap("projects")
+        self.assertIn("newproj", self.buttons(self.last("Tap a project")))
+        self.tap("newproj")
+        self.assertEqual(self.buttons(self.last("New project</b>")), ["nk:local", "nk:git", "nk:clone", "projects"])
+        self.tap("nk:local")
+        for count, bad in enumerate(("../x", ".x", "-x", "a/b", "x" * 65, "demo"), 2):
+            self.message(bad)
+            self.said("Send the name of the project", count)
+        self.assertEqual(self.folders(), ["demo"])
+        self.message("alpha one")
+        self.said("📂 local")
+        self.tap("newproj", "nk:git")
+        self.message("beta")
+        self.said("Git, no remote")
+        self.assertTrue((self.tmp / "home/projects/beta/.git").is_dir())
+        self.message("/newproject gamma")
+        self.said("Created.", 3)
+        self.message("/newproject ../up")
+        self.said("Use letters")
+        self.message("/newproject")
+        self.said("New project</b>", 2)
+        self.assertEqual(self.folders(), ["alpha one", "beta", "demo", "gamma"])
+        self.assertFalse((self.tmp / "home/up").exists())
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_waiting_message_and_old_settings(self):
+        shutil.rmtree(self.demo)    # without any project the message still waits
+        self.start(old_state(sessions={}, current=None, project=None,
+                             config={"projects": {"delta": {"values": {"mode": "plan"}}}}))
+        self.message("keep me")
+        view = self.last("In which project")
+        self.assertIn("newproj", self.buttons(view))
+        self.tap("newproj", "nk:local")
+        self.message("delta")
+        created = self.last("Created.")
+        send = next(d for d in self.buttons(created) if d.startswith(f"np:{project_id('delta')}:"))
+        self.assertNotIn("delta", self.state()["config"]["projects"])
+        self.press(send)
+        self.said("answer to keep me")
+
+    def test_clone_asks_for_the_url(self):
+        self.use_stub()
+        self.start(old_state(config={"projects": {"tool": {"values": {"mode": "plan"}}}}))
+        self.message("/clone")
+        self.said("Send the URL")
+        self.message("https://user:password@example.com/me/tool")
+        self.said("Not accepted")
+        self.assertEqual(self.calls(), [])
+        self.message("https://example.com/me/tool")
+        self.said("tool is here")
+        self.assertIn("clone", [c[0] for c in self.calls()])
+        self.assertNotIn("tool", self.state()["config"]["projects"])
+
+
+class GitPageTests(ProjectCase):
+    def test_add_git_and_commit_without_remote(self):
+        self.start(old_state())
+        self.tap(f"gg:{DEMO}")
+        self.assertIn(f"ga:{DEMO}", self.buttons(self.last("has no Git")))
+        self.tap(f"ga:{DEMO}")
+        self.assertEqual(self.buttons(self.last("Branch: main"))[:1], [f"gr:{DEMO}"])
+        (self.demo / "a.txt").write_text("a")
+        (self.demo / ".env").write_text("x")
+        self.tap(f"gc:{DEMO}")
+        view = self.last("Commit all in demo")["text"]
+        self.assertIn("?? a.txt", view)
+        self.assertIn("look like secrets: .env", view)
+        (self.demo / "late.txt").write_text("b")
+        self.message("first try")
+        self.said("files changed meanwhile")
+        self.assertNotEqual(self.git("log", check=False).returncode, 0)
+        self.message("first commit")
+        self.said("✅ Commit")
+        self.assertEqual(self.git("log", "--format=%s").stdout, "first commit\n")
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_remote_urls(self):
+        self.git("init", "-q", "-b", "main")
+        self.start(old_state())
+        self.tap(f"gr:{DEMO}")
+        for count, bad in enumerate(("https://user:password@example.com/a/b", "--upload-pack=x",
+                                     "file:///tmp/x", "https://token@example.com/a/b"), 1):
+            self.message(bad)
+            self.said("Not accepted", count)
+        self.assertEqual(self.git("remote").stdout, "")
+        self.message("https://example.com/me/demo")
+        self.said("Remote: https://example.com/me/demo")
+        self.tap(f"gr:{DEMO}")
+        self.message("git@example.com:me/other.git")
+        self.said("Remote: git@example.com:me/other.git")
+
+    def test_hours_block_commit_and_push(self):
+        self.use_stub()
+        (self.demo / ".git").mkdir()
+        self.start(old_state(config={"common": {"values": {"hours": "Mon-Sun 00:00-24:00"}}}))
+        for count, data in enumerate(("gc", "gu", "guy"), 1):
+            self.tap(f"{data}:{DEMO}")
+            self.said("Blocked Mon-Sun", count)
+        self.assertFalse({"add", "commit", "push"} & {c[0] for c in self.calls()})
+
+    def test_commit_push_pull_with_remote(self):
+        box = self.use_stub()
+        (self.demo / ".git").mkdir()
+        self.start(old_state())
+        self.tap(f"gg:{DEMO}")
+        page = self.last("Ahead 2")
+        self.assertEqual(self.buttons(page)[:3], [f"gc:{DEMO}", f"gl:{DEMO}", f"gu:{DEMO}"])
+        self.tap(f"gc:{DEMO}")
+        self.message("-m tricky")
+        self.said("✅ Commit")
+        self.assertIn(["add", "-A"], self.calls())
+        self.assertIn(["commit", "-m", "-m tricky"], self.calls())
+        self.tap(f"gu:{DEMO}")
+        self.said("Push 2 commits of main")
+        self.assertNotIn("push", [c[0] for c in self.calls()])
+        self.tap(f"guy:{DEMO}")
+        self.said("✅ Push")
+        self.assertIn(["push"], self.calls())
+        self.tap(f"gl:{DEMO}")
+        self.said("✅ Pull")
+        self.assertIn(["pull", "--ff-only"], self.calls())
+        (box / "fail").touch()
+        self.tap(f"gl:{DEMO}")
+        self.said("Pull failed")
+        self.assertIn("refused by the device", " ".join(self.tg.texts()))
+        self.assertNotIn("secret-value", " ".join(self.tg.texts()))
+        self.assertFalse([c for c in self.calls() if any("force" in a for a in c)])
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+
+class IgnoreTests(ProjectCase):
+    def test_only_missing_lines_and_exceptions_stay(self):
+        self.git("init", "-q")
+        (self.demo / "main.py").write_text("")
+        before = "!.github/\n*.log\n__pycache__/"    # no final newline
+        (self.demo / ".gitignore").write_text(before)
+        self.start(old_state())
+        self.tap(f"gt:{DEMO}:private", f"gp:{DEMO}")
+        self.said("nothing is removed")
+        self.assertEqual((self.demo / ".gitignore").read_text(), before)
+        self.tap(f"gw:{DEMO}")
+        self.said("lines added")
+        text = (self.demo / ".gitignore").read_text()
+        self.assertTrue(text.startswith(before + "\n# Private dot files\n.*\n!.github/\n!.gitignore\n# General\n"),
+                        text)
+        lines = text.split("\n")
+        self.assertEqual((lines.count("*.log"), lines.count("__pycache__/")), (1, 1))
+        self.assertLess(lines.index("# General"), lines.index("# Python"))
+        self.assertEqual(self.git("check-ignore", "-q", ".github/x", check=False).returncode, 1)
+        self.assertEqual(self.git("check-ignore", "-q", ".env", check=False).returncode, 0)
+        self.tap(f"gp:{DEMO}")
+        self.said("already there")
+
+    def test_symlink_is_refused(self):
+        outside = self.tmp / "outside"
+        outside.write_text("keep\n")
+        (self.demo / ".gitignore").symlink_to(outside)
+        self.start(old_state())
+        self.tap(f"gp:{DEMO}", f"gw:{DEMO}")
+        self.said("not a normal file", 2)
+        self.assertEqual(outside.read_text(), "keep\n")
+
+
+class TipTests(ProjectCase):
+    def test_tips_actions_and_hiding(self):
+        (self.demo / "package.json").write_text("{}")
+        self.start(old_state())
+        self.tap(f"p:{DEMO}")
+        self.assertIn(f"tp:{DEMO}", self.buttons(self.last("Tap a session")))
+        self.tap(f"tp:{DEMO}")
+        view = self.buttons(self.last("· tips"))
+        self.assertEqual([d for d in view if d.startswith("ta:")],
+                         [f"ta:{DEMO}:git", f"ta:{DEMO}:ignore", f"ta:{DEMO}:readme"])
+        self.tap(f"ta:{DEMO}:readme")
+        self.wait((self.demo / "README.md").exists, "readme")
+        self.assertEqual((self.demo / "README.md").read_text(), "# demo\n")
+        self.tap(f"ta:{DEMO}:git")
+        self.said("Branch: main")
+        (self.demo / ".env").write_text("x")
+        self.tap(f"tp:{DEMO}")
+        secret = next(d for d in self.buttons(self.last("look like secrets")) if d.startswith(f"ta:{DEMO}:secrets-"))
+        self.tap(secret)
+        self.wait((self.demo / ".gitignore").exists, "ignore file")
+        self.assertEqual((self.demo / ".gitignore").read_text(), "/.env\n")
+        self.tap(f"tx:{DEMO}:remote")
+        self.assertIn("remote", self.state()["config"]["projects"]["demo"]["tips"])
+        (self.demo / "server.pem").write_text("x")
+        self.tap(f"tp:{DEMO}")
+        self.said("server.pem")
+        self.assertNotIn("no remote: the history", self.last("server.pem")["text"])
+
+
+class ScanTests(InProcess, unittest.TestCase):
+    def test_types_secrets_and_bounded_scan(self):
+        bot = self.bot
+        root = bot.PROJECTS / "demo"
+        (root / "sub").mkdir(parents=True)
+        (root / "node_modules").mkdir()
+        (root / "node_modules" / "x.go").write_text("")
+        (root / "sub" / "a.tex").write_text("")
+        (root / "manage.py").write_text("")
+        (root / "link").symlink_to(root / "node_modules")
+        self.assertEqual(bot.detect_types("demo"), ["python", "django", "latex"])
+        for name in (".env", ".env.prod", "a/b.pem", "id_rsa"):
+            self.assertTrue(bot.looks_secret(name), name)
+        for name in (".env.example", "a.py", "id_rsa.pub"):
+            self.assertFalse(bot.looks_secret(name), name)
+        for n in range(600):
+            (root / f"f{n}").write_text("")
+        self.assertLessEqual(len(bot.scan("demo")), bot.SCAN_LIMIT)
+
+
+class LayoutTests(ProjectCase):
+    def test_every_view_has_short_buttons(self):
+        name = "n" * 64
+        root = self.tmp / "home/projects" / name
+        root.mkdir()
+        (root / "main.py").write_text("")
+        (root / ".env").write_text("")
+        self.start(old_state(sessions={SID: session(name, 1)}))
+        scope = project_id(name)
+        self.tap("projects", "new", "newproj", "sessions", f"p:{scope}", f"ga:{scope}", f"gg:{scope}",
+                 f"gi:{scope}", f"gt:{scope}:terraform", f"gp:{scope}", f"tp:{scope}", f"sg:{scope}",
+                 f"sg:{scope}:git", f"so:{scope}:hours", f"ru:{scope}", f"gr:{scope}", f"gc:{scope}")
+        self.assert_short_buttons()
 
 
 if __name__ == "__main__":

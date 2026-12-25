@@ -19,8 +19,8 @@ if args[:2] == ["-p", "/usage"]:
                           "Current session: 26% used \u00b7 29m of 5h \u00b7 resets Dec 25, 7:40am (Europe/Berlin)\n"
                           "Current week (all models): 8% used \u00b7 day 4 of 7 \u00b7 resets Dec 28, 12pm (Europe/Berlin)"}))
     sys.exit(0)
-prompt = sys.stdin.read()
-words = prompt.split("\n\n<prompt-style")[0]    # the style text selects nothing
+prompt = json.loads(sys.stdin.readline())["message"]["content"]
+words = prompt.split("\n\n<prompt-style")[0].split("\n\n<git-rules")[0]    # these texts select nothing
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ)}) + "\n")
@@ -45,6 +45,47 @@ def use(ident, name, parent=None, **given):
 def done(ident, text="ok", error=False, parent=None):
     emit(type="user", parent_tool_use_id=parent, message={"content": [
         {"type": "tool_result", "tool_use_id": ident, "content": text, "is_error": error}]})
+
+
+def request(tool, given, ident="r1", **extra):
+    emit(type="control_request", request_id=ident,
+         request={"subtype": "can_use_tool", "tool_name": tool, "input": given, **extra})
+
+
+def reply():
+    """The next line the bot writes to stdin, also noted in replies.log."""
+    response = json.loads(sys.stdin.readline())["response"]
+    with open(Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("replies.log"), "a") as log:
+        log.write(json.dumps(response) + "\n")
+    return response
+
+
+def ask(tool, extra=None, **given):
+    use("a1", tool, **given)
+    request(tool, given, **(extra or {}))
+    response = reply()
+    done("a1", error=(response.get("response") or {}).get("behavior") != "allow")
+
+
+def wait_for(name):
+    release = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name(name)
+    while not release.exists():
+        time.sleep(0.02)
+
+
+def tasks(*items):
+    emit(type="system", subtype="background_tasks_changed",
+         tasks=[{"task_id": i, "task_type": "local_bash", "description": d} for i, d in items])
+
+
+def question(text, *labels, many=False, header=""):
+    return {"question": text, "header": header, "multiSelect": many,
+            "options": [{"label": x, "description": f"about {x}"} for x in labels]}
+
+
+def suggestion(*contents):
+    return {"permission_suggestions": [{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                                        "rules": [{"toolName": "Bash", "ruleContent": c} for c in contents]}]}
 
 
 def limits(five, seven=0.08):
@@ -89,7 +130,56 @@ if "noresult" in words:
 if "fail" in words:
     emit(type="result", is_error=True, result="it failed")
     sys.exit(1)
+if "askperm" in words:
+    ask("Bash", suggestion("mkdir abc *", "touch x"), command="mkdir abc && touch x", description="Make a folder")
+if "askrule" in words:
+    ask("Bash", {**suggestion("rm *"), "decision_reason_type": "rule"}, command="rm -rf build")
+if "asklong" in words:
+    ask("Bash", command="echo " + "x" * 5000)
+if "askone" in words:
+    ask("AskUserQuestion", questions=[question("Which colour?", "Red", "Blue")])
+if "askmany" in words:
+    ask("AskUserQuestion", questions=[question("First?", "A", "B", header="One"),
+                                      question("Second?", "C", "D", "E", many=True),
+                                      question("Third?", "F", "G")])
+if "askplan" in words:
+    ask("ExitPlanMode", plan="# The plan\nDo the thing.")
+if "asktwice" in words:
+    request("Bash", {"command": "first one"}, "r1")
+    request("Bash", {"command": "second one"}, "r2", agent_id="agent")
+    reply()
+    reply()
+if "oddrequest" in words:
+    emit(type="control_request", request_id="odd", request={"subtype": "something_new"})
+    reply()
+if "cancelled" in words:
+    request("Bash", {"command": "never mind"})
+    wait_for("cancel")
+    emit(type="control_cancel_request", request_id="r1")
+if "background" in words:
+    tasks(("1", "dev server"))
+    emit(type="result", is_error=False, result="started")
+    wait_for("task-done")
+    tasks()
+    emit(type="system", subtype="init")
+    emit(type="result", is_error=False, result="background finished")
+    emit(type="result", is_error=False, result="", num_turns=0)
+    for _ in sys.stdin:
+        pass
+    sys.exit(0)
+if "endless" in words:
+    tasks(("1", "sleep forever"))
+    emit(type="result", is_error=False, result="started")
+    for _ in range(600):
+        emit(type="keep_alive")
+        time.sleep(0.05)
+    sys.exit(0)
+if words.startswith("/compact") or "autocompact" in words:
+    emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
 emit(type="result", is_error=False, result=f"answer to {words}")
 if "hang" in words:
     # a background process that keeps stdout open
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+sys.stdout.flush()
+for _ in sys.stdin:    # like the real one: exits when stdin is closed
+    pass

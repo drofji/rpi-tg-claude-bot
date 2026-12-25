@@ -5,11 +5,15 @@ Telegram chat. The bot serves exactly one Telegram user.
 
 ## Features
 
-- Projects (folders under `~/projects`, add with `/clone URL`) and several
+- Projects (folders under `~/projects`: new local folder, new Git repository or
+  clone) and several
   sessions per project; history, export, rename, compact, delete.
 - Sessions of all projects in one list, grouped by project.
 - Sessions unused for 12 hours are deleted automatically (can be switched off).
 - Messages are queued per session; a limited number of sessions run in parallel.
+- A Git page per project, `.gitignore` templates and scripted tips.
+- Settings for all projects or one, command rules, Git rules.
+- Claude's requests for permission and its questions as buttons.
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
 - Live progress while Claude works, and the list of steps afterwards.
 - Prompt styles, built in or your own.
@@ -84,8 +88,10 @@ Keyboard: `📁 Projects`, `💬 Sessions`, `➕ New` / `🎛 Settings`, `📊 U
 
 Menu: Stop buttons for running tasks, Projects, Sessions, New session, History,
 Prompt style, Work mode, Send later, Scheduled, and under More: Compact, Delete
-session, Clone project, Updates, Usage, Status.
-Settings: Work mode, Prompt style, Progress detail, Auto-delete after 12 h.
+session, New project, Updates, Usage, Status.
+Settings: the groups Claude (work mode, prompt style, model, effort), Git,
+Permissions (command rules) and Sessions (auto-delete after 12 h), plus
+Progress detail.
 
 The active session determines the active project.
 
@@ -93,8 +99,9 @@ The active session determines the active project.
   project it starts at once).
 - A message, file or voice message sent while no session is active is kept until
   you choose the project, then sent there. `Cancel` discards it.
-- `📁 Projects` lists the projects, most recently used first. Tapping one shows
-  its sessions and `➕ New session here`; looking changes nothing.
+- `📁 Projects` lists the projects, most recently used first, and `➕ New
+  project`. Tapping one shows its kind, its sessions, `➕ New session here`,
+  `🌿 Git`, `⚙️ Project settings` and tips; looking changes nothing.
 - `💬 Sessions` lists the sessions of all projects, grouped by project, the most
   recently used project first. Tap a session to continue it.
 
@@ -106,11 +113,86 @@ switching it on again, nothing is deleted for 12 hours.
 - `/menu`, `/projects`, `/new`, `/sessions`, `/history`, `/status`, `/mode`
 - `/settings`, `/style`, `/usage`, `/help`
 - `/rename Title`, `/compact`, `/delete`, `/stop`
-- `/clone URL`
+- `/newproject Name`, `/clone URL` (without a URL the bot asks for it)
 - `/in 5h Text`, `/at 18:30 Text`, `/at 24.12. 09:00 Text`, `/jobs`
   (at most 365 days ahead; without text Claude continues where it left off)
 
 Any other text, including other slash commands, goes to Claude.
+
+## Settings
+
+`🎛 Settings` holds the common values for all projects. A project can differ:
+`📁 Projects` → project → `⚙️ Project settings`. There `🌐` marks a common value
+and `📌` one that only this project has; `Use common` and `Reset all to common`
+go back.
+
+Git settings (commit and push: when asked, when work is finished or never;
+message style and language; author; blocked hours) apply to projects with a Git
+repository. They are added to your message when Claude does not have them yet.
+Blocked hours use the system's local time and accept own input such as
+`Mon-Fri 08:00-17:00`. Stricter rules of the system still apply.
+
+## Projects and Git
+
+`➕ New project` creates a local folder, a folder with Git (branch `main`) or a
+clone. Names may use letters, digits, spaces and `. _ -`, up to 64 characters.
+A message that waits for a project can be sent to the new one.
+
+`🌿 Git` on a project page shows branch, changes, ahead and behind, and the
+remote. Without Git it offers `Add Git`. Buttons:
+
+- `Commit all` lists the files first, warns about names that look like secrets
+  and commits only if the list is still the same when you send the message.
+- `Pull` (fast-forward only), `Push` (asks first), `Set remote` (`https://` or
+  `git@`, never with a password or token in the URL).
+
+Nothing is ever forced, and the bot never deletes a project. Your blocked hours
+apply to `Commit all` (only with a remote) and `Push`. A commit or push setting
+of "never" binds Claude only, not your own buttons. Git is run as `git` from
+`PATH`; a refusal from your system is shown to you.
+
+`📄 .gitignore` offers templates for common kinds of projects. After a preview
+only missing lines are appended; nothing is removed, and a symlink is not
+touched. With `Private dot files`, your `!` exceptions are repeated after `.*`.
+
+`💡 Tips` on the project page point out missing Git, `.gitignore` lines, README
+or remote, and files that look like secrets. Each can be hidden per project.
+The checks are simple file name rules and can miss things.
+
+## Command rules
+
+`Permissions` → `📜 Command rules`: ✅ allow, ❓ ask or ⛔ deny a command, for all
+projects or one, optionally only at certain hours. `npm *` means every `npm`
+command; a tool name such as `WebFetch` works too. Deny wins over ask, ask over
+allow. A project rule replaces the common rule with the same pattern, and a
+project can switch a common rule off. `💡 Suggestions` adds common rules with
+one tap; nothing is on by default.
+
+With hours, ✅ and ❓ rules deny the command outside the window; a ⛔ rule with
+hours counts only inside it.
+
+This is a guard rail against mistakes, **not a security boundary**: what scripts,
+aliases or other programs run is not seen, and ❓ and ✅ rules do not recognise
+forms such as `git -C folder ...`.
+
+## Approvals and questions
+
+When Claude needs permission, the bot shows the complete command or change (long
+ones as a file) with `Allow once`, `Deny` and `Deny and say why`. Where Claude
+suggests a rule, `Always in this project` stores exactly the rules shown. Only a
+button gives permission, never a text message. `Permissions` → `Approvals` →
+`deny automatically` turns the questions for permission off.
+
+Claude's questions come one at a time with a button per option, `Own answer` and
+`Skip`; a plain text message answers a question of the active session. A plan
+can be approved to go on in Auto or asking before commands (both only for this
+task), or sent back with a comment.
+
+Without an answer a request is denied after the `Answer time limit` (default
+1 h). A waiting task keeps its place among the parallel ones. `Sessions` →
+`Longest task time` stops a task that works too long (waiting does not count);
+queued messages still run. Background work keeps a task open and is ended after
+1 h of silence, or soon if messages are queued and only shell commands are left.
 
 ## Usage limits
 
