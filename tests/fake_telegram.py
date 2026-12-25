@@ -11,7 +11,7 @@ class FakeTelegram:
         self.updates = []
         self.faults = {}       # method -> list of "429", "502", "drop", "400"
         self.files = {}        # file_id -> bytes
-        self.delays = {}       # file_id -> seconds before the download answers
+        self.delays = {}       # file_id or method -> seconds before the answer
         self.cond = threading.Condition()
         self.next_update = 1
         self.next_message = 100
@@ -54,7 +54,9 @@ class FakeTelegram:
                     return self.reply(502, b"<html>Bad Gateway</html>", "text/html")
                 if fault == "400":
                     return self.reply(400, {"ok": False, "description": "Bad Request"})
-                self.reply(200, {"ok": True, "result": fake.result(method, params)})
+                result = fake.result(method, params)
+                time.sleep(fake.delays.get(method, 0))    # the call hangs
+                self.reply(200, {"ok": True, "result": result})
 
         class Server(ThreadingHTTPServer):
             def handle_error(self, request, client_address):

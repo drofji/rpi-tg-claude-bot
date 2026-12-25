@@ -14,7 +14,8 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
 - `state.json`, previous version in `state.json.bak`. A damaged file is set
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
-  `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`.
+  `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
+  `usage`, `warned`, `styles`, `style`, `progress`, `input`, `whatsnew`.
 - `outbox.json`: messages that could not be delivered, sent again later.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
@@ -23,7 +24,15 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
-- Old inline buttons and old German keyboard labels keep working.
+- Old inline buttons and old keyboard labels keep working.
+- A progress message is edited by its own thread, at most every 4 s (more slowly
+  after a Telegram 429), so Claude's output is always read.
+- The prompt style is appended to the user message as a
+  `<prompt-style name="…">` block, not as a system prompt, to keep the session's
+  prompt cache. `visible()` removes it wherever a prompt is shown.
+- Usage comes from `rate_limit_event` in the stream and from
+  `claude -p /usage` (in an empty directory, at most every 5 minutes, or every
+  30 s with Refresh).
 
 ## Environment
 
@@ -40,7 +49,8 @@ Optional:
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
-  `EXIT_GRACE` (30), `CLONE_TIMEOUT` (900)
+  `EXIT_GRACE` (30), `CLONE_TIMEOUT` (900), `PROGRESS_EVERY` (4),
+  `PROGRESS_IDLE` (15)
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,

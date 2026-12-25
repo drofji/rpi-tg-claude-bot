@@ -9,6 +9,9 @@ Telegram chat. The bot serves exactly one Telegram user.
   sessions per project; history, export, rename, compact, delete.
 - Messages are queued per session; a limited number of sessions run in parallel.
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
+- Live progress while Claude works, and the list of steps afterwards.
+- Prompt styles, built in or your own.
+- 5-hour and weekly usage with the time until reset.
 - Scheduled messages ("Send later", `/in`, `/at`); after a usage limit the task
   continues by itself once the limit resets.
 - File uploads; optional local transcription of voice messages ([`voice/`](voice)).
@@ -74,19 +77,56 @@ listed in [`bot/README.md`](bot/README.md).
 
 ## Commands and buttons
 
-Keyboard: `📁 Projects`, `💬 Sessions`, `➕ New session`, `⛔ Stop`,
-`ℹ️ Status`, `☰ Menu`.
+Keyboard: `📁 Projects`, `💬 Sessions`, `➕ New` / `🎛 Settings`, `📊 Usage`,
+`⛔ Stop` / `☰ Menu`.
 
-Menu: Projects, Sessions, New session, History, Scheduled, Mode, and under
-More: Compact, Delete session, Clone project, Send later, Updates, Status.
+Menu: Stop buttons for running tasks, Projects, Sessions, New session, History,
+Prompt style, Work mode, Send later, Scheduled, and under More: Compact, Delete
+session, Clone project, Updates, Usage, Status.
+Settings: Work mode, Prompt style, Progress detail.
 
 - `/menu`, `/projects`, `/new`, `/sessions`, `/history`, `/status`, `/mode`
+- `/settings`, `/style`, `/usage`, `/help`
 - `/rename Title`, `/compact`, `/delete`, `/stop`
 - `/clone URL`
 - `/in 5h Text`, `/at 18:30 Text`, `/at 24.12. 09:00 Text`, `/jobs`
   (at most 365 days ahead; without text Claude continues where it left off)
 
 Any other text, including other slash commands, goes to Claude.
+
+## Usage limits
+
+`📊 Usage` shows both windows with a bar, the reset time and the age of the
+data. A short form appears below answers, while Claude works, and in Menu and
+Status:
+
+```
+🟢 5h 26% · 3 h 10 min left | week 8% · 3 d 8 h left
+```
+
+🟡 from 80 %, 🔴 from 95 %, with one warning each per window. The numbers come
+from Claude Code while it works; when they are old, the bot asks
+`claude -p /usage`, which does not count against the limits.
+
+## Progress
+
+The progress message shows the current step, the last finished steps (✓/✗), the
+task list, the number of changed files, commands and agents, running subagents
+and queued messages. Its `🔎` button switches between Normal, Detailed and
+Compact. Passwords and tokens that are easy to recognise are blanked out; do not
+rely on that. `🧾 Steps` below an answer lists all steps (last 20 runs, until the
+bot restarts).
+
+## Prompt styles
+
+A style is a short instruction added to the end of each message you send:
+Standard (nothing), ✨ Improve, 🔍 Thorough, ⚡ Brief, ❓ Ask first. It is
+independent of the work mode and is not added to slash commands, "Continue" or
+"Retry". You never see it in titles or history.
+
+Own styles (up to 20): `/style` → `➕ Add style`, send a name, then the text.
+For example, name `Teacher`, text `Explain each change in two plain sentences.`
+The `✏️` button next to a style shows, renames, edits or deletes it.
 
 ## Updates
 

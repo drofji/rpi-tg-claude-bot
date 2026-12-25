@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # LANGUAGE RULE: this bot is ALWAYS in English. Every message, button, command description, log line and comment must be written in English, whatever language the user or developer writes in.
 """Telegram front end for the Claude Code CLI. Standard library only."""
+import datetime
 import hashlib
 import html
 import http.client
@@ -18,13 +19,14 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zoneinfo
 from pathlib import Path
 
 # realpath: the running release must not change when the "current" symlink moves.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -51,6 +53,8 @@ TICK = number("SCHEDULER_TICK", 5.0)
 RETRY_DELAY = number("RETRY_DELAY", 2.0)
 EXIT_GRACE = number("EXIT_GRACE", 30.0)
 CLONE_TIMEOUT = number("CLONE_TIMEOUT", 900.0)
+PROGRESS_EVERY = number("PROGRESS_EVERY", 4.0)    # least time between two progress edits
+PROGRESS_IDLE = number("PROGRESS_IDLE", 15.0)     # edit at least this often (running time)
 ALLOWED = int(os.environ["ALLOWED_USER"])
 TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-sig").strip()
 
@@ -79,22 +83,62 @@ COMMANDS = {
     "in": "Send later: /in 5h Text",
     "at": "Send at a time: /at 18:30 Text",
     "jobs": "Scheduled messages",
+    "settings": "Settings",
+    "style": "Choose the prompt style",
+    "usage": "Usage limits",
+    "help": "Short guide",
 }
+KEYBOARD = (("📁 Projects", "💬 Sessions", "➕ New"),
+            ("🎛 Settings", "📊 Usage", "⛔ Stop"),
+            ("☰ Menu",))
 BUTTONS = {
     "📁 Projects": "projects",
     "💬 Sessions": "sessions",
-    "➕ New session": "new",
+    "➕ New": "new",
+    "🎛 Settings": "settings",
+    "📊 Usage": "usage",
     "⛔ Stop": "stop",
-    "ℹ️ Status": "status",
     "☰ Menu": "menu",
 }
 # Keyboards of earlier versions stay usable.
 LEGACY_BUTTONS = {
+    "➕ New session": "new",
+    "ℹ️ Status": "status",
     "📁 Projekte": "projects",
     "➕ Neue Session": "new",
     "⛔ Stopp": "stop",
     "☰ Menü": "menu",
 }
+ANSWER_IN = " Answer in the language of the user's message."
+STYLES = {    # id: (name, instruction)
+    "std": ("Standard", ""),
+    "improve": ("✨ Improve", "First rewrite the request into a precise task (goal, context, limits, "
+                "acceptance criteria), show it in at most 5 lines, then carry it out. Do not change its "
+                "meaning or add scope. Name real ambiguities." + ANSWER_IN),
+    "thorough": ("🔍 Thorough", "Check carefully, consider edge cases and test your work. "
+                 "Say what you could not verify." + ANSWER_IN),
+    "brief": ("⚡ Brief", "Give the shortest useful answer." + ANSWER_IN),
+    "ask": ("❓ Ask first", "If anything is unclear, first ask at most 3 questions and change "
+            "nothing." + ANSWER_IN),
+}
+MAX_STYLES, MAX_NAME, MAX_TEXT, INPUT_TIME = 20, 30, 2000, 600
+BLOCK = re.compile(r'\n*<prompt-style name="[^"\n]*">\n.*?\n</prompt-style>\s*$', re.S)
+DETAILS = {"normal": "Normal", "detailed": "Detailed", "compact": "Compact"}
+WINDOWS = {"five_hour": ("5h", "5-hour window"), "seven_day": ("week", "Week (all models)")}
+HELP = """**How it works**
+Just write: your message goes to Claude in the current session.
+📁 Projects: choose a folder. 💬 Sessions: switch. ➕ New: fresh session.
+🎛 Settings: work mode, prompt style, progress detail.
+📊 Usage: your 5-hour and weekly limits.
+⛔ Stop: end the running task. ☰ Menu: everything else.
+/clone URL adds a project. /rename Title renames the session.
+/in 5h Text or /at 18:30 Text sends a message later.
+Files and voice messages can be sent directly."""
+WHATS_NEW = """**What's new in 0.2.0**
+📊 Usage: limits and time until reset, also below answers.
+🔎 Progress: steps, tasks and agents while Claude works.
+✨ Prompt styles, including your own.
+🎛 Settings and a new keyboard. /help shows a short guide."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -116,6 +160,11 @@ resumed = set()   # sessions restarted after a usage limit, one at a time
 lanes = {}        # session id -> input waiting behind a download or transcription
 slots = set()     # sessions that currently run Claude
 clones = set()
+started_at = {}   # session id -> start of the running task
+progresses = {}   # session id -> Progress
+run_steps = {}    # id -> (title, steps) of the last finished runs
+views = {}        # message id -> name of the view it shows
+usage_refresh = {"running": False, "tried": 0.0}
 polled = False
 last_report = None
 closing = False
@@ -136,8 +185,9 @@ def child_env():
 # ---------------------------------------------------------------- Telegram
 
 class TelegramError(RuntimeError):
-    def __init__(self, message, network=False):
+    def __init__(self, message, network=False, code=None, retry_after=0):
         super().__init__(redact(message))
+        self.code, self.retry_after = code, retry_after
         self.network = network    # True: worth sending again later
 
 
@@ -157,7 +207,8 @@ def request(req, what, timeout=30, attempts=4):
             retry = (body.get("parameters") or {}).get("retry_after")
             temporary = e.code == 429 or e.code >= 500
             if not temporary or last:
-                raise TelegramError(f"{what}: {e.code} {body.get('description')}", temporary) from None
+                raise TelegramError(f"{what}: {e.code} {body.get('description')}", temporary,
+                                    e.code, retry or 0) from None
             if retry:
                 wait = retry + min(1, RETRY_DELAY)
         except (OSError, ValueError, KeyError, http.client.HTTPException) as e:
@@ -238,8 +289,7 @@ def keyboard(rows):
 
 
 def reply_keyboard():
-    labels = list(BUTTONS)
-    return {"keyboard": [[{"text": t} for t in labels[i:i + 3]] for i in range(0, len(labels), 3)],
+    return {"keyboard": [[{"text": t} for t in row] for row in KEYBOARD],
             "resize_keyboard": True, "is_persistent": True}
 
 
@@ -294,7 +344,7 @@ def flush_outbox():
             write_json(OUTBOX_FILE, box)
 
 
-def show(text, rows=None):
+def show(text, rows=None, name=None):
     """Menus and confirmations replace the message whose button was pressed."""
     message_id, view.edit = getattr(view, "edit", None), None
     if message_id and units(text) < 3500:
@@ -303,13 +353,19 @@ def show(text, rows=None):
                 text=to_html(text), parse_mode="HTML", link_preview_options={"is_disabled": True},
                 reply_markup=keyboard(rows or []))
             view.shown = message_id
+            views[message_id] = name
             return
         except TelegramError as e:
             if "not modified" in str(e):
+                views[message_id] = name
                 return
             log("edit failed:", e)
     msg = send(text, rows)
     view.shown = msg["message_id"] if msg else None
+    if msg:
+        views[view.shown] = name
+        for old in list(views)[:-50]:
+            views.pop(old, None)
 
 
 def send_file(name, content, kind="text/markdown"):
@@ -388,10 +444,17 @@ def load():
 state, load_warning = load()
 for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode", "auto"),
                     ("jobs", []), ("queues", {}), ("uploads", {}), ("running", {}),
-                    ("interrupted", {}), ("retry", {}), ("skipped", {})):
+                    ("interrupted", {}), ("retry", {}), ("skipped", {}),
+                    ("usage", {}), ("warned", {}), ("styles", {}), ("style", "std"), ("progress", "normal")):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
+if state["style"] not in STYLES and state["style"] not in state["styles"]:
+    state["style"] = "std"
+if state["progress"] not in DETAILS:
+    state["progress"] = "normal"
+if "whatsnew" not in state and not state["sessions"]:
+    state["whatsnew"] = __version__    # a new installation has nothing to compare with
 queues = state["queues"]    # session id -> waiting prompts
 uploads = state["uploads"]  # session id -> files to mention in the next message
 
@@ -456,7 +519,7 @@ def history(sid):
         content = e.get("message", {}).get("content", "")
         if isinstance(content, list):
             content = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
-        content = content.strip()
+        content = (visible(content) if e["type"] == "user" else content).strip()
         if content and not content.startswith(("<command-", "<local-command")):
             out.append((e["type"], content))
     return out
@@ -464,7 +527,7 @@ def history(sid):
 
 def resume_prompt(sid, prompt):
     """Do not repeat a prompt that Claude has already received."""
-    seen = any(r == "user" and t == prompt.strip() for r, t in history(sid)[-6:])
+    seen = any(r == "user" and t == visible(prompt).strip() for r, t in history(sid)[-6:])
     return CONTINUE if seen else prompt
 
 
@@ -491,13 +554,394 @@ def installing():
     return (updates.read_status("claudebot") or {}).get("state") == "installing"
 
 
-# ---------------------------------------------------------------- Claude
+# ---------------------------------------------------------------- Prompt styles
+
+def visible(prompt):
+    """A prompt as the user wrote it, without the style block."""
+    return BLOCK.sub("", prompt)
+
+
+def style_name(style):
+    if style in STYLES:
+        return STYLES[style][0]
+    return state["styles"].get(style, {}).get("name", "Standard")
+
+
+def styled(prompt):
+    """Attach the chosen style to a new message of the user. Never to commands."""
+    style = state["style"]
+    text = STYLES[style][1] if style in STYLES else state["styles"].get(style, {}).get("text", "")
+    if not text or prompt.startswith("/") or prompt == CONTINUE:
+        return prompt
+    # Part of the message, not of the system prompt: that would drop the prompt cache.
+    name = re.sub(r'["<>\n]', "", style_name(style))
+    text = text.replace("</prompt-style>", "")
+    return f'{prompt}\n\n<prompt-style name="{name}">\n{text}\n</prompt-style>'
+
+
+# ---------------------------------------------------------------- Usage limits
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def record_usage(found):
+    """found: window -> (fraction used, reset time or None)."""
+    if not found:
+        return
+    warnings = []
+    with lock:
+        for name, (used, reset) in found.items():
+            old = state["usage"].get(name) or {}
+            known = old.get("resetsAt")
+            # /usage rounds to minutes: keep the exact time if it means the same one.
+            if known and (reset is None and known > time.time() or reset and abs(reset - known) < 600):
+                reset = known
+            state["usage"][name] = {"utilization": used, "resetsAt": reset}
+            level = 95 if used >= 0.95 else 80 if used >= 0.8 else 0
+            seen_reset, seen_level = state["warned"].get(name) or (0, 0)
+            if abs((reset or 0) - seen_reset) >= 600:
+                seen_level = 0
+            if level > seen_level and not (reset and reset <= time.time()):
+                state["warned"][name] = [reset or 0, level]
+                left = f", resets in {duration(reset - time.time())}" if reset else ""
+                warnings.append(f"{'🔴' if level == 95 else '🟡'} {WINDOWS[name][1]}: "
+                                f"{round(used * 100)}% used{left}.")
+        state["usage"]["at"] = time.time()
+        save()
+    if warnings:    # sent aside: the caller may be reading Claude's output
+        threading.Thread(target=send, args=("\n".join(warnings),), daemon=True).start()
+
+
+def usage_from_event(info):
+    windows = info.get("unifiedWindows")
+    found = {}
+    for name in WINDOWS:
+        window = windows.get(name) if isinstance(windows, dict) else None
+        if isinstance(window, dict) and is_number(window.get("utilization")):
+            reset = window.get("resetsAt")
+            found[name] = (window["utilization"], reset if is_number(reset) else None)
+    record_usage(found)
+
+
+def parse_reset(text):
+    """'resets Dec 25, 7:40am (Europe/Berlin)' -> timestamp, or None if in doubt."""
+    m = re.search(r"resets ([A-Z][a-z]{2}) (\d{1,2}), (\d{1,2})(?::(\d\d))?(am|pm) \(([\w/+-]+)\)", text)
+    if not m:
+        return None
+    try:
+        month = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split().index(m[1]) + 1
+        hour = int(m[3]) % 12 + (12 if m[5] == "pm" else 0)
+        zone = zoneinfo.ZoneInfo(m[6])
+        now = time.time()
+        year = time.localtime(now).tm_year
+        for y in (year, year + 1, year - 1):
+            ts = datetime.datetime(y, month, int(m[2]), hour, int(m[4] or 0), tzinfo=zone).timestamp()
+            if now - 3600 <= ts <= now + 8 * 86400:
+                return ts
+    except Exception:
+        pass
+    return None
+
+
+def parse_usage(text):
+    found = {}
+    for name, head in (("five_hour", "Current session"), ("seven_day", "Current week (all models)")):
+        m = re.search(re.escape(head) + r":\s*(\d{1,3}(?:\.\d+)?)% used([^\n]*)", str(text))
+        if m:
+            found[name] = (float(m[1]) / 100, parse_reset(m[2]))
+    return found
+
+
+def fetch_usage():
+    """Ask Claude Code for the limits; this costs none of them."""
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            r = subprocess.run([CLAUDE, "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
+                               cwd=folder, env=child_env(), capture_output=True, text=True,
+                               errors="replace", timeout=60, stdin=subprocess.DEVNULL, start_new_session=True)
+        found = parse_usage(json.loads(r.stdout)["result"])
+        if not found:
+            log("usage: nothing understood")
+        record_usage(found)
+    except Exception as e:
+        log("usage failed:", type(e).__name__, e)
+
+
+def refresh_usage(forced=False, done=None):
+    """Start a refresh in the background if one is due; return True if started."""
+    with lock:
+        now = time.time()
+        if usage_refresh["running"] or now - usage_refresh["tried"] < (30 if forced else 300):
+            return False
+        if not forced and now - state["usage"].get("at", 0) < 600:
+            return False
+        usage_refresh.update(running=True, tried=now)
+
+    def job():
+        try:
+            fetch_usage()
+            if done:
+                done()
+        except Exception as e:
+            log("usage view failed:", repr(e))
+        finally:
+            usage_refresh["running"] = False
+    threading.Thread(target=job, daemon=True).start()
+    return True
+
+
+def duration(seconds):
+    minutes = max(0, int(seconds // 60))
+    if minutes >= 1440:
+        return f"{minutes // 1440} d {minutes % 1440 // 60} h"
+    if minutes >= 60:
+        return f"{minutes // 60} h {minutes % 60} min"
+    return f"{minutes} min"
+
+
+def usage_windows():
+    """(name, percent, reset time or None) of every known window."""
+    for name in WINDOWS:
+        window = state["usage"].get(name)
+        if window:
+            used, reset = window["utilization"], window.get("resetsAt")
+            if reset and reset <= time.time():
+                used, reset = 0, None
+            yield name, round(used * 100), reset
+
+
+def mark(percent):
+    return "🔴" if percent >= 95 else "🟡" if percent >= 80 else "🟢"
+
+
+def usage_line():
+    parts, highest = [], 0
+    for name, percent, reset in usage_windows():
+        highest = max(highest, percent)
+        parts.append(f"{WINDOWS[name][0]} {percent}%" + (f" · {duration(reset - time.time())} left" if reset else ""))
+    return f"{mark(highest)} " + " | ".join(parts) if parts else ""
+
+
+def show_usage(note=""):
+    text = ["📊 **Usage**"]
+    for name, percent, reset in usage_windows():
+        filled = min(10, round(percent / 10))
+        block = f"\n**{WINDOWS[name][1]}**\n{mark(percent)} {'▓' * filled}{'░' * (10 - filled)} {percent}%"
+        if reset:
+            block += f"\nResets {when(reset)} ({duration(reset - time.time())} left)"
+        text.append(block)
+    if len(text) == 1:
+        text.append("No data yet.")
+    elif state["usage"].get("at"):
+        text.append(f"\nData from {duration(time.time() - state['usage']['at'])} ago.")
+    if note:
+        text.append(note)
+    show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("⬅️ Back", "menu")]], "usage")
+
+
+def open_usage(forced=False):
+    """Show what is known and replace it once fresh data has arrived."""
+    pending = []
+
+    def done():
+        message_id = pending[0] if pending else None
+        if message_id and views.get(message_id) == "usage":
+            view.edit = message_id
+            show_usage()
+    ready = threading.Event()
+
+    def later():
+        ready.wait(30)
+        done()
+    started = refresh_usage(forced, later)
+    note = ""
+    if forced:
+        note = "Refreshing …" if started else "Just refreshed, try again in a moment."
+    show_usage(note)
+    pending.append(getattr(view, "shown", None))
+    ready.set()
+
+
+# ---------------------------------------------------------------- Progress
+
+SECRETS = (
+    (re.compile(r"(?i)((?:password|passwd|token|secret|api[_-]?key)\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|[^\s&;\"']+)"),
+     r"\1***"),
+    (re.compile(r"(?i)(bearer\s+)[\w.~+/=-]+"), r"\1***"),
+    (re.compile(r"(https?://)[^/\s@]+:[^/\s@]+@"), r"\1***@"),
+)
+
+
+def hide_secrets(text):
+    for pattern, replacement in SECRETS:
+        text = pattern.sub(replacement, text)
+    return redact(text)
+
+
+def shorten(text, size=80):
+    return text if len(text) <= size else text[:size - 1] + "…"
+
 
 def describe(block):
     i = block.get("input") or {}
     detail = (i.get("description") or i.get("command") or i.get("file_path")
               or i.get("pattern") or i.get("url") or i.get("query") or "")
-    return f"🔧 {block.get('name')}: {str(detail).splitlines()[0][:120] if detail else ''}"
+    detail = hide_secrets(str(detail)).strip().split("\n")[0]
+    # Paths inside a project are shown without the leading folders.
+    if detail.startswith(f"{PROJECTS}/"):
+        detail = detail[len(str(PROJECTS)) + 1:].partition("/")[2] or detail
+    return shorten(f"🔧 {block.get('name')}: {detail}")
+
+
+class Progress:
+    """What one run is doing, collected from Claude's stream-json events."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.start = time.time()
+        self.note = "Claude is working …"
+        self.steps = []      # main steps: {"id", "text", "ok": None, True or False}
+        self.agents_now = {}  # tool id -> [description, current step]
+        self.tasks = {}      # id -> [subject, status]
+        self.created = {}    # tool id of TaskCreate -> provisional task id
+        self.files = set()
+        self.commands = self.agents = 0
+        self.text = ""
+        self.force = False
+
+    def feed(self, event):
+        message = event.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            return
+        parent = event.get("parent_tool_use_id")
+        with self.lock:
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    self.tool(block, parent)
+                elif block.get("type") == "tool_result":
+                    self.result(block)
+                elif block.get("type") == "text" and event.get("type") == "assistant" and not parent:
+                    self.text = str(block.get("text") or "").strip() or self.text
+
+    def tool(self, block, parent):
+        name, ident = block.get("name"), block.get("id")
+        args = block.get("input") if isinstance(block.get("input"), dict) else {}
+        if name == "Bash":
+            self.commands += 1
+        elif name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+            self.files.add(args.get("file_path") or args.get("notebook_path"))
+        elif name in ("Task", "Agent"):
+            self.agents += 1
+        if parent:    # belongs to a subagent, not a step of its own
+            if parent in self.agents_now:
+                self.agents_now[parent][1] = describe(block)
+        elif name == "TodoWrite":
+            todos = args.get("todos") if isinstance(args.get("todos"), list) else []
+            self.tasks = {str(n): [str(t.get("content", "")), t.get("status")]
+                          for n, t in enumerate(todos, 1) if isinstance(t, dict)}
+        elif name == "TaskCreate":
+            self.created[ident] = str(len(self.tasks) + 1)
+            self.tasks[self.created[ident]] = [str(args.get("subject", "")), "pending"]
+        elif name == "TaskUpdate":
+            task = self.tasks.get(str(args.get("taskId")))
+            if task:
+                task[:] = [str(args.get("subject") or task[0]), args.get("status") or task[1]]
+                if task[1] == "deleted":
+                    del self.tasks[str(args.get("taskId"))]
+        else:
+            self.steps.append({"id": ident, "text": describe(block), "ok": None})
+            if name in ("Task", "Agent"):
+                self.agents_now[ident] = [shorten(hide_secrets(str(args.get("description", "agent"))), 50), ""]
+
+    def result(self, block):
+        ident = block.get("tool_use_id")
+        self.agents_now.pop(ident, None)
+        given = self.created.pop(ident, None)
+        real = re.search(r"#(\d+)", str(block.get("content")))
+        if given and real and given in self.tasks:
+            self.tasks[real[1]] = self.tasks.pop(given)
+        for step in self.steps:
+            if step["id"] == ident:
+                step["ok"] = not block.get("is_error")
+
+    def counters(self):
+        found = (("files", len(self.files)), ("commands", self.commands), ("agents", self.agents))
+        return " · ".join(f"{name} {n}" for name, n in found if n)
+
+    def lines(self):
+        marks = {True: "✓", False: "✗", None: "·"}
+        return [f"{marks[s['ok']]} {s['text']}" for s in self.steps]
+
+    def body(self, sid, detail):
+        with self.lock:
+            current = next((s for s in reversed(self.steps) if s["ok"] is None), None)
+            out = [f"▶ {current['text']}" if current else self.note]
+            if detail != "compact":
+                done = [line for s, line in zip(self.steps, self.lines()) if s["ok"] is not None]
+                out += done[-(10 if detail == "detailed" else 4):]
+                if self.tasks:
+                    finished = sum(t[1] == "completed" for t in self.tasks.values())
+                    active = next((t[0] for t in self.tasks.values() if t[1] == "in_progress"), "")
+                    out.append(shorten(f"📋 {finished}/{len(self.tasks)} {active}", 100))
+                if self.counters():
+                    out.append(self.counters())
+                for description, step in list(self.agents_now.values())[:5]:
+                    out.append(shorten(f"🤖 {description}: {step or 'starting'}", 100))
+                if queues.get(sid):
+                    out.append(f"📨 {len(queues[sid])} queued")
+                if detail == "detailed" and self.text:
+                    out.append("\n" + shorten(hide_secrets(self.text), 500))
+        text = "\n".join(out)
+        limits = usage_line()
+        while units(text) > 3200:
+            text = text[:len(text) - 100] + "…"
+        return text + (f"\n\n{limits}" if limits else "")
+
+
+def progress_params(sid, progress, body):
+    head = f"⏳ {label(sid)} · {elapsed(time.time() - progress.start)}"
+    rows = [[("⛔ Stop", f"stop:{sid}"), (f"🔎 {DETAILS[state['progress']]}", f"progress:{sid}")]]
+    return dict(chat_id=ALLOWED, text=f"{head}\n{body}", reply_markup=keyboard(rows))
+
+
+def elapsed(seconds):
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} s"
+    return f"{seconds // 60} min {seconds % 60:02d} s" if seconds < 3600 else duration(seconds)
+
+
+def report_progress(sid, progress, message_id, done, body):
+    """Own thread: only the newest state is sent, and Claude's output is never held up."""
+    last, gap, blocked = time.time(), PROGRESS_EVERY, 0.0
+    while not done.wait(min(0.2, PROGRESS_EVERY)):
+        try:
+            now = time.time()
+            if now < blocked:
+                continue
+            new = progress.body(sid, state["progress"])
+            since = now - last
+            if not (progress.force or new != body and since >= gap or since >= PROGRESS_IDLE):
+                continue
+            if progress.note.startswith("Waiting") and not since >= PROGRESS_IDLE:
+                continue
+            progress.force = False
+            if done.is_set():
+                break
+            last, body = now, new
+            api("editMessageText", _timeout=10, _attempts=1, message_id=message_id,
+                **progress_params(sid, progress, new))
+        except TelegramError as e:
+            if e.code == 429:
+                gap = min(60, gap * 2)
+                blocked = time.time() + max(e.retry_after, gap)
+                body = None
+        except Exception as e:
+            log("progress failed:", repr(e))
 
 
 def submit(sid, prompt, announce=True):
@@ -509,6 +953,7 @@ def submit(sid, prompt, announce=True):
             queues.setdefault(sid, []).append(prompt)
         else:
             running[sid] = None
+            started_at[sid] = time.time()
             state["running"][sid] = prompt
         save()
     if queued:
@@ -568,17 +1013,6 @@ def worker(sid, prompt):
         report()
 
 
-def status_message(sid, text, message_id=None):
-    """Create or update the progress message; a failure never stops the task."""
-    params = dict(chat_id=ALLOWED, text=f"⏳ {label(sid)}\n{text}",
-                  reply_markup=keyboard([[("⛔ Stop", f"stop:{sid}")]]))
-    if message_id:
-        quiet("editMessageText", message_id=message_id, **params)
-        return message_id
-    msg = quiet("sendMessage", **params)
-    return msg and msg["message_id"]
-
-
 def signal_group(proc, sig):
     try:
         os.killpg(proc.pid, sig)
@@ -622,21 +1056,42 @@ def run(sid, prompt):
     is_command = prompt.startswith("/")
     with lock:
         if s["title"] in UNNAMED and not is_command:
-            s["title"] = " ".join(prompt.split())[:40]
+            s["title"] = " ".join(visible(prompt).split())[:40]
         s["updated"] = time.time()
         save()
         full = len(slots) >= MAX_PARALLEL
-    status = status_message(sid, f"Waiting for a free slot ({MAX_PARALLEL} tasks are running)."
-                            if full else "Claude is working …")
+    progress = progresses[sid] = Progress()
+    if full:
+        progress.note = f"Waiting for a free slot ({MAX_PARALLEL} tasks are running)."
+    body = progress.body(sid, state["progress"])
+    # A failure here never stops the task.
+    sent = quiet("sendMessage", **progress_params(sid, progress, body))
+    status = sent and sent["message_id"]
+    done = threading.Event()
+    reporter = None
+    if status:
+        reporter = threading.Thread(target=report_progress, args=(sid, progress, status, done, body), daemon=True)
+        reporter.start()
+    try:
+        return follow(sid, prompt, s, progress)
+    finally:
+        done.set()
+        progresses.pop(sid, None)
+        if reporter:
+            reporter.join(1)
+        if status and not closing:
+            quiet("deleteMessage", chat_id=ALLOWED, message_id=status)
+
+
+def follow(sid, prompt, s, progress):
+    """Run Claude and send the answer; return a time if a usage limit was hit."""
     with lock:
-        waited = full
         while len(slots) >= MAX_PARALLEL and sid not in stopped:
-            waited = True
+            progress.force = True    # show the change as soon as a slot is free
             slot_free.wait(0.5)
         if sid not in stopped:
             slots.add(sid)
-    if waited and status and sid not in stopped:
-        status_message(sid, "Claude is working …", status)
+    progress.note = "Claude is working …"
 
     args = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose",
             "--permission-mode", state["mode"], "--permission-prompts", "none",
@@ -649,7 +1104,7 @@ def run(sid, prompt):
                                     stderr=subprocess.STDOUT, start_new_session=True)
             running[sid] = proc
 
-    result, compacted, noise, last_edit, start = None, None, [], 0.0, time.time()
+    result, compacted, noise, start = None, None, [], time.time()
     limited, reset, credits = False, None, False
     if proc:
         try:
@@ -664,6 +1119,12 @@ def run(sid, prompt):
             except (ValueError, AttributeError):
                 noise = (noise + [line.strip()])[-15:]
                 continue
+            try:
+                progress.feed(e)
+                if kind == "rate_limit_event":
+                    usage_from_event(e.get("rate_limit_info") or {})
+            except Exception as error:
+                log("event not understood:", repr(error))
             if kind == "result":
                 result = e
             elif e.get("subtype") == "compact_boundary":
@@ -675,18 +1136,12 @@ def run(sid, prompt):
                     credits = info.get("errorCode") == "credits_required"
             elif kind == "assistant":
                 limited = limited or e.get("error") == "rate_limit"
-                tools = [b for b in e["message"].get("content", []) if b.get("type") == "tool_use"]
-                if status and tools and time.time() - last_edit > 3:
-                    last_edit = time.time()
-                    status_message(sid, describe(tools[-1]), status)
         try:
             proc.wait(EXIT_GRACE)
         except subprocess.TimeoutExpired:
             terminate(proc, 2)
     if closing:
         return
-    if status:
-        quiet("deleteMessage", chat_id=ALLOWED, message_id=status)
 
     with lock:
         was_stopped = sid in stopped
@@ -695,9 +1150,19 @@ def run(sid, prompt):
         return
     if limited and not credits and (result is None or result.get("is_error")):
         return max(reset or 0, time.time() + 60) if reset else time.time() + 1800
+    rows = []
+    if progress.steps:
+        rid = uuid.uuid4().hex[:12]
+        with lock:
+            run_steps[rid] = (label(sid), progress.lines())
+            for old in list(run_steps)[:-20]:
+                del run_steps[old]
+        rows.append([("🧾 Steps", f"steps:{rid}")])
+    limits = usage_line()
+    limits = f"\n\n{limits}" if limits else ""
     if result is None:
         text = "\n".join(noise) or f"Claude exited with code {proc.returncode}."
-        send(f"⚠️ {label(sid)}\n{text}", [offer_retry(sid, prompt)])
+        send(f"⚠️ {label(sid)}\n{text}{limits}", [offer_retry(sid, prompt)] + rows)
         return
     text = result.get("result") or "\n".join(map(str, result.get("errors") or []))
     if compacted is not None:
@@ -706,12 +1171,15 @@ def run(sid, prompt):
     denied = result.get("permission_denials") or []
     if denied:
         text += "\n\n🚫 Not allowed: " + ", ".join(sorted({str(d.get("tool_name")) for d in denied}))
-    icon, rows = "✅", []
+    icon = "✅"
     if result.get("is_error"):
-        icon, rows = "⚠️", [offer_retry(sid, prompt)]
+        icon = "⚠️"
+        rows.insert(0, offer_retry(sid, prompt))
     if sid != state["current"]:
         rows.append([("↪️ Open this session", f"use:{sid}")])
-    send(f"{icon} **{label(sid)}** ({int(time.time() - start)} s)\n\n{text or 'Done.'}", rows or None)
+    counters = f"\n{progress.counters()}" if progress.counters() else ""
+    send(f"{icon} **{label(sid)}** ({int(time.time() - start)} s){counters}\n\n{text or 'Done.'}{limits}",
+         rows or None)
 
 
 # ---------------------------------------------------------------- Schedule
@@ -773,7 +1241,7 @@ def start_due_jobs():
             save()
     for j in start:
         if j["sid"] in state["sessions"]:
-            send(f"🕒 {label(j['sid'])}\nStarting: {j['prompt'][:200]}")
+            send(f"🕒 {label(j['sid'])}\nStarting: {visible(j['prompt'])[:200]}")
             submit(j["sid"], j["prompt"], announce=False)
 
 
@@ -855,7 +1323,7 @@ def later_time(choice):
 
 def confirm_job(sid, at, prompt):
     add_job(sid, at, prompt)
-    send(f"🕒 Scheduled for {when(at)} in {label(sid)}:\n{prompt[:500]}", [[("🕒 Scheduled", "jobs")]])
+    send(f"🕒 Scheduled for {when(at)} in {label(sid)}:\n{visible(prompt)[:500]}", [[("🕒 Scheduled", "jobs")]])
 
 
 def schedule(sid, parsed):
@@ -863,7 +1331,7 @@ def schedule(sid, parsed):
         return send("Usage (at most 365 days ahead):\n/in 5h Finish the tests\n/in 1h30m Text\n"
                     "/at 18:30 Text\n/at 24.12. 09:00 Text\n\n"
                     "Without text Claude continues where it left off.")
-    confirm_job(sid, parsed[0], parsed[1] or CONTINUE)
+    confirm_job(sid, parsed[0], styled(parsed[1]) if parsed[1] else CONTINUE)
 
 
 def take_later(sid, text):
@@ -874,7 +1342,7 @@ def take_later(sid, text):
             return False
         del state["later"]
         save()
-    confirm_job(sid, later_time(later["choice"]), with_uploads(sid, text))
+    confirm_job(sid, later_time(later["choice"]), styled(with_uploads(sid, text)))
     return True
 
 
@@ -889,7 +1357,7 @@ def show_jobs():
         return show("Nothing scheduled. New: /in 5h Text or /at 18:30 Text", [[("⬅️ Back", "menu")]])
     notes = {"limit": " (after limit)", "update": " (after update)"}
     text = "\n\n".join(f"{n}. {when(j['at'])} · {label(j['sid'])}{notes.get(j['kind'], '')}\n"
-                       f"{j['prompt'][:200]}" for n, j in enumerate(jobs, 1))
+                       f"{visible(j['prompt'])[:200]}" for n, j in enumerate(jobs, 1))
     rows = [[(f"🗑 Remove {n}", f"jobdel:{j['id']}")] for n, j in enumerate(jobs, 1)]
     show("🕒 **Scheduled**\n\n" + text, rows + [[("⬅️ Back", "menu")]])
 
@@ -971,7 +1439,7 @@ def receive_file(msg, sid):
         save()
     caption = (msg.get("caption") or "").strip()
     if caption:
-        submit(sid, with_uploads(sid, caption))
+        submit(sid, styled(with_uploads(sid, caption)))
     else:
         send(f"📎 Saved: uploads/{target.name}\nNow write what Claude should do with it.")
 
@@ -1002,7 +1470,7 @@ def receive_voice(msg, sid):
     caption = (msg.get("caption") or "").strip()
     text = f"{text}\n\n{caption}" if caption else text
     if not take_later(sid, text):
-        submit(sid, with_uploads(sid, text))
+        submit(sid, styled(with_uploads(sid, text)))
 
 
 def stop(sid):
@@ -1033,23 +1501,152 @@ def stop(sid):
 
 def show_menu():
     cur = state["current"]
-    tasks = [label(s) for s in list(running)]
+    refresh_usage()
+    with lock:
+        tasks = [(sid, time.time() - started_at.get(sid, time.time())) for sid in running]
+    lines_ = "".join(f"\n⏳ {label(sid)} ({elapsed(t)})" for sid, t in tasks)
+    limits = usage_line()
     show(f"**Claude Code** {__version__}\nProject: {state['project'] or 'none'}\n"
-         f"Session: {title(cur)}\nMode: {MODES[state['mode']][0]}\n"
-         f"Running: {', '.join(tasks) or 'nothing'}\n\n"
-         "Just write, your message goes to Claude.",
+         f"Session: {title(cur)}\nWork mode: {MODES[state['mode']][0]}\n"
+         f"Prompt style: {style_name(state['style'])}\n"
+         f"Running: {len(tasks) or 'nothing'}{lines_}\n"
+         + (f"{limits}\n" if limits else "") + "\nJust write, your message goes to Claude.",
+         [[(f"⛔ Stop: {title(sid)}", f"stop:{sid}")] for sid, _ in tasks[:3]] +
          [[("📁 Projects", "projects"), ("💬 Sessions", "sessions")],
           [("➕ New session", "new"), ("📜 History", "history")],
-          [("🕒 Scheduled", "jobs"), ("⚙️ Mode", "mode")],
+          [("✨ Prompt style", "style"), ("⚙️ Work mode", "mode")],
+          [("⏰ Send later", "in"), ("🕒 Scheduled", "jobs")],
           [("⋯ More", "more")]])
 
 
 def show_more():
     show("**More**",
          [[("🗜 Compact", "compact"), ("🗑 Delete session", "delete")],
-          [("📥 Clone project", "clone"), ("⏰ Send later", "in")],
-          [("🔄 Updates", "upd"), ("ℹ️ Status", "status")],
+          [("📥 Clone project", "clone"), ("🔄 Updates", "upd")],
+          [("📊 Usage", "usage"), ("ℹ️ Status", "status")],
           [("⬅️ Back", "menu")]])
+
+
+def show_settings():
+    show("🎛 **Settings**",
+         [[(f"Work mode: {MODES[state['mode']][0]}", "mode")],
+          [(f"Prompt style: {style_name(state['style'])}", "style")],
+          [(f"Progress detail: {DETAILS[state['progress']]}", "detail")],
+          [("⬅️ Back", "menu")]])
+
+
+def next_detail():
+    order = list(DETAILS)
+    with lock:
+        state["progress"] = order[(order.index(state["progress"]) + 1) % len(order)]
+        save()
+    for progress in list(progresses.values()):
+        progress.force = True
+
+
+def show_styles():
+    rows = []
+    for style in list(STYLES) + list(state["styles"]):
+        check = "✅ " if style == state["style"] else ""
+        row = [(check + style_name(style), f"st:{style}")]
+        if style in state["styles"]:
+            row.append(("✏️", f"stv:{style}"))
+        rows.append(row)
+    rows.append([("➕ Add style", "stadd"), ("⬅️ Back", "settings")])
+    show("**Prompt style**\nAdded to your messages. Standard changes nothing.", rows)
+
+
+def show_style(style):
+    item = state["styles"][style]
+    show(f"**{item['name']}**\n\n{item['text']}",
+         [[("Rename", f"stn:{style}"), ("Edit text", f"stt:{style}")],
+          [("🗑 Delete", f"std:{style}"), ("⬅️ Back", "style")]])
+
+
+def ask_input(kind, note="", **extra):
+    """The next text message of the user is a style name or text."""
+    with lock:
+        state.pop("later", None)
+        state["input"] = {"kind": kind, "until": time.time() + INPUT_TIME, **extra}
+        save()
+    what = f"the name (at most {MAX_NAME} characters)" if kind in ("name", "rename") \
+        else f"the instruction text (at most {MAX_TEXT} characters)"
+    show(f"{note}Send {what}.", [[("Cancel", "stcancel")]])
+
+
+def take_input(text):
+    """Use this message for the style being edited. False if none is expected."""
+    with lock:
+        pending = state.pop("input", None)
+        if pending:
+            save()
+    if not pending or pending["until"] < time.time():
+        return False
+    kind, style = pending["kind"], pending.get("id")
+    extra = {k: v for k, v in pending.items() if k not in ("kind", "until")}
+    name = " ".join(text.split())
+    if kind in ("name", "rename") and len(name) > MAX_NAME:
+        ask_input(kind, "That is too long. ", **extra)
+    elif kind in ("text", "retext") and len(text) > MAX_TEXT:
+        ask_input(kind, "That is too long. ", **extra)
+    elif kind == "name":
+        ask_input("text", name=name)
+    elif kind == "text":
+        if len(state["styles"]) >= MAX_STYLES:
+            return send(f"At most {MAX_STYLES} own styles. Delete one first.") or True
+        style = "u" + uuid.uuid4().hex[:8]
+        with lock:
+            state["styles"][style] = {"name": pending["name"], "text": text}
+            state["style"] = style
+            save()
+        send(f"✨ Style **{pending['name']}** saved and selected.", [[("Prompt style", "style")]])
+    elif style in state["styles"]:
+        with lock:
+            state["styles"][style]["name" if kind == "rename" else "text"] = name if kind == "rename" else text
+            save()
+        show_style(style)
+    return True
+
+
+def style_action(name, arg):
+    if name == "style":
+        return show_styles()
+    if name == "stadd":
+        if len(state["styles"]) >= MAX_STYLES:
+            return send(f"At most {MAX_STYLES} own styles. Delete one first.")
+        return ask_input("name")
+    if name == "stcancel":
+        return show_styles()
+    if name == "st" and (arg in STYLES or arg in state["styles"]):
+        with lock:
+            state["style"] = arg
+            save()
+        return show_styles()
+    if arg not in state["styles"]:
+        return send("This style no longer exists.")
+    if name == "stv":
+        show_style(arg)
+    elif name == "stn":
+        ask_input("rename", id=arg)
+    elif name == "stt":
+        ask_input("retext", id=arg)
+    elif name == "std":
+        show(f"Delete the style **{style_name(arg)}**?",
+             [[("🗑 Yes, delete", f"stdy:{arg}"), ("Cancel", f"stv:{arg}")]])
+    elif name == "stdy":
+        with lock:
+            del state["styles"][arg]
+            if state["style"] == arg:
+                state["style"] = "std"
+            save()
+        show_styles()
+
+
+def show_steps(rid):
+    if rid not in run_steps:
+        return send("The steps of this run are no longer available.")
+    name, steps = run_steps[rid]
+    send(f"🧾 {name}\n" + "\n".join(steps))
 
 
 def show_projects():
@@ -1059,7 +1656,7 @@ def show_projects():
          "No projects yet. Add one with /clone URL", rows or None)
 
 
-def show_sessions(page=0):
+def show_sessions(page=0, header=""):
     if not state["project"]:
         return show_projects()
     items = project_sessions(state["project"])
@@ -1067,22 +1664,22 @@ def show_sessions(page=0):
     page = min(max(page, 0), pages - 1)
     rows = []
     for sid, s in items[page * PAGE:(page + 1) * PAGE]:
-        mark = "✅" if sid == state["current"] else "⏳" if sid in running else "💬"
+        icon = "✅" if sid == state["current"] else "⏳" if sid in running else "💬"
         updated = time.strftime("%d.%m. %H:%M", time.localtime(s["updated"]))
-        rows.append([(f"{mark} {title(sid)} ({updated})", f"use:{sid}"), ("🗑", f"del:{sid}")])
+        rows.append([(f"{icon} {title(sid)} ({updated})", f"use:{sid}"), ("🗑", f"del:{sid}")])
     nav = ([("‹ Newer", f"sess:{page - 1}")] if page else []) + \
           ([("Older ›", f"sess:{page + 1}")] if page < pages - 1 else [])
     if nav:
         rows.append(nav)
     rows.append([("➕ New session", "new")])
     count = f" ({page + 1}/{pages})" if pages > 1 else ""
-    show(f"Sessions in **{state['project']}**{count}\nRename the current one: /rename Text", rows)
+    show(f"{header}Sessions in **{state['project']}**{count}\nTap one to continue it. Rename the current one: /rename Text", rows)
 
 
 def show_history(sid):
     items = history(sid)
     if not items:
-        return send("This session has no history yet.")
+        return send("This session has no history yet. Write a message to start it.")
     texts = [("👤 " if r == "user" else "🤖 ") + (t if len(t) < 500 else t[:500] + " …")
              for r, t in items[-10:]]
     send(f"📜 **{label(sid)}** (last {len(texts)} of {len(items)})\n\n" + "\n\n".join(texts),
@@ -1172,6 +1769,7 @@ def commit_line():
 
 
 def show_status():
+    refresh_usage()
     tasks = [label(s) for s in list(running)]
     branch = "-"
     if state["project"]:
@@ -1184,14 +1782,16 @@ def show_status():
     show(f"Version: {__version__}\nProject: {state['project'] or 'none'}\n"
          f"Session: {label(state['current']) if state['current'] else 'none'}\n"
          f"Mode: {MODES[state['mode']][0]}\n"
+         f"Prompt style: {style_name(state['style'])}\n"
          f"Running: {', '.join(tasks) or 'nothing'}\n"
-         f"{commit_line()}```\n{branch}\n```", [[("⬅️ Back", "menu")]])
+         f"{commit_line()}```\n{branch}\n```" + (f"\n{usage_line()}" if usage_line() else ""),
+         [[("⬅️ Back", "menu")]])
 
 
 def show_modes():
     text = "**Work mode**\n\n" + "\n".join(f"{t}: {why}" for t, why in MODES.values())
     show(text, [[(("✅ " if m == state["mode"] else "") + t, f"m:{m}")] for m, (t, _) in MODES.items()]
-         + [[("⬅️ Back", "menu")]])
+         + [[("⬅️ Back", "settings")]])
 
 
 # ---------------------------------------------------------------- Updates
@@ -1325,14 +1925,33 @@ def update_action(name, arg):
 
 def action(name, arg=""):
     cur = state["current"] if state["current"] in state["sessions"] else None
-    if not name.startswith("later") and state.pop("later", None):
-        save()
+    if name != "progress":    # switching the detail must not cancel a pending input
+        dropped = [state.pop(k, None) for k in ("input",) + (() if name == "later" else ("later",))]
+        if any(dropped):
+            save()
     if name in ("use", "del", "delyes", "export") and arg not in state["sessions"]:
         return send("This session no longer exists.")
     if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not cur:
         return send("No active session. Choose a project first with /projects.")
-    if name in ("start", "menu", "help"):
+    if name in ("start", "menu"):
         show_menu()
+    elif name == "help":
+        send(HELP)
+    elif name == "settings":
+        show_settings()
+    elif name == "detail":
+        next_detail()
+        show_settings()
+    elif name == "progress":
+        next_detail()
+    elif name == "usage":
+        open_usage()
+    elif name == "usagerefresh":
+        open_usage(forced=True)
+    elif name == "steps":
+        show_steps(arg)
+    elif name == "style" or name in ("st", "stv", "stn", "stt", "std", "stdy", "stadd", "stcancel"):
+        style_action(name, arg)
     elif name == "more":
         show_more()
     elif name == "projects":
@@ -1347,8 +1966,7 @@ def action(name, arg=""):
             save()
         if not rest:
             new_session(project)
-        show(f"📁 **{project}** is active.\nSession: {title(state['current'])}",
-             [[("💬 Sessions", "sessions"), ("➕ New session", "new")]])
+        show_sessions(header=f"📁 **{project}** is active.\n")
     elif name == "new":
         if not state["project"]:
             return show_projects()
@@ -1445,6 +2063,15 @@ def action(name, arg=""):
 last_ignored = 0.0
 
 
+def welcome():
+    """Once, at the first use after an update."""
+    if state.get("whatsnew") != __version__:
+        with lock:
+            state["whatsnew"] = __version__
+            save()
+        send(WHATS_NEW)
+
+
 def handle(update):
     global last_ignored
     view.edit = view.source = None
@@ -1460,13 +2087,17 @@ def handle(update):
         return
     if cb:
         quiet("answerCallbackQuery", callback_query_id=cb["id"])
+        welcome()
         view.source = msg.get("message_id")
         if not str(msg.get("text", "")).startswith(NO_EDIT):
             view.edit = view.source
         name, _, arg = cb.get("data", "").partition(":")
         action(name, arg)
         return
+    welcome()
     if any(msg.get(k) for k in ("document", "photo", "video", "audio", "voice", "animation")):
+        if state.pop("input", None):
+            save()
         if not state["project"]:
             return show_projects()
         sid = state["current"] if state["current"] in state["sessions"] else new_session(state["project"])
@@ -1485,6 +2116,11 @@ def handle(update):
     if m and (m[1].lower() in COMMANDS or m[1].lower() in ("start", "help")):
         action(m[1].lower(), (m[2] or "").strip())
         return
+    if text.startswith("/"):
+        if state.pop("input", None):
+            save()
+    elif take_input(text):
+        return
     # Everything else, including other slash commands, goes to Claude Code.
     if not state["project"]:
         return show_projects()
@@ -1492,7 +2128,7 @@ def handle(update):
 
     def deliver():
         if not take_later(sid, text):
-            submit(sid, text if text.startswith("/") else with_uploads(sid, text))
+            submit(sid, text if text.startswith("/") else styled(with_uploads(sid, text)))
     with lock:
         behind = sid in lanes    # a file or voice message of this session comes first
     if behind:

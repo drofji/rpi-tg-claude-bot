@@ -67,6 +67,7 @@ class BotCase(unittest.TestCase):
                "CLAUDE_BIN": str(TESTS / "fake_claude.py"),
                "FAKE_CLAUDE_LOG": str(self.tmp / "claude.log"),
                "FAKE_UPDATES": str(self.tmp / "updates"),
+               "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5", **self.env}
         self.output = open(self.tmp / "bot.log", "a")
         self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT)], env=env,
@@ -268,7 +269,7 @@ class NetworkTests(BotCase):
         self.tg.faults["sendMessage"] = ["429", "502", "drop"]
         self.start(old_state())
         self.message("/status")
-        self.said("Version: 0.1.0")
+        self.said("Version: 0.2.0")
         self.assertNotIn(TOKEN, (self.tmp / "bot.log").read_text())
 
     def test_undelivered_answer_goes_to_outbox(self):
@@ -393,6 +394,198 @@ class FileTests(BotCase):
             self.assertLessEqual(scope["units"](part), 3500)
             self.assertEqual(part.count("```") % 2, 0, part[:80])
         self.assertEqual("".join(parts).count("😀"), text.count("😀"))
+
+
+class FeatureCase(BotCase):
+    def buttons(self, params):
+        return [b["callback_data"] for row in params.get("reply_markup", {}).get("inline_keyboard", [])
+                for b in row]
+
+    def last(self, part):
+        self.said(part)
+        with self.tg.cond:
+            return [p for m, p in self.tg.calls
+                    if m in ("sendMessage", "editMessageText") and part in p["text"]][-1]
+
+
+class UsageTests(FeatureCase):
+    def test_answer_line_warning_and_missing_windows(self):
+        self.start(old_state())
+        self.message("tools")
+        answer = self.last("answer to tools")["text"]
+        self.assertTrue(answer.endswith("\n\n🟢 5h 25% · 3 h 10 min left | week 8% · 3 d 8 h left"), answer)
+        self.assertIn("files 1 · commands 3 · agents 1", answer)
+        self.message("usage80")
+        self.said("🟡 5-hour window: 85% used")
+        self.message("usage80 again")
+        self.said("answer to usage80 again")
+        self.message("usage96")
+        self.said("🔴 5-hour window: 96% used")
+        self.said("answer to usage96")
+        self.assertEqual(len([t for t in self.tg.texts() if "5-hour window: " in t]), 2)
+
+    def test_view_refresh_and_past_reset(self):
+        self.start(old_state(usage={"five_hour": {"utilization": 0.9, "resetsAt": 1000}, "at": 1000}))
+        self.message("📊 Usage")
+        view = self.last("26%")
+        self.assertIn("week", view["text"].lower())
+        self.assertIn("usagerefresh", self.buttons(view))
+        self.assertIn(" 0%", [t for t in self.tg.texts() if "Usage" in t and "5-hour" in t][0])
+        self.press("usagerefresh", text="📊 Usage")
+        self.said("Just refreshed")
+        calls = (self.tmp / "usage.log").read_text().splitlines()
+        self.assertEqual(len(calls), 1)
+        call = json.loads(calls[0])
+        self.assertEqual(call["args"], ["-p", "/usage", "--output-format", "json", "--no-session-persistence"])
+        self.assertEqual(call["files"], [])
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_broken_usage_output(self):
+        for n, output in enumerate(("nonsense", '{"result": 5}', '{"result": "Current session: .% used"}')):
+            with self.subTest(n):
+                (self.tmp / "usage.out").write_text(output)
+                if not self.proc:
+                    self.start(old_state())
+                else:
+                    self.restart()
+                self.message("/usage")
+                self.said("No data yet")
+                self.sync()
+        self.assertNotIn("handler failed", (self.tmp / "bot.log").read_text())
+
+
+class ProgressTests(FeatureCase):
+    def test_content_detail_steps_and_no_late_edit(self):
+        self.start(old_state())
+        self.message("slow tools")
+        text = self.last("🤖 Search the code")["text"]
+        for part in ("⏳ demo · slow tools · ", "✓ 🔧 Bash: ls", "✗ 🔧 Bash: curl", "📋 1/2 Fix the bug",
+                     "files 1 · commands 3 · agents 1", "grep sub-step", "▶ 🔧 Agent: Search", "🟢 5h 25%"):
+            self.assertIn(part, text)
+        for secret in ("abc123", "hunter2", "pw1", "✓ 🔧 Bash: grep"):
+            self.assertNotIn(secret, text)
+        self.message("second")
+        self.said("📨 1 queued")
+        self.press(f"progress:{SID}", text="⏳ x")
+        self.said("Interim thought.")
+        self.assertEqual(self.state()["progress"], "detailed")
+        self.press(f"progress:{SID}", text="⏳ x")
+        self.wait(lambda: "✓" not in self.tg.texts()[-1], "compact")
+        (self.tmp / "release").touch()
+        self.said("answer to second")
+        edits = len(self.tg.of("editMessageText"))
+        time.sleep(0.6)
+        self.assertEqual(len(self.tg.of("editMessageText")), edits)
+        answer = [p for p in self.tg.of("sendMessage") if "answer to slow tools" in p["text"]][0]
+        data = [d for d in self.buttons(answer) if d.startswith("steps:")][0]
+        self.press(data, text="✅ x")
+        self.said("✗ 🔧 Bash: curl", 2)
+        self.press("steps:gone", text="✅ x")
+        self.said("no longer available")
+
+    def test_hanging_telegram_never_blocks(self):
+        self.tg.delays["editMessageText"] = 5
+        self.start(old_state())
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+        time.sleep(0.5)
+        began = time.time()
+        (self.tmp / "release").touch()
+        self.said("answer to slow")
+        self.assertLess(time.time() - began, 3)
+
+
+class StyleTests(FeatureCase):
+    def test_block_is_sent_but_never_shown(self):
+        self.start(old_state(style="improve"))
+        self.message("tools please")
+        self.said("answer to")
+        prompt = self.claude_calls()[0]["prompt"]
+        self.assertTrue(prompt.startswith('tools please\n\n<prompt-style name="✨ Improve">\n'))
+        self.assertTrue(prompt.endswith("\n</prompt-style>"))
+        self.assertEqual(self.state()["sessions"][SID]["title"], "tools please")
+        for text in ("/compact", "/unknown x", "/in 1h later", "/jobs", "/history"):
+            self.message(text)
+        self.said("Scheduled for")
+        self.sync()
+        self.press(f"export:{SID}")
+        self.wait(lambda: self.tg.of("sendDocument"), "export")
+        self.wait(lambda: len(self.claude_calls()) == 3, "commands")
+        self.assertEqual([c["prompt"] for c in self.claude_calls()[1:]], ["/compact", "/unknown x"])
+        self.assertIn("<prompt-style", self.state()["jobs"][0]["prompt"])
+        shown = [t for t in self.tg.texts() if "answer to" not in t]
+        shown.append(self.tg.of("sendDocument")[0]["body"].replace("answer to tools please\n", ""))
+        for text in shown[:-1]:
+            self.assertNotIn("prompt-style", text)
+        self.assertIn("## You\n\ntools please\n\n##", shown[-1])
+
+    def test_own_styles(self):
+        self.start(old_state())
+        self.press("stadd")
+        self.said("Send the name")
+        self.message("x" * 31)
+        self.said("too long")
+        self.message("Pirate")
+        self.said("Send the instruction text")
+        self.message("Talk like a pirate.")
+        self.said("saved and selected")
+        style = self.state()["style"]
+        self.assertTrue(style.startswith("u"))
+        self.message("hello")
+        self.said("answer to hello")
+        self.assertIn('<prompt-style name="Pirate">\nTalk like a pirate.', self.claude_calls()[0]["prompt"])
+        self.press(f"stt:{style}")
+        self.message("Be calm.")
+        self.said("Be calm.")
+        self.press(f"std:{style}")
+        self.said("Delete the style")
+        self.press(f"stdy:{style}")
+        self.sync()
+        self.assertEqual((self.state()["styles"], self.state()["style"]), ({}, "std"))
+        for cancel in ("☰ Menu", "/status", None):
+            self.press("stadd")
+            if cancel:
+                self.message(cancel)
+            else:
+                self.message(document={"file_id": "f", "file_name": "f.txt"})
+            self.sync()
+            self.assertNotIn("input", self.state())
+        self.press("later:1h")
+        self.press("stadd")
+        self.sync()
+        self.assertNotIn("later", self.state())
+
+    def test_expired_input_goes_to_claude(self):
+        self.start(old_state(input={"kind": "name", "until": 1}))
+        self.message("normal message")
+        self.said("answer to normal message")
+
+
+class InterfaceTests(FeatureCase):
+    def test_menu_settings_help_and_news(self):
+        old = old_state()
+        self.start(old)
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+        self.message("☰ Menu")
+        menu = self.last("Prompt style: Standard")
+        self.assertEqual(self.buttons(menu)[0], f"stop:{SID}")
+        self.message("🎛 Settings")
+        self.assertEqual(self.buttons(self.last("Settings</b>"))[:3],
+                         ["mode", "style", "detail"])
+        self.message("/help")
+        self.assertLessEqual(len(self.last("How it works")["text"].split("\n")), 12)
+        self.assertEqual(len([t for t in self.tg.texts() if "new in 0.2.0" in t]), 1)
+        keys = [p["reply_markup"] for p in self.tg.of("sendMessage")
+                if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
+        self.assertEqual([[b["text"] for b in row] for row in keys][1], ["🎛 Settings", "📊 Usage", "⛔ Stop"])
+
+    def test_state_of_0_1_0(self):
+        self.start(old_state(queues={}, uploads={}, running={}, interrupted={}, retry={}, skipped={}, jobs=[]))
+        self.message("➕ New session")
+        self.press("p:" + __import__("hashlib").sha1(b"demo").hexdigest()[:12])
+        self.assertIn("new", self.buttons(self.last("is active")))
+        self.assertEqual(self.state().get("style"), "std")
 
 
 class UpdateTests(BotCase):
