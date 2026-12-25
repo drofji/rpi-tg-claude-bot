@@ -1,0 +1,46 @@
+[Unit]
+Description=Telegram bot for Claude Code
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=claudebot
+WorkingDirectory=/home/claudebot
+Environment=HOME=/home/claudebot
+Environment=PATH=/usr/local/bin:/home/claudebot/.local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=GIT_TERMINAL_PROMPT=0
+EnvironmentFile=/etc/claudebot/config.env
+LoadCredential=token:/etc/claudebot/token
+StateDirectory=claudebot
+StateDirectoryMode=0700
+ExecStart=/usr/bin/python3 -uI /opt/claudebot/current/bot.py
+Restart=always
+RestartSec=5
+
+# A child killed for lack of memory must not stop the whole bot.
+OOMPolicy=continue
+MemoryHigh=70%
+MemoryMax=80%
+CPUWeight=50
+LimitCORE=0
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/home/claudebot
+ProtectKernelModules=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+# Left out on purpose: ProtectKernelTunables, ProtectKernelLogs, ProtectProc and
+# RestrictNamespaces (they break the bwrap and Chromium sandboxes) and
+# MemoryDenyWriteExecute (breaks Node).
+
+[Install]
+WantedBy=multi-user.target

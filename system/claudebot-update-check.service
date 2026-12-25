@@ -1,0 +1,19 @@
+[Unit]
+Description=Check for updates of the Claude Code bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/claudebot-update run-check
+TimeoutStartSec=15min
+ProtectSystem=strict
+ReadWritePaths=/opt/claudebot /var/lib/claudebot-update
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# Enough to drop to nobody for the syntax check; root owns everything it writes.
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
+# AF_UNIX: systemctl talks to systemd. AF_NETLINK: name resolution.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LimitFSIZE=50M
