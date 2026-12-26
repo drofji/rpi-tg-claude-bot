@@ -15,6 +15,8 @@ class FakeTelegram:
         self.cond = threading.Condition()
         self.next_update = 1
         self.next_message = 100
+        self.chat = {}         # message id -> what the user sees: from, text, buttons, keyboard
+        self.keyboard = None   # (message id, button texts) the client shows below the chat
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -54,6 +56,9 @@ class FakeTelegram:
                     return self.reply(502, b"<html>Bad Gateway</html>", "text/html")
                 if fault == "400":
                     return self.reply(400, {"ok": False, "description": "Bad Request"})
+                refused = fake.refusal(method, params)
+                if refused:
+                    return self.reply(400, {"ok": False, "description": refused})
                 result = fake.result(method, params)
                 time.sleep(fake.delays.get(method, 0))    # the call hangs
                 self.reply(200, {"ok": True, "result": result})
@@ -71,6 +76,49 @@ class FakeTelegram:
         self.server.shutdown()
         self.server.server_close()
 
+    def refusal(self, method, params):
+        """Why the real Telegram would refuse to change a message, or None."""
+        with self.cond:
+            message = self.chat.get(params.get("message_id"))
+            if method in ("editMessageText", "editMessageReplyMarkup", "deleteMessage") and message:
+                if message["deleted"]:
+                    return "Bad Request: message not found"
+                if message["keyboard"] and method != "deleteMessage":
+                    return "Bad Request: message can't be edited"
+
+    def track(self, method, params):
+        markup = params.get("reply_markup", {})
+        if method in ("sendMessage", "sendDocument"):
+            self.chat[self.next_message] = {
+                "from": "bot", "text": params.get("text", "(file)"), "deleted": False,
+                "buttons": markup.get("inline_keyboard", []), "keyboard": "keyboard" in markup}
+            if "keyboard" in markup:    # like a client: the newest one is shown
+                self.keyboard = (self.next_message, [[b["text"] for b in row] for row in markup["keyboard"]])
+            return
+        message = self.chat.get(params.get("message_id"))
+        if not message:
+            return
+        if method == "deleteMessage":
+            message["deleted"] = True
+            if self.keyboard and self.keyboard[0] == params["message_id"]:
+                self.keyboard = None    # it goes with its message
+        elif method.startswith("editMessage"):
+            message["text"] = params.get("text", message["text"])
+            message["buttons"] = markup.get("inline_keyboard", [])
+
+    def user_message(self, text):
+        with self.cond:
+            self.next_message += 1
+            self.chat[self.next_message] = {"from": "user", "text": text, "deleted": False,
+                                            "buttons": [], "keyboard": False}
+            return self.next_message
+
+    def visible(self, sender=None):
+        """What is in the chat now, oldest first: (message id, message)."""
+        with self.cond:
+            return [(i, dict(m)) for i, m in sorted(self.chat.items())
+                    if not m["deleted"] and sender in (None, m["from"])]
+
     def result(self, method, params):
         with self.cond:
             if method == "getUpdates":
@@ -86,6 +134,7 @@ class FakeTelegram:
                 self.next_message += 1
                 params["message_id_sent"] = self.next_message
             self.calls.append((method, params))
+            self.track(method, params)
             self.cond.notify_all()
             if method == "getFile":
                 return {"file_path": f"files/{params['file_id']}"}

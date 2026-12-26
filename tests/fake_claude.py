@@ -158,6 +158,8 @@ if "cancelled" in words:
     request("Bash", {"command": "never mind"})
     wait_for("cancel")
     emit(type="control_cancel_request", request_id="r1")
+if "linger" in words:
+    wait_for("release")
 if "background" in words:
     tasks(("1", "dev server"))
     emit(type="result", is_error=False, result="started")

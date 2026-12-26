@@ -246,7 +246,7 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -312,27 +312,32 @@ COMMANDS = {
     "usage": "Usage limits",
     "help": "Short guide",
 }
-KEYBOARD = (("📁 Projects", "💬 Sessions", "➕ New"),
-            ("🎛 Settings", "📊 Usage", "⛔ Stop"),
-            ("☰ Menu",))
+MAIN_KEYS = (("💬 Sessions", "📁 Projects", "➕ New"),
+             ("🎛 Settings", "📊 Usage", "⛔ Stop"),
+             ("⋯ More",))
+MORE_KEYS = (("⏰ Send later", "🕒 Scheduled", "📥 Clone"),
+             ("🔄 Updates", "ℹ️ Status", "❓ Help"),
+             ("⬅️ Main menu",))
+# Reply buttons only send their text. These always mean the same; the others are noted in state["keys"].
 BUTTONS = {
-    "📁 Projects": "projects",
-    "💬 Sessions": "sessions",
-    "➕ New": "new",
-    "🎛 Settings": "settings",
-    "📊 Usage": "usage",
-    "⛔ Stop": "stop",
-    "☰ Menu": "menu",
+    "💬 Sessions": "lv:sessions", "📁 Projects": "lv:projects", "➕ New": "new", "🎛 Settings": "lv:settings",
+    "📊 Usage": "usage", "⛔ Stop": "stop", "⋯ More": "lv:more", "☰ Menu": "menu", "⬅️ Main menu": "menu",
+    "🏠 Main menu": "menu", "⬅️ Sessions": "lv:sessions", "⬅️ Projects": "lv:projects", "📜 History": "history",
+    "✏️ Rename": "retitle", "🗜 Compact": "compact", "🗑 Delete": "delete", "📋 All sessions": "sessions",
+    "📋 All projects": "projects", "➕ New project": "newproj", "⏰ Send later": "in", "🕒 Scheduled": "jobs",
+    "📥 Clone": "clone", "🔄 Updates": "upd", "ℹ️ Status": "status", "❓ Help": "help",
 }
 # Keyboards of earlier versions stay usable.
 LEGACY_BUTTONS = {
     "➕ New session": "new",
-    "ℹ️ Status": "status",
-    "📁 Projekte": "projects",
+    "📁 Projekte": "lv:projects",
     "➕ Neue Session": "new",
     "⛔ Stopp": "stop",
     "☰ Menü": "menu",
 }
+MAX_KEYS = 300
+MAX_BATCH = 20000    # characters of queued messages that are sent together
+BUTTON_ICONS = ("✅", "❓", "⏳", "💬", "📁")    # a session or project button starts with one
 ANSWER_IN = " Answer in the language of the user's message."
 STYLES = {    # id: (name, instruction)
     "std": ("Standard", ""),
@@ -350,44 +355,84 @@ BLOCK = re.compile(r'\n*<prompt-style name="[^"\n]*">\n.*?\n</prompt-style>\s*$'
 DETAILS = {"normal": "Normal", "detailed": "Detailed", "compact": "Compact"}
 REMOTE_URL = re.compile(r"(?:https://[\w.-]+/|git@[\w.-]+:)[\w./-]*?([\w.-]+?)(?:\.git)?/?")    # no credentials
 WINDOWS = {"five_hour": ("5h", "5-hour window"), "seven_day": ("week", "Week (all models)")}
-MODELS = {"default": "Default", "opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku"}
-EFFORTS = {"default": "Default", "low": "Low", "medium": "Medium", "high": "High"}
+MODELS = {"opus": "Opus", "sonnet": "Sonnet", "haiku": "Haiku"}
+EFFORTS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Maximum"}
 WHEN = {"asked": "when I ask", "done": "when work is finished", "never": "never"}
 WORK_HOURS = "Mon-Fri 08:00-17:00"
-WORKERS = {"haiku": "Haiku", "sonnet": "Sonnet", "opus": "Opus", "default": "Like the session"}
+LIKE_MAIN = {"default": "Like the main session"}
+WORKERS, WORKER_EFFORTS = {**MODELS, **LIKE_MAIN}, {**EFFORTS, **LIKE_MAIN}
 YES_NO = {"yes": "yes", "no": "no"}
-GROUPS = {"claude": "🤖 Claude", "work": "🤝 Work", "git": "🌿 Git", "perm": "🔐 Permissions",
-          "sess": "💬 Sessions"}
+GROUPS = {"claude": "🤖 Model & style", "work": "👥 Subagents", "habits": "📝 Working habits", "git": "🌿 Git",
+          "perm": "🔐 Permissions", "sess": "🧹 Chat & sessions"}
+SUBGROUPS = {"more": "work"}    # a page behind "More" of a group
 SETTINGS = {    # name: (title, group, {value: label}, default); every one can differ per project
     "mode": ("Work mode", "claude", {k: v[0] for k, v in MODES.items()}, "auto"),
+    "model": ("Main model", "claude", MODELS, "opus"),
+    "effort": ("Thinking effort", "claude", EFFORTS, "medium"),
     "style": ("Prompt style", "claude", None, "std"),    # options: built-in and own styles
-    "model": ("Model", "claude", MODELS, "default"),
-    "effort": ("Effort", "claude", EFFORTS, "default"),
-    "delegate": ("Subagents", "work",
+    "delegate": ("Use subagents", "work",
                  {"sparing": "Delegate the work", "auto": "Claude decides", "off": "None"}, "sparing"),
-    "execmodel": ("Worker model", "work", WORKERS, "sonnet"),
-    "execeffort": ("Worker effort", "work", EFFORTS, "low"),
+    "execmodel": ("Subagent model", "work", WORKERS, "sonnet"),
+    "execeffort": ("Subagent effort", "work", WORKER_EFFORTS, "low"),
     "planmodel": ("Planner model", "work", WORKERS, "opus"),
-    "planeffort": ("Planner effort", "work", EFFORTS, "medium"),
-    "parallel": ("Subagents at once", "work", {n: n for n in "1234"}, "2"),
-    "nested": ("Subagents of subagents", "work", YES_NO, "no"),
-    "planfirst": ("Plan big tasks first", "work", YES_NO, "yes"),
-    "subsessions": ("Claude inside Claude", "work", {"ask": "ask", "allow": "allow", "deny": "deny"}, "ask"),
-    "phone": ("Short answers for the phone", "work", YES_NO, "yes"),
-    "verify": ("Check work before finishing", "work", YES_NO, "yes"),
-    "readme": ("Keep READMEs current", "work", YES_NO, "no"),
+    "planeffort": ("Planner effort", "work", WORKER_EFFORTS, "medium"),
+    "parallel": ("Subagents at once", "more", {n: n for n in "1234"}, "2"),
+    "nested": ("Subagents may start more", "more", YES_NO, "no"),
+    "planfirst": ("Plan big tasks first", "more", YES_NO, "yes"),
+    "subsessions": ("Claude starting Claude", "more", {"ask": "ask", "allow": "allow", "deny": "deny"}, "ask"),
+    "phone": ("Short answers for the phone", "habits", YES_NO, "yes"),
+    "verify": ("Check work before finishing", "habits", YES_NO, "yes"),
+    "readme": ("Keep READMEs current", "habits", YES_NO, "no"),
     "commit": ("Commit", "git", WHEN, "asked"),
     "push": ("Push", "git", WHEN, "asked"),
     "message": ("Commit messages", "git", {"short": "one short line", "free": "free"}, "short"),
-    "language": ("Message language", "git",
+    "language": ("Commit message language", "git",
                  {"same": "like earlier commits", "en": "English", "chat": "like the chat"}, "same"),
-    "author": ("Author", "git", {"me": "only me, no mention of Claude", "free": "free"}, "me"),
-    "hours": ("Commit/push blocked", "git", {"off": "never", WORK_HOURS: "Mon-Fri 08-17"}, "off"),
-    "approvals": ("Approvals", "perm", {"ask": "ask me", "deny": "deny automatically"}, "ask"),
-    "answer": ("Answer time limit", "perm", {"15m": "15 min", "1h": "1 h", "6h": "6 h"}, "1h"),
-    "cleanup": ("Auto-delete after 12 h", "sess", {"on": "on", "off": "off"}, "on"),
+    "author": ("Commit author", "git", {"me": "only me, no mention of Claude", "free": "free"}, "me"),
+    "hours": ("No commit or push during", "git", {"off": "never", WORK_HOURS: "Mon-Fri 08-17"}, "off"),
+    "approvals": ("When Claude needs permission", "perm", {"ask": "ask me", "deny": "deny automatically"}, "ask"),
+    "answer": ("Time to answer", "perm", {"15m": "15 min", "1h": "1 h", "6h": "6 h"}, "1h"),
+    "cleanup": ("Delete sessions unused for 12 h", "sess", {"on": "on", "off": "off"}, "on"),
+    "queue": ("Queued messages", "sess", {"together": "all at once", "single": "one by one"}, "together"),
     "tasktime": ("Longest task time", "sess",
                  {"off": "no limit", "30m": "30 min", "1h": "1 h", "3h": "3 h", "6h": "6 h"}, "off"),
+}
+_EFFORT_HELP = {"low": "quick, uses little of the limit", "max": "thinks longest, uses the most"}
+_MODEL_HELP = {"opus": "strongest, uses more of the limit", "sonnet": "good and cheaper",
+               "haiku": "fastest, for simple work"}
+HELP_OF = {    # name: (what the setting does, {value: what that option does})
+    "mode": ("How freely Claude may act.", {k: v[1] for k, v in MODES.items()}),
+    "model": ("The model that answers you.", _MODEL_HELP),
+    "effort": ("Higher means Claude thinks longer and uses more of the limit.", _EFFORT_HELP),
+    "style": ("A short instruction added to every message you send.", {}),
+    "delegate": ("Whether Claude hands parts of a task to helpers (subagents).",
+                 {"sparing": "helpers do the work, the main session decides", "auto": "Claude chooses",
+                  "off": "no helpers at all"}),
+    "execmodel": ("The model of the helpers that do the work.", _MODEL_HELP),
+    "execeffort": ("How long the working helpers think.", _EFFORT_HELP),
+    "planmodel": ("The model of the helper that plans.", _MODEL_HELP),
+    "planeffort": ("How long the planning helper thinks.", _EFFORT_HELP),
+    "parallel": ("How many helpers may work at the same time.", {}),
+    "nested": ("Whether a helper may start helpers of its own.", {}),
+    "planfirst": ("Make a plan before a big task.", {}),
+    "subsessions": ("What happens if Claude starts another Claude in the shell.",
+                    {"ask": "you are asked", "allow": "without asking", "deny": "never"}),
+    "phone": ("Answers that are easy to read on a phone.", {}),
+    "verify": ("Claude tests its work before it says it is done.", {}),
+    "readme": ("Claude updates README files with its changes.", {}),
+    "commit": ("When Claude may save a version with Git.", {}),
+    "push": ("When Claude may send versions to the server.", {}),
+    "message": ("How long commit messages are.", {}),
+    "language": ("The language of commit messages.", {}),
+    "author": ("Whose name a commit carries.", {}),
+    "hours": ("Times at which neither Claude nor your buttons commit or push.", {}),
+    "approvals": ("What happens when an action needs your permission.",
+                  {"ask": "you get buttons", "deny": "it is refused without asking"}),
+    "answer": ("How long a question waits for you before it counts as no.", {}),
+    "cleanup": ("Sessions unused for 12 hours are deleted with their history.", {}),
+    "queue": ("Messages you send while Claude works wait for the end of the task. All at once: Claude then gets "
+              "them together, later ones count more. One by one: each gets its own answer.", {}),
+    "tasktime": ("A task running longer than this is stopped.", {}),
 }
 SECONDS = {"15m": 900, "30m": 1800, "1h": 3600, "3h": 10800, "6h": 21600}
 ACTIONS = {"allow": "✅", "ask": "❓", "deny": "⛔"}
@@ -438,20 +483,23 @@ RULES_BLOCK = re.compile(r'\n*<git-rules>\n.*?\n</git-rules>\s*$', re.S)
 WORK_BLOCK = re.compile(r'\n*<work-rules>\n.*?\n</work-rules>\s*$', re.S)
 HELP = """**How it works**
 Just write: your message goes to Claude in the current session.
-📁 Projects: sessions, 🌿 Git, ⚙️ own settings, ➕ New project. 💬 Sessions: all of them.
-➕ New: fresh session, you choose the project.
-🎛 Settings: mode, style, subagents, Git, permissions. 📊 Usage: your limits.
+The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings them back.
+💬 Sessions and 📁 Projects: open one, its own buttons appear (history, Git, settings …).
+➕ New: fresh session. 🎛 Settings: model, subagents, habits, Git, permissions.
 🔐 Claude asks for permission and shows questions with buttons.
-⛔ Stop: end the running task. ☰ Menu: everything else.
+⛔ Stop: end the running task. ⋯ More: send later, clone, updates, status.
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.6.0**
-🤝 Settings → Work: subagents, their models, own instructions, profiles.
+WHATS_NEW = """**What's new in 0.7.0**
+⌨️ The buttons below the chat are now a nested menu: sessions and projects are one tap away.
+💬 Opening a session shows its state, the last messages and open questions.
+🎛 Settings are regrouped and explained. Model: Opus, medium; subagents: Sonnet, low.
+📄 .gitignore shows what is in the file; templates add or remove lines without duplicates.
 On by default: Claude delegates to subagents and asks before running `claude`.
 📜 Command rules → 💡 Suggestions: ready-made sets.
-From 0.5.0: approvals and questions with buttons, project settings, Git rules.
-From 0.4.0: choose the project of a new session; unused ones go after 12 h."""
+📨 Queued messages go to Claude together, and you see what is taken when.
+🧹 Tidy chat: fewer messages."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -462,8 +510,11 @@ MAX_WAITING = 10    # unanswered project choices that keep their messages
 WAITING_TIME = 3600    # messages this close together share one choice
 CLEANUP_AGE = 12 * 3600    # sessions unused this long are deleted (if switched on)
 CLEANUP_EVERY = 600
+TAIL = 2_000_000    # bytes of a transcript read for the session view
+MOVE_EVERY = 2.0    # least time between two moves of a progress message
+TIDY_INPUT = 300    # longer typed input stays in a tidy chat
 # Messages starting with these carry results and are never overwritten by a menu.
-NO_EDIT = ("✅", "⚠", "⏸", "⏳", "🔐", "❓", "📋")
+NO_EDIT = ("✅", "⚠", "⏸", "⏳", "🔐", "❓", "📋", "✔", "❌")
 
 lock = threading.RLock()
 slot_free = threading.Condition(lock)
@@ -478,7 +529,6 @@ lanes = {}        # session id -> input waiting behind a download or transcripti
 slots = set()     # sessions that currently run Claude
 clones = set()
 git_busy = set()    # projects with a Git command of the Git page running
-ignore_picks = {}    # project -> chosen .gitignore templates
 started_at = {}   # session id -> start of the running task
 progresses = {}   # session id -> Progress
 run_steps = {}    # id -> (title, steps) of the last finished runs
@@ -487,6 +537,8 @@ answered = collections.deque(maxlen=100)    # ids closed recently: a second tap 
 stop_notes = {}   # session id -> why the bot stopped it
 views = {}        # message id -> name of the view it shows
 usage_refresh = {"running": False, "tried": 0.0}
+saved_note = {}   # the last "Saved" message, edited while files follow each other
+chat_count = 0    # messages besides files and progress, to notice what came in between
 polled = False
 last_report = None
 last_cleanup = float("-inf")    # time.monotonic() of the last cleanup
@@ -611,12 +663,32 @@ def keyboard(rows):
                                 for row in rows]}
 
 
-def reply_keyboard():
-    return {"keyboard": [[{"text": t} for t in row] for row in KEYBOARD],
-            "resize_keyboard": True, "is_persistent": True}
+def remove_message(message_id):
+    """Best effort; one that cannot be deleted loses its buttons.
+    The message with the keyboard is never deleted here, only by open_level."""
+    if not message_id or message_id == state.get("carrier") or message_id in state.get("carrier_parts", []):
+        return
+    if quiet("deleteMessage", chat_id=ALLOWED, message_id=message_id) is None:
+        quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=message_id,
+              reply_markup={"inline_keyboard": []})
+
+
+def replace(message_id, text, rows=None):
+    """Edit a message; False if that failed."""
+    params = dict(chat_id=ALLOWED, message_id=message_id, link_preview_options={"is_disabled": True},
+                  reply_markup=keyboard(rows or []))
+    try:
+        api("editMessageText", _attempts=2, text=to_html(text), parse_mode="HTML", **params)
+    except TelegramError as e:
+        if "not modified" not in str(e):
+            log("edit failed:", e)
+            return False
+    return True
 
 
 def send_part(part, markup, attempts=4):
+    global chat_count
+    chat_count += 1
     try:
         return api("sendMessage", _attempts=attempts, chat_id=ALLOWED, text=to_html(part),
                    parse_mode="HTML", link_preview_options={"is_disabled": True}, **markup)
@@ -626,10 +698,15 @@ def send_part(part, markup, attempts=4):
         return api("sendMessage", _attempts=attempts, chat_id=ALLOWED, text=part, **markup)
 
 
+def queue_parts(found):
+    with outbox_lock:
+        write_json(OUTBOX_FILE, (read_outbox() + found)[-100:])
+
+
 def send(text, rows=None):
     """Send a message. What cannot be delivered now is kept in the outbox."""
     parts = list(chunks(text)) or ["(empty)"]
-    markups = [{}] * (len(parts) - 1) + [{"reply_markup": keyboard(rows) if rows else reply_keyboard()}]
+    markups = [{}] * (len(parts) - 1) + [{"reply_markup": keyboard(rows)} if rows else {}]
     msg = None
     for n, part in enumerate(parts):
         try:
@@ -638,9 +715,7 @@ def send(text, rows=None):
             log("send failed:", e)
             if not e.network:
                 raise
-            with outbox_lock:
-                box = read_outbox() + [[p, m] for p, m in zip(parts[n:], markups[n:])]
-                write_json(OUTBOX_FILE, box[-100:])
+            queue_parts([[p, m] for p, m in zip(parts[n:], markups[n:])])
             return None
     return msg
 
@@ -658,7 +733,10 @@ def flush_outbox():
         box = read_outbox()
         while box:
             try:
-                send_part(*box[0], attempts=1)
+                part, markup = box[0]
+                if "keyboard" in markup.get("reply_markup", {}):    # kept by an earlier version
+                    markup = {}
+                send_part(part, markup, attempts=1)
             except TelegramError as e:
                 if e.network:
                     return
@@ -667,28 +745,65 @@ def flush_outbox():
             write_json(OUTBOX_FILE, box)
 
 
-def show(text, rows=None, name=None):
-    """Menus and confirmations replace the message whose button was pressed."""
-    message_id, view.edit = getattr(view, "edit", None), None
-    if message_id and units(text) < 3500:
-        try:
-            api("editMessageText", _attempts=2, chat_id=ALLOWED, message_id=message_id,
-                text=to_html(text), parse_mode="HTML", link_preview_options={"is_disabled": True},
-                reply_markup=keyboard(rows or []))
-            view.shown = message_id
-            views[message_id] = name
+def swap_recorded(slot, message_id):
+    """Note the only menu or notice and delete the one before it."""
+    with lock:
+        old = state.get(slot)
+        if old == message_id:
             return
-        except TelegramError as e:
-            if "not modified" in str(e):
-                views[message_id] = name
-                return
-            log("edit failed:", e)
+        if message_id:
+            state[slot] = message_id
+        else:
+            state.pop(slot, None)
+        save()
+    if old:
+        views.pop(old, None)
+        remove_message(old)
+
+
+def close_menu():
+    if state["tidy"]:
+        swap_recorded("menu", None)
+
+
+def clear_notice():
+    if state["tidy"]:
+        swap_recorded("notice", None)
+
+
+def notice(text, rows=None, failed=False):
+    """A short remark; in a tidy chat there is only one. failed keeps what the user typed."""
+    if failed:
+        view.failed = True
     msg = send(text, rows)
-    view.shown = msg["message_id"] if msg else None
-    if msg:
-        views[view.shown] = name
-        for old in list(views)[:-50]:
-            views.pop(old, None)
+    if state["tidy"] and msg:
+        swap_recorded("notice", msg["message_id"])
+
+
+def show(text, rows=None, name=None, keep=False):
+    """Menus and confirmations replace the message whose button was pressed.
+    keep: the message is no menu and is never deleted as one."""
+    message_id, view.edit = getattr(view, "edit", None), None
+    if not (message_id and units(text) < 3500 and replace(message_id, text, rows)):
+        msg = send(text, rows)
+        message_id = msg["message_id"] if msg else None
+    view.shown = message_id
+    if not message_id:
+        return
+    views[message_id] = name
+    for old in list(views)[:-50]:
+        views.pop(old, None)
+    if not state["tidy"]:
+        return
+    if not keep:
+        swap_recorded("menu", message_id)
+    else:
+        with lock:
+            if state.get("menu") == message_id:
+                del state["menu"]
+                save()
+        close_menu()
+    clear_notice()
 
 
 def send_file(name, content, kind="text/markdown"):
@@ -699,7 +814,9 @@ def send_file(name, content, kind="text/markdown"):
     body += content.encode("utf-8", "replace") + f"\r\n--{b}--\r\n".encode()
     req = urllib.request.Request(f"{API}/bot{TOKEN}/sendDocument", body,
                                  {"Content-Type": f"multipart/form-data; boundary={b}"})
-    request(req, "sendDocument", 60)
+    global chat_count
+    chat_count += 1
+    return request(req, "sendDocument", 60)
 
 
 def download(remote, out):
@@ -769,12 +886,14 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("jobs", []), ("queues", {}), ("uploads", {}), ("running", {}),
                     ("interrupted", {}), ("retry", {}), ("skipped", {}),
                     ("usage", {}), ("warned", {}), ("styles", {}), ("style", "std"), ("progress", "normal"),
-                    ("cleanup", True), ("waiting", {})):
+                    ("cleanup", True), ("waiting", {}), ("tidy", True), ("keys", {}), ("level", "main")):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
 if state["style"] not in STYLES and state["style"] not in state["styles"]:
     state["style"] = "std"
+if not isinstance(state["keys"], dict):
+    state["keys"] = {}
 if state["progress"] not in DETAILS:
     state["progress"] = "normal"
 if "whatsnew" not in state and not state["sessions"]:
@@ -983,7 +1102,7 @@ def subagent(model, effort):
 def work_text(project):
     """The user's settings for how Claude works."""
     with lock:
-        value = {n: effective(project, n) for n, s in SETTINGS.items() if s[1] == "work"}
+        value = {n: effective(project, n) for n, s in SETTINGS.items() if s[1] in ("work", "more", "habits")}
         own = [("Own instructions of the user", state["config"]["common"]["instructions"]),
                ("Own instructions of the user for this project",
                 project_config(project)["instructions"] if project else "")]
@@ -1173,12 +1292,20 @@ def transcript(sid):
     return next(iter(TRANSCRIPTS.glob(f"*/{sid}.jsonl")), None)
 
 
-def history(sid):
-    """(role, text) pairs from the transcript Claude Code itself keeps."""
+def history(sid, tail=None):
+    """(role, text) pairs from the transcript Claude Code itself keeps.
+    tail: read only so many bytes at its end."""
     path, out = transcript(sid), []
     if not path:
         return out
-    for line in path.read_text("utf-8", "replace").splitlines():
+    with open(path, "rb") as f:
+        if tail and f.seek(0, os.SEEK_END) > tail:
+            f.seek(-tail, os.SEEK_END)
+            f.readline()    # most likely the rest of a line
+        else:
+            f.seek(0)
+        data = f.read()
+    for line in data.decode("utf-8", "replace").splitlines():
         try:
             e = json.loads(line)
         except ValueError:
@@ -1407,7 +1534,7 @@ def show_usage(note=""):
         text.append(f"\nData from {duration(time.time() - state['usage']['at'])} ago.")
     if note:
         text.append(note)
-    show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("⬅️ Back", "menu")]], "usage")
+    show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("⬅️ Main menu", "lv:main")]], "usage")
 
 
 def open_usage(forced=False):
@@ -1416,7 +1543,8 @@ def open_usage(forced=False):
 
     def done():
         message_id = pending[0] if pending else None
-        if message_id and views.get(message_id) == "usage":
+        if message_id and views.get(message_id) == "usage" \
+                and (not state["tidy"] or state.get("menu") == message_id):
             view.edit = message_id
             show_usage()
     ready = threading.Event()
@@ -1593,7 +1721,8 @@ def open_request(sid, channel, progress, event):
             "kind": kind, "channel": channel, "progress": progress, "agent": bool(request.get("agent_id")),
             "description": str(request.get("description") or given.get("description") or ""),
             "deadline": answer_deadline(project), "message_id": None, "text": "", "shown": False,
-            "index": 0, "answers": {}, "chosen": [], "patterns": patterns, "rules": rules, "closed": {}}
+            "index": 0, "answers": {}, "chosen": [], "patterns": patterns, "rules": rules, "closed": {},
+            "done": [], "files": [], "final": None, "plan_file": None, "sending": threading.Lock()}
     with lock:
         if channel.closed or closing:
             return    # nothing can be answered any more
@@ -1639,7 +1768,8 @@ def compose(item):
         hint = "Choose any, then tap Done." if q.get("multiSelect") else "Tap an answer."
         if item["sid"] == state["current"]:
             hint += " A text message counts as your own answer."
-        return (f"{head}\n{body}\n\n{hint}\nWithout an answer it is closed at {until}.",
+        above = "\n".join(item["done"]) + "\n\n" if item["done"] else ""
+        return (f"{above}{head}\n{body}\n\n{hint}\nWithout an answer it is closed at {until}.",
                 question_rows(item), file)
     if kind == "plan":
         body = visible_text(given.get("plan") or json.dumps(given, indent=1, ensure_ascii=False))
@@ -1672,58 +1802,125 @@ def compose(item):
     return "\n".join(out), rows, file
 
 
-def present(rid):
-    """Send an open request to the user. What cannot be shown is denied."""
+def present(rid, again=False):
+    """Send an open request to the user. What cannot be shown is denied.
+    again: send it anew at the bottom and delete the message it had."""
     with lock:
         item = requests.get(rid)
-        if not item:
+    if not item:
+        return
+    with item["sending"]:    # one sender at a time
+        send_request(rid, item, again)
+
+
+def send_request(rid, item, again):
+    with lock:
+        if rid not in requests or again and not item["shown"]:
             return
-        index = item["index"]
+        index, old = item["index"], item["message_id"]    # old: a question that is shown already
     try:
         text, rows, file = compose(item)
         with lock:
             if index in item["closed"]:
                 return
             item["text"] = text
-        if file:
-            send_file(*file, "text/plain")
-        msg = send(text, rows)
+        if not again and old and not file and units(text) < 3500 and replace(old, text, rows):
+            msg = {"message_id": old}
+        else:
+            stale = []
+            if again:
+                stale, item["files"] = item["files"] + [item["plan_file"]], []
+            if file:
+                sent = send_file(*file, "text/plain")
+                if isinstance(sent, dict):
+                    if item["kind"] == "plan":    # the plan stays readable after the decision
+                        item["plan_file"] = sent.get("message_id")
+                    else:
+                        item["files"].append(sent.get("message_id"))
+            msg = send(text, rows)
+            if msg and old:
+                remove_message(old)
+            for file_id in stale:
+                remove_message(file_id)
     except Exception as e:
         log("request could not be shown:", type(e).__name__, e)
+        if again:
+            return    # the earlier message is still there
         return settle(rid, "⛔ Denied, the request could not be shown.", deny("The request could not be shown."))
     if not msg:
         return    # waits in the outbox
     with lock:
         note = item["closed"].get(index)
+        # A question that went on meanwhile continues in the new message.
+        adopt = again and rid in requests and state["tidy"]
+        if note is None or adopt:
+            item["message_id"] = msg["message_id"]
         if note is None:
-            item["message_id"], item["shown"] = msg["message_id"], True
-    if note is not None:    # closed while it was being sent
-        close_message(msg["message_id"], text, note)
+            item["shown"] = True
+    if note is not None and not adopt:    # closed while it was being sent
+        close_item(item, msg["message_id"], note)
 
 
 def close_message(message_id, text, note):
     """Show the decision below the request and take its buttons away."""
     if message_id and text:
-        quiet("editMessageText", chat_id=ALLOWED, message_id=message_id,
-              text=to_html(text + "\n\n" + shorten(note, 300).replace("```", "'''")), parse_mode="HTML",
-              link_preview_options={"is_disabled": True}, reply_markup={"inline_keyboard": []})
+        replace(message_id, text + "\n\n" + shorten(note, 300).replace("```", "'''"))
 
 
-def settle(rid, note, response=None):
-    """The only way to end a request. False if it was closed already."""
+def close_item(item, message_id, note):
+    """Close the message of a request; after a decision of the user a tidy chat keeps one line."""
+    if item["final"] is None:
+        return close_message(message_id, item["text"], note)
+    if message_id:
+        replace(message_id, item["final"])
+        progress = item["progress"]
+        with progress.lock:
+            if message_id not in progress.shrunk:
+                progress.shrunk.append(message_id)
+    for file_id in item["files"]:
+        remove_message(file_id)
+
+
+def settle(rid, note, response=None, decision=None):
+    """The only way to end a request. False if it was closed already.
+    decision: what the user decided, see decided()."""
     with lock:
         item = requests.pop(rid, None)
         if not item:
             return False
         answered.append(rid)
         item["closed"][item["index"]] = note
-        message_id, text = item["message_id"], item["text"]
-        item["progress"].wait(-1)
+        message_id, progress = item["message_id"], item["progress"]
+        progress.wait(-1)
+        if decision and state["tidy"]:
+            item["final"] = decision["short"]
+            progress.decide(decision)
     if response:
         item["channel"].answer(item["ident"], response)
     log("request closed:", item["tool"], response["behavior"] if response else "without reply")
-    close_message(message_id, text, note)
+    close_item(item, message_id, note)
     return True
+
+
+def decided(short, chose, lines=(), verdict=None):
+    """short: what stays of the request, chose: for the progress message,
+    lines and verdict ("allowed" or "denied"): for the summary of the answer."""
+    return {"short": short, "chose": chose, "lines": list(lines), "verdict": verdict}
+
+
+def quoted(item):
+    """The requested call in a few words, without secrets."""
+    given = item["input"]
+    found = next((given[k] for k in ("command", "file_path", "url", "pattern", "query", "path")
+                  if isinstance(given.get(k), str)), "")
+    if item["tool"] != "Bash":
+        found = f"{item['tool']} {found}".strip()
+    found = " ".join(visible_text(hide_secrets(found)).split()).replace("`", "'")
+    return f"`{shorten(found, 80)}`"
+
+
+def why(text):
+    return shorten(" ".join(visible_text(hide_secrets(text)).split()).replace("```", "'''"), 100)
 
 
 def close_requests(sid, note):
@@ -1742,11 +1939,11 @@ def close_request(channel, ident):
 
 
 def answer_question(rid, index, text, skipped=False):
-    """Take the answer to question `index`; a second tap finds another index."""
+    """Take the answer to question `index`; a second tap finds another index. True if taken."""
     with lock:
         item = requests.get(rid)
         if not item or item["kind"] != "question" or item["index"] != index:
-            return
+            return False
         questions = item["input"]["questions"]
         q = questions[index]
         if q.get("multiSelect") and not skipped:
@@ -1755,20 +1952,38 @@ def answer_question(rid, index, text, skipped=False):
         item["answers"][q["question"]] = text
         note = "➡️ Skipped." if skipped else f"➡️ {text}"
         more = index + 1 < len(questions)
-        if (state.get("input") or {}).get("id") == rid:
+        label_ = plain(q.get("header") or q["question"], 60)
+        item["done"].append(f"✔ {label_}: " + ("skipped" if skipped else plain(text, 100)))
+        prompted = (state.get("input") or {}).get("id") == rid
+        if prompted:
             del state["input"]
             save()
         if more:
             item["closed"][index] = note
             old = (item["message_id"], item["text"])
-            item.update(index=index + 1, chosen=[], message_id=None, text="", shown=False,
-                        deadline=answer_deadline(item["project"]))
+            item.update(index=index + 1, chosen=[], shown=False, deadline=answer_deadline(item["project"]))
+            name = label(item["sid"]).replace("```", "'''")
+            if state["tidy"]:    # the same message goes on
+                item["text"] = f"❓ **{name}**\n" + "\n".join(item["done"])
+            else:
+                item.update(message_id=None, text="")
+    if prompted:
+        close_menu()
     if more:
-        close_message(*old, note)
+        if not state["tidy"]:
+            close_message(*old, note)
         threading.Thread(target=present, args=(rid,), daemon=True).start()
-    else:
-        settle(rid, note, {"behavior": "allow",
-                           "updatedInput": {**item["input"], "answers": item["answers"]}})
+        return True
+    response = {"behavior": "allow", "updatedInput": {**item["input"], "answers": item["answers"]}}
+    chose, lines_ = [], []
+    for q in questions:
+        given = item["answers"].get(q["question"])
+        skip = given is None or given.startswith("(The user skipped")
+        given = "skipped" if skip else plain(given, 100)
+        chose.append(given)
+        lines_.append(shorten(f"➡️ {plain(q.get('header') or q['question'], 40)}: {given}", 100))
+    short = "\n".join([f"❓ **{label(item['sid'])}**"] + item["done"])
+    return settle(rid, note, response, decided(short, shorten(", ".join(chose), 100), lines_))
 
 
 def decide(rid, code):
@@ -1779,9 +1994,11 @@ def decide(rid, code):
         return
     kind, allow = item["kind"], {"behavior": "allow", "updatedInput": item["input"]}
     if kind == "permission" and code == "y":
-        settle(rid, "✅ Allowed once.", allow)
+        settle(rid, "✅ Allowed once.", allow,
+               decided(f"✅ Allowed once: {quoted(item)}", "Allow once", verdict="allowed"))
     elif kind == "permission" and code == "n":
-        settle(rid, "❌ Denied.", deny("The user denied this. Do not try it another way."))
+        settle(rid, "❌ Denied.", deny("The user denied this. Do not try it another way."),
+               decided(f"❌ Denied: {quoted(item)}", "Deny", verdict="denied"))
     elif kind == "permission" and code == "a" and item["patterns"]:
         with lock:    # only for the request that is still open
             if rid not in requests:
@@ -1790,17 +2007,22 @@ def decide(rid, code):
         allow["updatedPermissions"] = [{"type": "addRules", "rules": item["rules"], "behavior": "allow",
                                         "destination": "session"}]
         note = f"✅ Always allowed in {item['project']}: {', '.join(stored)}"
+        shown = ", ".join(f"`{shorten(re.sub(r'^Bash[(](.*)[)]$', chr(92) + '1', p), 80)}`" for p in stored)
+        short = f"✅ Always in {item['project']}: {shown}"
         if len(stored) < len(item["patterns"]):
             note = "✅ Allowed. Not every rule was stored, the project has too many."
-        settle(rid, note, allow)
+            short = f"✅ Allowed, not every rule was stored: {quoted(item)}"
+        settle(rid, note, allow, decided(short, "Always", verdict="allowed"))
     elif kind == "plan" and code in ("y", "e"):
         mode = "auto" if code == "y" else "acceptEdits"
         allow["updatedPermissions"] = [{"type": "setMode", "mode": mode, "destination": "session"}]
-        settle(rid, "✅ Approved, continues in Auto." if code == "y" else
-               "✅ Approved, asks before commands.", allow)
+        how = "continues in Auto" if code == "y" else "asks before commands"
+        settle(rid, f"✅ Approved, {how}.", allow,
+               decided(f"✅ Plan approved, {how}", "Approve", ["➡️ Plan: approved"]))
     elif kind == "plan" and code == "n":
         settle(rid, "❌ Not approved.", deny("The user does not approve the plan. Do not carry it out. "
-                                            "Stop and wait for the next message."))
+                                            "Stop and wait for the next message."),
+               decided("❌ Plan not approved", "Do not approve", ["➡️ Plan: not approved"]))
 
 
 def request_action(arg):
@@ -1815,7 +2037,7 @@ def request_action(arg):
             return
         quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=view.source,
               reply_markup={"inline_keyboard": []})
-        return send("No longer open.")
+        return notice("No longer open.")
     touch(item["sid"])
     question = item["kind"] == "question"
     if question and (not numbers or numbers[0] != item["index"]):
@@ -1829,9 +2051,12 @@ def request_action(arg):
         return ask_input(kind, cancel="cancel", until=item["deadline"], rows=rows, id=rid, q=item["index"])
     if not question:
         with lock:
-            if (state.get("input") or {}).get("id") == rid:
+            prompted = (state.get("input") or {}).get("id") == rid
+            if prompted:
                 del state["input"]
                 save()
+        if prompted:
+            close_menu()
         return decide(rid, code)
     n = item["index"]
     q = item["input"]["questions"][n]
@@ -1844,7 +2069,7 @@ def request_action(arg):
               reply_markup=keyboard(question_rows(item)))
     elif code == "d" and q.get("multiSelect"):
         if not item["chosen"]:
-            return send("Choose something or tap Skip.")
+            return notice("Choose something or tap Skip.")
         answer_question(rid, n, "")
     elif code == "s":
         answer_question(rid, n, "(The user skipped this question. Decide yourself.)", skipped=True)
@@ -1856,16 +2081,21 @@ def input_request(pending, text):
         item = requests.get(pending.get("id"))
         stale = item and item["kind"] == "question" and item["index"] != pending.get("q")
     if not item or stale:
-        send("That request is no longer open, your text goes to Claude as a message.")
+        notice("That request is no longer open, your text goes to Claude as a message.")
         return False
     touch(item["sid"])
     if item["kind"] == "question":
-        answer_question(item["rid"], item["index"], text)
+        taken = answer_question(item["rid"], item["index"], text)
     elif item["kind"] == "plan":
-        settle(item["rid"], f"🔁 Keep planning: {text}",
-               deny(f"The user wants to keep planning: {text} Revise the plan and call ExitPlanMode again."))
+        taken = settle(item["rid"], f"🔁 Keep planning: {text}",
+                       deny(f"The user wants to keep planning: {text} Revise the plan and call ExitPlanMode "
+                            "again."),
+                       decided(f"🔁 Keep planning: {why(text)}", "Keep planning", ["➡️ Plan: keep planning"]))
     else:
-        settle(item["rid"], f"❌ Denied: {text}", deny(f"The user denied this and says: {text}"))
+        taken = settle(item["rid"], f"❌ Denied: {text}", deny(f"The user denied this and says: {text}"),
+                       decided(f"❌ Denied: {quoted(item)} ({why(text)})", "Deny", verdict="denied"))
+    if not taken:
+        view.failed = True
     return True
 
 
@@ -1881,8 +2111,10 @@ def answer_by_text(text):
             return False
         rid, index = item["rid"], item["index"]
     touch(sid)
-    send("➡️ Taken as your answer to the question.")
-    answer_question(rid, index, text)
+    if not state["tidy"] or len(text) > TIDY_INPUT:    # otherwise the message goes and the result shows it
+        notice("➡️ Taken as your answer to the question.")
+    if not answer_question(rid, index, text):
+        view.failed = True
     return True
 
 
@@ -1972,6 +2204,10 @@ class Progress:
         self.commands = self.agents = 0
         self.text = ""
         self.force = False
+        # The progress message; its reporter thread is the only one that replaces it.
+        self.message_id, self.move, self.over, self.choice = None, False, False, ""
+        # What the user decided, for the answer, and the messages that then can go.
+        self.choices, self.shrunk, self.verdicts = [], [], collections.Counter()
         # Time spent waiting for the user does not count as work.
         self.open, self.waited, self.since, self.began, self.resumed = 0, 0.0, None, None, 0.0
 
@@ -1985,6 +2221,26 @@ class Progress:
                 self.waited += self.resumed - self.since
                 self.since = None
             self.force = True
+
+    def decide(self, decision):
+        with self.lock:
+            self.choice = f"➡️ You chose: {decision['chose']}"
+            self.choices += decision["lines"]
+            if decision["verdict"]:
+                self.verdicts[decision["verdict"]] += 1
+            self.move = not self.open    # not below a request that is still open
+            self.force = True
+
+    def take_decisions(self):
+        """(summary block for an answer, messages of its requests)"""
+        with self.lock:
+            out = self.choices[:6]
+            counts = ", ".join(f"{self.verdicts[v]} {v}" for v in ("allowed", "denied") if self.verdicts[v])
+            if counts:
+                out.append(f"🔐 {counts}")
+            shrunk, self.shrunk, self.choices = self.shrunk, [], []
+            self.verdicts.clear()
+            return "\n".join(out), shrunk
 
     def working(self):
         now = time.time()
@@ -2009,6 +2265,7 @@ class Progress:
                     self.text = str(block.get("text") or "").strip() or self.text
 
     def tool(self, block, parent):
+        self.choice = ""    # the next step has started
         name, ident = block.get("name"), block.get("id")
         args = block.get("input") if isinstance(block.get("input"), dict) else {}
         if name == "Bash":
@@ -2057,10 +2314,14 @@ class Progress:
         marks = {True: "✓", False: "✗", None: "·"}
         return [f"{marks[s['ok']]} {s['text']}" for s in list(self.steps)]
 
+    def doing(self):
+        """The current step or note; the caller holds self.lock."""
+        current = next((s for s in reversed(self.steps) if s["ok"] is None), None)
+        return self.choice or (f"▶ {current['text']}" if current else self.note)
+
     def body(self, sid, detail):
         with self.lock:
-            current = next((s for s in reversed(self.steps) if s["ok"] is None), None)
-            out = [f"▶ {current['text']}" if current else self.note]
+            out = [self.doing()]
             if self.open:
                 out.insert(0, "🔐 Waiting for your answer")
             if detail != "compact":
@@ -2074,8 +2335,12 @@ class Progress:
                     out.append(self.counters())
                 for description, step in list(self.agents_now.values())[:5]:
                     out.append(shorten(f"🤖 {description}: {step or 'starting'}", 100))
-                if queues.get(sid):
-                    out.append(f"📨 {len(queues[sid])} queued")
+            if queues.get(sid) and (detail != "compact" or state["tidy"]):
+                waiting = list(queues.get(sid, []))
+                out.append(f"📨 {len(waiting)} queued")
+                if detail != "compact":
+                    out += previews(waiting, 3)
+            if detail != "compact":
                 if detail == "detailed" and self.text:
                     out.append("\n" + shorten(hide_secrets(self.text), 500))
         text = "\n".join(out)
@@ -2098,9 +2363,20 @@ def elapsed(seconds):
     return f"{seconds // 60} min {seconds % 60:02d} s" if seconds < 3600 else duration(seconds)
 
 
-def report_progress(sid, progress, message_id, done, body):
+def move_progress(sid, progress, body):
+    """Send the progress message anew at the bottom. Only its reporter thread calls this."""
+    new = api("sendMessage", _timeout=10, _attempts=1, **progress_params(sid, progress, body))["message_id"]
+    with progress.lock:
+        if progress.over:    # the run has ended meanwhile and deletes the old one
+            old = new
+        else:
+            old, progress.message_id = progress.message_id, new
+    remove_message(old)
+
+
+def report_progress(sid, progress, done, body):
     """Own thread: only the newest state is sent, and Claude's output is never held up."""
-    last, gap, blocked = time.time(), PROGRESS_EVERY, 0.0
+    last, gap, blocked, moved = time.time(), PROGRESS_EVERY, 0.0, float("-inf")
     while not done.wait(min(0.2, PROGRESS_EVERY)):
         try:
             now = time.time()
@@ -2108,16 +2384,22 @@ def report_progress(sid, progress, message_id, done, body):
                 continue
             new = progress.body(sid, state["progress"])
             since = now - last
-            if not (progress.force or new != body and since >= gap or since >= PROGRESS_IDLE):
-                continue
-            if progress.note.startswith("Waiting") and not since >= PROGRESS_IDLE:
-                continue
+            move = progress.move and time.monotonic() - moved >= MOVE_EVERY
+            if not move:
+                if not (progress.force or new != body and since >= gap or since >= PROGRESS_IDLE):
+                    continue
+                if progress.note.startswith("Waiting") and not since >= PROGRESS_IDLE:
+                    continue
             progress.force = False
             if done.is_set():
                 break
             last, body = now, new
-            api("editMessageText", _timeout=10, _attempts=1, message_id=message_id,
-                **progress_params(sid, progress, new))
+            if move:
+                progress.move, moved = False, time.monotonic()
+                move_progress(sid, progress, new)
+            else:
+                api("editMessageText", _timeout=10, _attempts=1, message_id=progress.message_id,
+                    **progress_params(sid, progress, new))
         except TelegramError as e:
             if e.code == 429:
                 gap = min(60, gap * 2)
@@ -2125,6 +2407,17 @@ def report_progress(sid, progress, message_id, done, body):
                 body = None
         except Exception as e:
             log("progress failed:", repr(e))
+
+
+def end_progress(progress, done, reporter):
+    """Stop the reporter and delete the progress message, also one that is just being moved."""
+    done.set()
+    with progress.lock:
+        progress.over, message_id = True, progress.message_id
+    if reporter:
+        reporter.join(1)
+    if message_id and not closing:
+        remove_message(message_id)
 
 
 def submit(sid, prompt, announce=True):
@@ -2143,8 +2436,12 @@ def submit(sid, prompt, announce=True):
         if announce:
             with lock:
                 asking = any(item["sid"] == sid for item in requests.values())
-            send("⏳ This session is waiting for your answer above. Your message is queued." if asking else
-                 "⏳ This session is still working. Your message is queued.")
+            progress = progresses.get(sid)
+            if state["tidy"] and not asking and progress and progress.message_id:
+                progress.move = True    # it shows the number of queued messages
+            else:
+                notice("⏳ This session is waiting for your answer above. Your message is queued." if asking
+                       else "⏳ This session is still working. Your message is queued.")
         return
     report()    # first report the work, then look whether an update is being installed
     if installing():
@@ -2168,13 +2465,71 @@ def offer_retry(sid, prompt, text="🔁 Retry"):
     return [(text, f"retry:{rid}")]
 
 
+def next_batch(sid, waiting):
+    """Take what runs next from the waiting prompts: all messages up to the next command,
+    or one, depending on the setting. Call with the lock held."""
+    batch = [waiting.pop(0)] if waiting else []
+    s = state["sessions"].get(sid)
+    if not batch or not s or effective(s["project"], "queue") != "together":
+        return batch
+
+    def style(prompt):
+        """None: a prompt that has to run alone."""
+        found = BLOCK.search(prompt)
+        return None if prompt.startswith("/") or prompt == CONTINUE else found[0].strip() if found else ""
+    size = len(batch[0])
+    while waiting and style(batch[0]) is not None and style(waiting[0]) == style(batch[0]) \
+            and size + len(waiting[0]) <= MAX_BATCH:
+        size += len(waiting[0])
+        batch.append(waiting.pop(0))
+    return batch
+
+
+def joined(batch):
+    """One prompt for several messages; their common style is sent once."""
+    if len(batch) < 2:
+        return batch[0] if batch else None
+    style = BLOCK.search(batch[0])
+    parts = [f"{len(batch)} messages from the user, sent one after another. Carry out all of them; "
+             "where they contradict each other, the later one counts."]
+    parts += [f"[{n}/{len(batch)}]\n{BLOCK.sub('', prompt)}" for n, prompt in enumerate(batch, 1)]
+    return "\n\n".join(parts) + (f"\n\n{style[0].strip()}" if style else "")
+
+
+def previews(prompts, most=5):
+    """A short line for each prompt."""
+    out = ["• " + shorten(hide_secrets(" ".join(visible(p).split())), 80) for p in prompts[:most]]
+    return out + ([f"… and {len(prompts) - most} more"] if len(prompts) > most else [])
+
+
+def announce_batch(sid, batch, progress, full):
+    """Tell the user which queued messages are taken now."""
+    count = f"{len(batch)} queued message" + ("s" if len(batch) > 1 else "")
+    left = len(queues.get(sid, []))
+    text = [f"📨 {time.strftime('%H:%M')} · **{label(sid)}**",
+            f"{count} " + ("next, as soon as a slot is free:" if full else "taken into work:"), *previews(batch, 10)]
+    if left:
+        text.append(f"{left} still queued")
+    try:
+        msg = send("\n".join(text))
+    except Exception as e:    # never stops the task
+        log("batch not announced:", e)
+        return
+    with progress.lock:
+        if len(batch) > 1:
+            progress.choices.append(f"📨 Answers {len(batch)} messages")
+        if msg and state["tidy"]:    # goes when the answer is there
+            progress.shrunk.append(msg["message_id"])
+
+
 def worker(sid, prompt):
+    batch = []    # the queued messages that make up the prompt
     while prompt is not None and not closing:
         with lock:
             state["running"][sid] = prompt
             save()
         try:
-            until = run(sid, prompt)
+            until = run(sid, prompt, batch)
             if until:
                 hold_for_limit(sid, prompt, until)
         except Exception as e:
@@ -2192,8 +2547,8 @@ def worker(sid, prompt):
                 state["sessions"][sid]["seen"] = time.time()
             slots.discard(sid)
             slot_free.notify_all()
-            q = queues.get(sid)
-            prompt = q.pop(0) if q else None
+            batch = next_batch(sid, queues.get(sid))
+            prompt = joined(batch)
             if prompt is None:
                 queues.pop(sid, None)
                 running.pop(sid, None)
@@ -2242,7 +2597,7 @@ def lines(proc, done):
         yield buffer.decode("utf-8", "replace")
 
 
-def run(sid, prompt):
+def run(sid, prompt, batch=()):
     s = state["sessions"][sid]
     is_command = prompt.startswith("/")
     with lock:
@@ -2254,24 +2609,22 @@ def run(sid, prompt):
     progress = progresses[sid] = Progress()
     if full:
         progress.note = f"Waiting for a free slot ({MAX_PARALLEL} tasks are running)."
+    if batch:
+        announce_batch(sid, batch, progress, full)
     body = progress.body(sid, state["progress"])
     # A failure here never stops the task.
     sent = quiet("sendMessage", **progress_params(sid, progress, body))
-    status = sent and sent["message_id"]
+    progress.message_id = sent and sent["message_id"]
     done = threading.Event()
     reporter = None
-    if status:
-        reporter = threading.Thread(target=report_progress, args=(sid, progress, status, done, body), daemon=True)
+    if progress.message_id:
+        reporter = threading.Thread(target=report_progress, args=(sid, progress, done, body), daemon=True)
         reporter.start()
     try:
         return follow(sid, prompt, s, progress)
     finally:
-        done.set()
         progresses.pop(sid, None)
-        if reporter:
-            reporter.join(1)
-        if status and not closing:
-            quiet("deleteMessage", chat_id=ALLOWED, message_id=status)
+        end_progress(progress, done, reporter)
 
 
 def follow(sid, prompt, s, progress):
@@ -2290,8 +2643,7 @@ def follow(sid, prompt, s, progress):
             "--input-format", "stream-json", "--permission-prompt-tool", "stdio",
             "--resume" if transcript(sid) else "--session-id", sid]
     for name in ("model", "effort"):
-        if effective(project, name) != "default":
-            args += [f"--{name}", effective(project, name)]
+        args += [f"--{name}", effective(project, name)]
     settings = compile_rules(project)
     if settings:
         args += ["--settings", json.dumps(settings)]
@@ -2416,7 +2768,7 @@ def follow(sid, prompt, s, progress):
             with lock:
                 progress.began = None    # the task time ends here
             channel.close()
-            close_requests(sid, "⛔ Closed, the task has ended.")
+            close_requests(sid, f"⛔ Closed, the task {'was stopped' if sid in stopped else 'has ended'}.")
         try:
             proc.wait(EXIT_GRACE)
         except subprocess.TimeoutExpired:
@@ -2488,8 +2840,15 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
     if sid != state["current"]:
         rows.append([("↪️ Open this session", f"use:{sid}")])
     counters = f"\n{progress.counters()}" if progress.counters() else ""
-    send(f"{icon} **{label(sid)}** ({int(time.time() - start)} s){counters}\n\n{text or 'Done.'}"
-         + (f"\n\n{note}" if note else "") + limits, rows or None)
+    summary, shrunk = progress.take_decisions()
+    progress.move = False
+    msg = send(f"{icon} **{label(sid)}** ({int(time.time() - start)} s){counters}\n\n{text or 'Done.'}"
+               + (f"\n\n{note}" if note else "") + (f"\n\n{summary}" if summary else "") + limits, rows or None)
+    if msg:
+        clear_notice()
+        if not result.get("is_error"):
+            for message_id in shrunk:
+                remove_message(message_id)
 
 
 # ---------------------------------------------------------------- Schedule
@@ -2517,8 +2876,10 @@ def hold_for_limit(sid, prompt, until):
     """Resume this session, then its waiting messages, once the limit resets."""
     first = resume_prompt(sid, prompt)
     with lock:
-        waiting = queues.pop(sid, [])
-        for n, p in enumerate([first] + waiting):
+        waiting, prompts = queues.pop(sid, []), [first]
+        while waiting:
+            prompts.append(joined(next_batch(sid, waiting)))
+        for n, p in enumerate(prompts):
             add_job(sid, until + 30 + n / 1000, p, "limit")
     minutes = max(1, round((until + 30 - time.time()) / 60))
     hours, minutes = divmod(minutes, 60)
@@ -2640,9 +3001,9 @@ def confirm_job(sid, at, prompt):
 
 def schedule(sid, parsed):
     if not parsed:
-        return send("Usage (at most 365 days ahead):\n/in 5h Finish the tests\n/in 1h30m Text\n"
+        return notice("Usage (at most 365 days ahead):\n/in 5h Finish the tests\n/in 1h30m Text\n"
                     "/at 18:30 Text\n/at 24.12. 09:00 Text\n\n"
-                    "Without text Claude continues where it left off.")
+                    "Without text Claude continues where it left off.", failed=True)
     confirm_job(sid, parsed[0], styled(sid, parsed[1]) if parsed[1] else CONTINUE)
 
 
@@ -2666,12 +3027,12 @@ def show_later():
 def show_jobs():
     jobs = sorted(state["jobs"], key=lambda j: j["at"])
     if not jobs:
-        return show("Nothing scheduled. New: /in 5h Text or /at 18:30 Text", [[("⬅️ Back", "menu")]])
+        return show("Nothing scheduled. New: /in 5h Text or /at 18:30 Text", [[("⬅️ More", "lv:more")]])
     notes = {"limit": " (after limit)", "update": " (after update)"}
     text = "\n\n".join(f"{n}. {when(j['at'])} · {label(j['sid'])}{notes.get(j['kind'], '')}\n"
                        f"{visible(j['prompt'])[:200]}" for n, j in enumerate(jobs, 1))
     rows = [[(f"🗑 Remove {n}", f"jobdel:{j['id']}")] for n, j in enumerate(jobs, 1)]
-    show("🕒 **Scheduled**\n\n" + text, rows + [[("⬅️ Back", "menu")]])
+    show("🕒 **Scheduled**\n\n" + text, rows + [[("⬅️ More", "lv:more")]])
 
 
 def drop_jobs(test):
@@ -2721,6 +3082,21 @@ def with_uploads(sid, text):
     return text + "\n\nUploaded files: " + ", ".join(files) if files else text
 
 
+def report_saved(sid, name):
+    """One message for files that follow each other."""
+    names = [name]
+    if state["tidy"] and saved_note.get("sid") == sid and saved_note["count"] == chat_count:
+        names = saved_note["names"] + names
+    text = f"📎 Saved: {', '.join(names)}\nNow write what Claude should do with it."
+    if len(names) > 1 and replace(saved_note["id"], text):
+        saved_note["names"] = names
+        return
+    msg = send(text)
+    saved_note.clear()
+    if msg:
+        saved_note.update(sid=sid, id=msg["message_id"], names=names, count=chat_count)
+
+
 def receive_file(msg, sid):
     touch(sid)
     kind = next((k for k in ("document", "video", "audio", "voice", "animation") if msg.get(k)), None)
@@ -2754,10 +3130,17 @@ def receive_file(msg, sid):
     if caption:
         submit(sid, styled(sid, with_uploads(sid, caption)))
     else:
-        send(f"📎 Saved: uploads/{target.name}\nNow write what Claude should do with it.")
+        report_saved(sid, f"uploads/{target.name}")
 
 
-def receive_voice(msg, sid):
+def finish_note(message_id, text, rows=None):
+    """Turn a "please wait" message of a tidy chat into the result."""
+    if not (message_id and replace(message_id, text, rows)):
+        send(text, rows)
+
+
+def receive_voice(msg, sid, waiting=None):
+    """waiting: the "Transcribing" message, which a tidy chat turns into the text."""
     touch(sid)
     f = msg["voice"]
     if f.get("file_size", 0) > 20 * 1024 * 1024:
@@ -2775,12 +3158,17 @@ def receive_voice(msg, sid):
     except Exception as e:
         log("transcription failed:", repr(e))
         send("⚠️ Speech recognition failed, saving the recording as a file.")
+        remove_message(waiting)
         return receive_file(msg, sid)
     # Spoken text is never a command, neither for the bot nor for Claude Code.
     text = r.stdout.strip().lstrip("/ \n")
     if not text:
-        return send("🎙 No speech detected.")
-    send(f"🎙 {text}")
+        return finish_note(waiting, "🎙 No speech detected.")
+    if units(text) < 3500:
+        finish_note(waiting, f"🎙 {text}")
+    else:
+        send(f"🎙 {text}")
+        remove_message(waiting)
     caption = (msg.get("caption") or "").strip()
     text = f"{text}\n\n{caption}" if caption else text
     if not take_later(sid, text):
@@ -2804,7 +3192,7 @@ def stop(sid):
         stop_notes.pop(sid, None)
     if not active:
         if waiting:
-            send("⛔ Waiting messages discarded.")
+            notice("⛔ Waiting messages discarded.")
         return bool(waiting)
     end_task(sid)
     return True
@@ -2812,33 +3200,218 @@ def stop(sid):
 
 # ---------------------------------------------------------------- Views
 
-def show_menu():
+def bind(rows):
+    """(keyboard, meanings): rows of (text, data); data is None for the fixed buttons."""
+    keys, used, grid = dict(state["keys"]), {}, []
+    for row in rows:
+        line = []
+        for text, data in row:
+            if data:
+                base, n = text, 2
+                while text in BUTTONS or text in LEGACY_BUTTONS or used.get(text, data) != data:
+                    text, n = f"{base} ({n})", n + 1
+                used[text] = data
+                keys.pop(text, None)
+                keys[text] = data
+            line.append({"text": text})
+        grid.append(line)
+    for old in list(keys)[:-MAX_KEYS]:
+        del keys[old]
+    return grid, keys
+
+
+def fixed(rows):
+    return [[(text, None) for text in row] for row in rows]
+
+
+def open_level(level, text, rows, first=False):
+    """Send the one message that carries the reply keyboard. The one before goes only once this one
+    is there. first: sent along with something else, which stays."""
+    view.level_tried = True
+    before = state["keys"]
+    grid, keys = bind(rows)
+    with lock:
+        state["keys"] = keys    # known before the buttons can be tapped
+        save()
+    markup = {"reply_markup": {"keyboard": grid, "resize_keyboard": True, "is_persistent": True}}
+    parts, sent = list(chunks(text)) or ["(empty)"], []
+    for n, part in enumerate(parts):
+        try:
+            sent.append(send_part(part, markup if n == len(parts) - 1 else {})["message_id"])
+        except TelegramError as e:
+            log("menu not sent:", e)
+            with lock:
+                state["keys"] = before    # the old keyboard is still the current one
+                save()
+            if e.network:
+                queue_parts([[p, {}] for p in parts[n:]])    # the text only, never a late keyboard
+            return False
+    with lock:
+        old = [*state.get("carrier_parts", []), state.get("carrier")]
+        state["carrier"], state["carrier_parts"], state["level"] = sent[-1], sent[:-1], level
+        save()
+    if state["tidy"]:
+        for message_id in old:
+            remove_message(message_id)
+    view.edit = None
+    if not first:
+        close_menu()
+        clear_notice()
+    return True
+
+
+def main_level(note="", first=False):
     cur = state["current"]
     project = active_project()
-    refresh_usage()
     with lock:
         tasks = [(sid, time.time() - started_at.get(sid, time.time())) for sid in running]
     lines_ = "".join(f"\n⏳ {label(sid)} ({elapsed(t)})" for sid, t in tasks)
     limits = usage_line()
-    show(f"**Claude Code** {__version__}\nProject: {project or 'none'}\n"
-         f"Session: {title(cur)}\nWork mode: {marked(project, 'mode')}\n"
-         f"Prompt style: {marked(project, 'style')}\n"
-         f"Running: {len(tasks) or 'nothing'}{lines_}\n"
-         + (f"{limits}\n" if limits else "") + "\nJust write, your message goes to Claude.",
-         [[(f"⛔ Stop: {title(sid)}", f"stop:{sid}")] for sid, _ in tasks[:3]] +
-         [[("📁 Projects", "projects"), ("💬 Sessions", "sessions")],
-          [("➕ New session", "new"), ("📜 History", "history")],
-          [("✨ Prompt style", "style"), ("⚙️ Work mode", "mode")],
-          [("⏰ Send later", "in"), ("🕒 Scheduled", "jobs")],
-          [("⋯ More", "more")]])
+    if not first:    # not along with something else: it asks Claude and would replace the values just shown
+        refresh_usage()
+    return open_level("main", (f"{note}\n\n" if note else "") +
+                      f"**Claude Code** {__version__}\nProject: {project or 'none'}\n"
+                      f"Session: {title(cur)}\nWork mode: {marked(project, 'mode')}\n"
+                      f"Prompt style: {marked(project, 'style')}\n"
+                      f"Running: {len(tasks) or 'nothing'}{lines_}\n"
+                      + (f"{limits}\n" if limits else "") + "\nJust write, your message goes to Claude.",
+                      fixed(MAIN_KEYS), first)
 
 
-def show_more():
-    show("**More**",
-         [[("🗜 Compact", "compact"), ("🗑 Delete session", "delete")],
-          [("➕ New project", "newproj"), ("🔄 Updates", "upd")],
-          [("📊 Usage", "usage"), ("ℹ️ Status", "status")],
-          [("⬅️ Back", "menu")]])
+def session_button(sid, tail):
+    """A short button text for a session: icons, title · tail."""
+    mark_ = busy_mark(sid)
+    icon = "✅" + mark_ if sid == state["current"] else mark_ or "💬"
+    tail = shorten(tail, 16)
+    name = shorten(" ".join(title(sid).split()), max(8, 36 - len(icon) - len(tail)))
+    return f"{icon} {name} · {tail}", f"use:{sid}"
+
+
+def sessions_level():
+    with lock:
+        items = sorted(state["sessions"].items(), key=lambda x: -used_at(x[1]))[:6]
+    rows = [[session_button(sid, s["project"])] for sid, s in items]
+    rows += fixed((("📋 All sessions", "➕ New"), ("⬅️ Main menu",)))
+    text = "💬 **Sessions** · " + ("choose one" if items else "none yet")
+    if state["current"] in state["sessions"]:
+        text += f"\nActive: {label(state['current'])}"
+    return open_level("sessions", text + icon_legend(sid for sid, _ in items), rows)
+
+
+def projects_level():
+    names = ordered_projects()
+    rows = in_pairs([(project_mark(n) + shorten(n, 24), f"lv:project:{key(n)}") for n in names[:PAGE]])
+    if len(names) > PAGE:
+        rows += fixed((("📋 All projects",),))
+    rows += fixed((("➕ New project", "⬅️ Main menu"),))
+    return open_level("projects", "📁 **Projects** · choose one" if names
+                      else "📁 No projects yet. Create one with ➕ New project.", rows)
+
+
+def project_level(project, note="", extra=()):
+    scope = key(project)
+    with lock:
+        items = project_sessions(project)
+    rows = [[session_button(sid, time.strftime("%d.%m. %H:%M", time.localtime(s["updated"])))]
+            for sid, s in items[:5]]
+    if len(items) > 5:
+        rows.append([(f"📋 All {len(items)} sessions", f"pp:{scope}:0")])
+    rows.append([("➕ New here", f"np:{scope}"), ("🌿 Git", f"gg:{scope}"), ("📄 .gitignore", f"gi:{scope}")])
+    found = len(tips(project))
+    rows.append([("⚙️ Project settings", f"lv:psettings:{scope}")]
+                + ([(f"💡 Tips ({found})", f"tp:{scope}")] if found else []))
+    rows += [list(row) for row in extra]
+    rows += fixed((("⬅️ Projects", "🏠 Main menu"),))
+    hint = "Tap a session to continue it." if items else "No sessions yet."
+    return open_level(f"project:{scope}", (f"{note}\n" if note else "") + project_head(project, len(items))
+                      + f"\n{hint}" + icon_legend(sid for sid, _ in items[:5]), rows)
+
+
+def settings_level():
+    rows = in_pairs([(title_, f"sg:-:{group}") for group, title_ in GROUPS.items()])
+    return open_level("settings", settings_text(), rows + fixed((("⬅️ Main menu",),)))
+
+
+def project_settings_level(project):
+    scope = key(project)
+    rows = in_pairs([(title_, f"sg:{scope}:{group}") for group, title_ in GROUPS.items()])
+    if differences(project):
+        rows.append([("↩️ Reset all to common", f"sr:{scope}")])
+    rows.append([(f"⬅️ {shorten(project, 30)}", f"lv:project:{scope}")])
+    return open_level(f"psettings:{scope}", project_settings_text(project), rows)
+
+
+def session_level(sid, text):
+    """The buttons of the current session below the given text."""
+    with lock:
+        project = state["sessions"][sid]["project"]
+        cut = sid in state["interrupted"] and sid not in running
+    rows = fixed((("📜 History", "✏️ Rename", "🗜 Compact"),))
+    rows.append([("🗑 Delete", None), ("➕ New here", f"np:{key(project)}"), ("⛔ Stop", None)])
+    if cut:
+        rows.append([("▶️ Continue", f"cont:{sid}")])
+    rows += fixed((("⬅️ Sessions", "🏠 Main menu"),))
+    return open_level(f"session:{sid}", text, rows)
+
+
+def go(level):
+    """Open a level by its name. Returns why its target is gone, after opening the level above."""
+    kind, _, arg = level.partition(":")
+    if kind == "session":
+        if arg not in state["sessions"]:
+            sessions_level()
+            return "This session no longer exists."
+        if arg != state["current"]:    # its buttons act on the current session
+            sessions_level()
+        else:
+            show_session(arg)
+    elif kind in ("project", "psettings"):
+        project = find_project(arg)
+        if not project:
+            projects_level()
+            return "This project no longer exists."
+        (project_level if kind == "project" else project_settings_level)(project)
+    elif kind == "pick" and arg in state["waiting"]:
+        ask_project(arg)
+    elif kind == "pick" and not arg and projects():
+        ask_project()
+    else:
+        {"sessions": sessions_level, "projects": projects_level, "settings": settings_level,
+         "more": lambda: open_level("more", "⋯ **More**", fixed(MORE_KEYS))}.get(kind, main_level)()
+
+
+def gone(name, arg):
+    """Why the target of a tapped button no longer exists, or None."""
+    first, _, rest = arg.partition(":")
+    if name in ("np", "npcancel"):
+        pid = rest if name == "np" else first
+        if pid and pid not in state["waiting"]:
+            return "Already sent or cancelled."
+    if name in ("np", "gg", "gi", "tp", "pp", "sg", "sr") and first != "-" and not find_project(first):
+        return "This project no longer exists."
+    if name == "use" and arg not in state["sessions"]:
+        return "This session no longer exists."
+    if name == "cont" and arg not in state["interrupted"]:
+        return "Nothing to continue."
+    return None
+
+
+def tap(data):
+    """A tapped button of the reply keyboard."""
+    if "input" in state:
+        close_menu()    # the question for it
+    name, _, arg = data.partition(":")
+    problem = gone(name, arg)
+    if not problem:
+        return action(name, arg)
+    state.pop("input", None)
+    go(state["level"])
+    notice(problem)
+
+
+def outdated(text):
+    """It looks like a session or project button, but its meaning is not known any more."""
+    return len(text) <= 60 and "\n" not in text and " · " in text and text.startswith(BUTTON_ICONS)
 
 
 def scope_of(project):
@@ -2851,58 +3424,149 @@ def resolve_scope(scope):
         return True, None
     project = find_project(scope)
     if not project:
-        send("This project no longer exists.")
+        notice("This project no longer exists.", failed=True)
     return bool(project), project
 
 
+def in_pairs(buttons):
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+def summary(group):
+    """The common values of a group in one line."""
+    def value(name):
+        return value_label(name, common_value(name))
+
+    def worker(model, effort):
+        if common_value(model) == common_value(effort) == "default":
+            return "like main"
+        return " ".join("like main" if common_value(n) == "default" else text for n, text in
+                        ((model, value(model)), (effort, value(effort).lower())))
+    if group == "claude":
+        style = f", {value('style')}" if common_value("style") != "std" else ""
+        return f"{value('model')}, {value('effort').lower()}, {value('mode').split(' ', 1)[1]}{style}"
+    if group == "work":
+        if common_value("delegate") == "off":
+            return "no subagents"
+        return f"{worker('execmodel', 'execeffort')}, planner {worker('planmodel', 'planeffort')}"
+    if group == "habits":
+        found = [text for name, text in (("phone", "short answers"), ("verify", "checks work"),
+                                         ("readme", "READMEs")) if common_value(name) == "yes"]
+        if state["config"]["common"]["instructions"]:
+            found.append("own instructions")
+        return ", ".join(found) or "nothing extra"
+    if group == "git":
+        commit, push_ = common_value("commit"), common_value("push")
+        return f"commit and push: {WHEN[commit]}" if commit == push_ \
+            else f"commit: {WHEN[commit]}, push: {WHEN[push_]}"
+    if group == "perm":
+        count = len(effective_rules(None))
+        how = "asks me" if common_value("approvals") == "ask" else "denies by itself"
+        return f"{how}, {count} rule{'' if count == 1 else 's'}"
+    return f"auto-delete {value('cleanup')}"
+
+
+def settings_text():
+    text = ["🎛 **Settings**", "For all projects. One project can differ: 📁 project → ⚙️ Project settings.", ""]
+    return "\n".join(text + [f"{title_.split(' ', 1)[0]} {summary(group)}" for group, title_ in GROUPS.items()])
+
+
 def show_settings():
-    show("🎛 **Settings**\nThey apply to all projects. A project can differ: 📁 project → ⚙️ Project settings.",
-         [[(title_, f"sg:-:{group}")] for group, title_ in GROUPS.items()]
-         + [[(f"Progress detail: {DETAILS[state['progress']]}", "detail")], [("⬅️ Back", "menu")]])
+    rows = in_pairs([(title_, f"sg:-:{group}") for group, title_ in GROUPS.items()])
+    show(settings_text(), rows + [[("⬅️ Main menu", "lv:main")]], name="page")
+
+
+def back_to(group):
+    parent = SUBGROUPS.get(group)
+    return "⬅️ " + GROUPS[parent or group].split(" ", 1)[1] + (" · more" if parent else "")
+
+
+def differences(project):
+    config = project_config(project)
+    found = [f"• {SETTINGS[n][0]}: {value_label(n, effective(project, n))}" for n in SETTINGS if is_own(project, n)]
+    for items, what in ((config["rules"], "own command rule"), (config["off"], "common rule switched off")):
+        if items:
+            many = what.replace("rule", "rules") if len(items) > 1 else what
+            found.append(f"• {len(items)} {many}")
+    if config["instructions"]:
+        found.append("• own instructions")
+    return found
 
 
 def show_project_settings(project):
     if not project:
         return show_settings()
-    config, scope = project_config(project), key(project)
-    own = sum(is_own(project, name) for name in SETTINGS)
-    rows = [[(title_, f"sg:{scope}:{group}")] for group, title_ in GROUPS.items()]
-    if own or config["rules"] or config["off"] or config["instructions"]:
-        rows.append([("🌐 Reset all to common", f"sr:{scope}")])
-    rows.append([("⬅️ Back", f"p:{scope}")])
-    show(f"⚙️ **{project}** settings\n🌐 common · 📌 only this project\n"
-         f"Own values: {own}, command rules: {len(config['rules'])}", rows)
+    scope, found = key(project), differences(project)
+    rows = in_pairs([(title_, f"sg:{scope}:{group}") for group, title_ in GROUPS.items()])
+    if found:
+        rows.append([("↩️ Reset all to common", f"sr:{scope}")])
+    rows.append([(f"⬅️ {shorten(project, 40)}", f"p:{scope}")])
+    show(project_settings_text(project), rows, name="page")
 
 
-def show_group(project, group):
+def project_settings_text(project):
+    found = differences(project)
+    text = ["Different from the common settings:"] + found if found \
+        else ["Nothing, this project uses the common settings."]
+    return "\n".join([f"⚙️ **{project}** settings"] + text)
+
+
+def show_group(project, group, note=""):
     scope, rows = scope_of(project), []
+    parent = SUBGROUPS.get(group)
+    if group == "work":
+        rows.append([("⚡ Profiles", f"wp:{scope}")])
     for name, (title_, its_group, _, _) in SETTINGS.items():
         if its_group != group:
             continue
         text = f"{title_}: {value_label(name, effective(project, name))}"
         if project:
-            text = ("📌 " if is_own(project, name) else "🌐 ") + text
+            text = ("📌 " if is_own(project, name) else "") + text
         elif overriding(name):
             text += f" · 📌 {len(overriding(name))}"
         view_name = name if not project and name in ("mode", "style") else f"so:{scope}:{name}"
         rows.append([(text, view_name)])
     if group == "work":
+        rows.append([("More …", f"sg:{scope}:more")])
+    if group == "habits":
         rows.append([("✏️ Own instructions" + (": set" if project_config(project)["instructions"] else ""),
-                      f"wv:{scope}"), ("⚡ Profiles", f"wp:{scope}")])
+                      f"wv:{scope}")])
     if group == "perm":
         rows.append([(f"📜 Command rules ({len(effective_rules(project))})", f"ru:{scope}")])
-    rows.append([("⬅️ Back", f"sg:{scope}" if project else "settings")])
-    text = [f"⚙️ **{project}** · {GROUPS[group]}" if project else f"🎛 **{GROUPS[group]}**"]
+    if group == "sess" and not project:
+        rows.append([(f"Tidy chat: {'on' if state['tidy'] else 'off'}", "tidy")])
+        rows.append([(f"Progress detail: {DETAILS[state['progress']]}", "detail")])
+    if parent:
+        rows.append([(back_to(parent), f"sg:{scope}:{parent}")])
+    elif project:
+        rows.append([(f"⬅️ {shorten(project, 40)}", f"lv:psettings:{scope}")])
+    else:
+        rows.append([("⬅️ Settings", "lv:settings")])
+    heading = GROUPS[parent] + " · more" if parent else GROUPS[group]
+    text = [f"{note}\n"] if note else []
+    text.append(f"⚙️ **{project}** · {heading}" if project else f"**{heading}**")
     if project:
-        text.append("🌐 common · 📌 only this project")
-    if group == "work":
-        text.append("Claude gets these with the first message of a session and after changes. "
-                    "Stricter rules of the system still apply.")
+        text.append("📌 = only this project")
+    if group in ("work", "more", "habits"):
+        text.append("Claude gets this with the first message of a session and after changes.")
     if group == "git":
-        text.append("Claude gets these rules in projects with Git. Stricter rules of the system still apply.")
+        text.append("Rules for Claude in projects with Git. Stricter rules of the system still apply.")
     if group == "perm":
-        text.append("Rules for the commands Claude may run.")
-    show("\n".join(text), rows)
+        text.append("What Claude may do without asking you.")
+    if group == "sess" and not project:
+        text.append("Tidy chat keeps one menu and short results. Progress detail: how much a running task shows.")
+    show("\n".join(text), rows, name="page")
+
+
+def saved(name, value):
+    if value == "~":
+        return f"✅ Saved: {SETTINGS[name][0]}: common value ({value_label(name, common_value(name))})"
+    return f"✅ Saved: {SETTINGS[name][0]}: {value_label(name, value)}"
+
+
+def explain(name, choices):
+    sentence, each = HELP_OF[name]
+    return [sentence] + [f"• {choices[v]}: {why_}" for v, why_ in each.items() if v in choices]
 
 
 def show_options(project, name):
@@ -2917,21 +3581,22 @@ def show_options(project, name):
     rows = []
     if project:
         check = "" if mine else "✅ "
-        rows.append([(f"{check}🌐 Use common ({value_label(name, common_value(name))})", f"sv:{scope}:{name}:~")])
+        rows.append([(f"{check}↩️ Use the common value ({value_label(name, common_value(name))})",
+                      f"sv:{scope}:{name}:~")])
     for value, text in choices.items():
         check = "✅ " if value == current and (mine or not project) else ""
         rows.append([(check + text, f"sv:{scope}:{name}:{value}")])
     if name == "hours":
         rows.append([("✏️ Own hours", f"sv:{scope}:{name}:own")])
-    rows.append([("⬅️ Back", f"sg:{scope}:{group}")])
-    text = [f"**{title_}**" + (f" · {project}" if project else "")]
-    if name == "mode":
-        text += [f"{t}: {why}" for t, why in MODES.values()]
+    rows.append([(back_to(group), f"sg:{scope}:{group}")])
+    source = "only this project" if mine else "from the common settings" if project else "common setting"
+    text = [f"**{title_}**" + (f" · {project}" if project else "")] + explain(name, choices)
+    text.append(f"Now: {value_label(name, current)} ({source})")
     if name in DELEGATION[1:] and effective(project, "delegate") == "off":
         text.append("Subagents are off, so this has no effect.")
     if not project and overriding(name):
         text.append("📌 Own value in: " + ", ".join(overriding(name)))
-    show("\n".join(text), rows)
+    show("\n".join(text), rows, name="page")
 
 
 def settings_action(name, arg):
@@ -2940,7 +3605,7 @@ def settings_action(name, arg):
     if not found:
         return
     if name == "sg":
-        return show_group(project, rest) if rest in GROUPS else show_project_settings(project)
+        return show_group(project, rest) if rest in GROUPS or rest in SUBGROUPS else show_project_settings(project)
     if name in ("sr", "sry"):
         if not project:
             return show_settings()
@@ -2949,7 +3614,7 @@ def settings_action(name, arg):
             count = sum(is_own(project, n) for n in SETTINGS)
             extra = " and remove its own instructions" if config["instructions"] else ""
             return show(f"Reset {count} settings and {len(config['rules'])} command rules of **{project}** "
-                        f"to common{extra}?", [[("🌐 Yes, reset", f"sry:{scope}"), ("Cancel", f"sg:{scope}")]])
+                        f"to common{extra}?", [[("↩️ Yes, reset", f"sry:{scope}"), ("Cancel", f"sg:{scope}")]])
         with lock:
             project_config(project, True).update(values={}, rules=[], off=[], instructions="")
             state["cleanup_since"] = time.time()
@@ -2957,7 +3622,7 @@ def settings_action(name, arg):
         return show_project_settings(project)
     setting, _, value = rest.partition(":")
     if setting not in SETTINGS:
-        return send("This option no longer exists.")
+        return notice("This option no longer exists.")
     if name == "so":
         return show_options(project, setting)
     if value == "own" and setting == "hours":
@@ -2969,8 +3634,8 @@ def settings_action(name, arg):
             value = hours_text(parse_hours(value))
         set_value(project, setting, value)
     else:
-        return send("This option no longer exists.")
-    show_group(project, SETTINGS[setting][1])
+        return notice("This option no longer exists.")
+    show_group(project, SETTINGS[setting][1], saved(setting, value))
 
 
 def set_instructions(project, text):
@@ -2984,7 +3649,7 @@ def show_instructions(project, note=""):
     own = project_config(project)["instructions"]
     common = state["config"]["common"]["instructions"]
     rows = [[("✏️ Edit" if own else "➕ Add", f"we:{scope}")] + ([("🗑 Clear", f"wc:{scope}")] if own else [])]
-    rows.append([("⬅️ Back", f"sg:{scope}:work")])
+    rows.append([(back_to("habits"), f"sg:{scope}:habits")])
     text = [f"{note}✏️ **Own instructions**" + (f" · {project}" if project else ""),
             "Claude gets the common and the project's text, both."]
     if project:
@@ -3013,7 +3678,7 @@ def show_profiles(project):
     scope = scope_of(project)
     rows = [[(("✅ " if profile_matches(project, values) else "") + name, f"wp:{scope}:{n}")]
             for n, (name, values) in enumerate(PROFILES)]
-    rows.append([("⬅️ Back", f"sg:{scope}:work")])
+    rows.append([(back_to("work"), f"sg:{scope}:work")])
     show("⚡ **Profiles**" + (f" · {project}" if project else "")
          + "\nOne tap sets how subagents are used. You see the values first.", rows)
 
@@ -3038,7 +3703,7 @@ def work_action(name, arg):
         if name == "wy":
             for setting, value in values.items():
                 set_value(project, setting, value)
-            return show_group(project, "work")
+            return show_group(project, "work", f"✅ Saved: profile {title_}")
         text = [f"**{title_}**" + (f" · {project}" if project else " · all projects")]
         text += [f"{SETTINGS[n][0]}: {value_label(n, v)}" for n, v in values.items()]
         show("\n".join(text), [[("✅ Set", f"wy:{scope}:{rest}"), ("Cancel", f"wp:{scope}")]])
@@ -3060,12 +3725,15 @@ def show_rules(project, page=0):
         items += [(r, "📌 ") for r in config["rules"]]
     else:
         items = [(r, "") for r in state["config"]["common"]["rules"]]
-    shown, nav, count = paginate(items, page, f"ru:{scope}", ("‹ Back", "More ›"))
+    order = ("deny", "ask", "allow")
+    items.sort(key=lambda item: order.index(item[0]["action"]))
+    shown, nav, count = paginate(items, page, f"ru:{scope}", ("‹ Previous", "More ›"))
     rows = [[(shorten(rule_line(r, m), 58), f"rv:{scope}:{r['id']}")] for r, m in shown] + nav
     rows.append([("➕ Add", f"rn:{scope}"), ("💡 Suggestions", f"rs:{scope}")])
-    rows.append([("⬅️ Back", f"sg:{scope}:perm")])
+    rows.append([(back_to("perm"), f"sg:{scope}:perm")])
     text = [f"📜 **Command rules**{count}" + (f" · {project}" if project else ""),
-            "✅ allow · ❓ ask me · ⛔ deny · 🕒 certain hours", "⛔ wins over ❓, ❓ wins over ✅."]
+            "A rule names a command: `npm *` = every npm command.",
+            "⛔ deny · ❓ ask me · ✅ allow · 🕒 certain hours", "⛔ wins over ❓, ❓ wins over ✅."]
     if project:
         text.append("🌐 common · 📌 only this project · 🚫 switched off here")
     if not items:
@@ -3099,7 +3767,7 @@ def show_rule(project, ident, note=""):
     scope = scope_of(project)
     rule, own = find_rule(project, ident)
     if not rule:
-        return send("This rule no longer exists.")
+        return notice("This rule no longer exists.")
     rows = []
     if own:
         rows.append([(("• " if rule["action"] == a else "") + f"{ACTIONS[a]} {a.capitalize()}",
@@ -3110,7 +3778,7 @@ def show_rule(project, ident, note=""):
         rows.append([("Switch on here" if off else "🚫 Switch off here", f"rx:{scope}:{ident}")])
         if not off:
             rows.append([("📌 Change only here", f"rc:{scope}:{ident}")])
-    rows.append([("⬅️ Back", f"ru:{scope}")])
+    rows.append([("⬅️ Command rules", f"ru:{scope}")])
     text = [f"{note}\n📜 **Command rule**" if note else "📜 **Command rule**",
             f"```\n{rule['pattern']}\n```", rule_effect(rule)]
     if project:
@@ -3147,7 +3815,7 @@ def change_rule(project, ident, **values):
 
 
 def too_many_rules():
-    send(f"At most {MAX_RULES} rules. Delete one first.")
+    notice(f"At most {MAX_RULES} rules. Delete one first.", failed=True)
 
 
 def show_suggestions(project):
@@ -3158,7 +3826,7 @@ def show_suggestions(project):
         mark_ = "✓ " if parse_pattern(text) in have else ""
         rows.append([(f"{mark_}{ACTIONS[action]} {text}", f"rs:{scope}:{n}")])
     rows += [[(f"Set: {title_}", f"rs:{scope}:{ident}")] for ident, (title_, _) in RULE_SETS.items()]
-    rows.append([("⬅️ Back", f"ru:{scope}")])
+    rows.append([("⬅️ Command rules", f"ru:{scope}")])
     show("💡 **Suggestions**\nTap one to add it. ✓ is already there. A set shows its rules first.", rows)
 
 
@@ -3175,7 +3843,7 @@ def show_rule_set(project, ident):
     lines_ = [f"{'✓ ' if parse_pattern(text) in have else ''}{ACTIONS[action]} {parse_pattern(text)}"
               for action, text in RULE_SETS[ident][1]]
     rows = [[("➕ Add all", f"rs:{scope}:{ident}:add")]] if missing_rules(project, ident) else []
-    rows.append([("⬅️ Back", f"rs:{scope}")])
+    rows.append([("⬅️ Suggestions", f"rs:{scope}")])
     show(f"**{RULE_SETS[ident][0]}**" + (f" · {project}" if project else "")
          + "\n✓ there is already a rule, it stays as it is.\n```\n" + "\n".join(lines_) + "\n```", rows)
 
@@ -3194,13 +3862,13 @@ def show_rule_hours(project, ident):
     scope = scope_of(project)
     rule, own = find_rule(project, ident)
     if not own:
-        return send("This rule no longer exists.")
+        return notice("This rule no longer exists.")
     name, bracket, _ = rule["pattern"].partition("(")
     if bracket and name != "Bash":
-        return send("Hours work only for commands and whole tools.")
+        return notice("Hours work only for commands and whole tools.")
     show(f"🕒 When does this rule count?\n```\n{rule['pattern']}\n```",
          [[("No time limit", f"rh:{scope}:{ident}:off")], [("Mon-Fri 08-17", f"rh:{scope}:{ident}:work")],
-          [("✏️ Own hours", f"rh:{scope}:{ident}:own")], [("⬅️ Back", f"rv:{scope}:{ident}")]])
+          [("✏️ Own hours", f"rh:{scope}:{ident}:own")], [("⬅️ Command rule", f"rv:{scope}:{ident}")]])
 
 
 def rule_action(name, arg):
@@ -3226,7 +3894,7 @@ def rule_action(name, arg):
     ident, _, choice = rest.partition(":")
     rule, own = find_rule(project, ident)
     if not rule or not own and name not in ("rv", "rx", "rc"):
-        return send("This rule no longer exists.")
+        return notice("This rule no longer exists.")
     if name == "rv":
         show_rule(project, ident)
     elif name == "ra" and choice in ACTIONS:
@@ -3276,7 +3944,7 @@ def input_hours(pending, text):
                   **{k: pending[k] for k in ("scope", "id") if k in pending})
     elif pending["kind"] == "hours":
         set_value(project, "hours", hours_text(parsed))
-        show_group(project, "git")
+        show_group(project, "git", saved("hours", hours_text(parsed)))
     else:
         change_rule(project, pending["id"], hours=hours_text(parsed))
         show_rule(project, pending["id"])
@@ -3305,6 +3973,7 @@ INPUT_HANDLERS = {"hours": input_hours, "rulehours": input_hours, "rule": input_
                   "instructions": input_instructions,
                   **dict.fromkeys(REQUEST_INPUTS, input_request)}
 INPUTS = {    # kind: (what to send, longest text)
+    "session": ("the new title of the session", 200),
     "reason": ("the reason", 3000),
     "changes": ("what should change in the plan", 3000),
     "reply": ("your answer", 3000),
@@ -3321,6 +3990,28 @@ INPUTS = {    # kind: (what to send, longest text)
     "remote": ("the URL of the remote, for example https://github.com/NAME/PROJECT", 300),
     "commit": ("the commit message", 2000),
 }
+
+
+def rename(sid, text):
+    """Returns False without a new title."""
+    new = " ".join(text.split())[:40]
+    if new:
+        with lock:
+            state["sessions"][sid]["title"] = new
+            save()
+    return bool(new)
+
+
+def input_title(pending, text):
+    sid = pending["sid"]
+    if not touch(sid):
+        notice("This session no longer exists.", failed=True)
+    elif rename(sid, text):
+        show_session(sid)
+    return True
+
+
+INPUT_HANDLERS["session"] = input_title
 
 
 def next_detail():
@@ -3340,8 +4031,9 @@ def show_styles():
         if style in state["styles"]:
             row.append(("✏️", f"stv:{style}"))
         rows.append(row)
-    rows.append([("➕ Add style", "stadd"), ("⬅️ Back", "settings")])
-    show("**Prompt style**\nAdded to your messages. Standard changes nothing." + own_note(project, "style"), rows)
+    rows.append([("➕ Add style", "stadd"), (back_to("claude"), "sg:-:claude")])
+    show("\n".join(["**Prompt style**", HELP_OF["style"][0], "Standard changes nothing.",
+                    f"Now: {style_name(state['style'])}"]) + own_note(project, "style"), rows, name="page")
 
 
 def own_note(project, name):
@@ -3353,11 +4045,13 @@ def show_style(style):
     item = state["styles"][style]
     show(f"**{item['name']}**\n\n{item['text']}",
          [[("Rename", f"stn:{style}"), ("Edit text", f"stt:{style}")],
-          [("🗑 Delete", f"std:{style}"), ("⬅️ Back", "style")]])
+          [("🗑 Delete", f"std:{style}"), ("⬅️ Prompt style", "style")]])
 
 
 def ask_input(kind, note="", cancel="stcancel", until=None, rows=(), **extra):
     """The next text message of the user is the requested input."""
+    if note:    # mostly why the last input was not accepted, which then stays in the chat
+        view.failed = True
     with lock:
         state.pop("later", None)
         state["input"] = {"kind": kind, "until": until or time.time() + INPUT_TIME, "cancel": cancel, **extra}
@@ -3389,7 +4083,7 @@ def take_input(text):
         ask_input("text", name=name)
     elif kind == "text":
         if len(state["styles"]) >= MAX_STYLES:
-            return send(f"At most {MAX_STYLES} own styles. Delete one first.") or True
+            return notice(f"At most {MAX_STYLES} own styles. Delete one first.", failed=True) or True
         style = "u" + uuid.uuid4().hex[:8]
         with lock:
             state["styles"][style] = {"name": pending["name"], "text": text}
@@ -3409,7 +4103,7 @@ def style_action(name, arg):
         return show_styles()
     if name == "stadd":
         if len(state["styles"]) >= MAX_STYLES:
-            return send(f"At most {MAX_STYLES} own styles. Delete one first.")
+            return notice(f"At most {MAX_STYLES} own styles. Delete one first.")
         return ask_input("name")
     if name == "stcancel":
         return show_styles()
@@ -3417,9 +4111,9 @@ def style_action(name, arg):
         with lock:
             state["style"] = arg
             save()
-        return show_styles()
+        return show_group(None, "claude", saved("style", arg) + own_note(active_project(), "style"))
     if arg not in state["styles"]:
-        return send("This style no longer exists.")
+        return notice("This style no longer exists.")
     if name == "stv":
         show_style(arg)
     elif name == "stn":
@@ -3443,7 +4137,7 @@ def style_action(name, arg):
 
 def show_steps(rid):
     if rid not in run_steps:
-        return send("The steps of this run are no longer available.")
+        return notice("The steps of this run are no longer available.")
     name, steps = run_steps[rid]
     send(f"🧾 {name}\n" + "\n".join(steps))
 
@@ -3461,10 +4155,120 @@ def show_projects():
          "No projects yet. Create one with ➕ New project.", rows)
 
 
+def busy_mark(sid):
+    """❓ waits for the user, ⏳ works, "" neither."""
+    if any(item["sid"] == sid for item in list(requests.values())):
+        return "❓"
+    return "⏳" if sid in running else ""
+
+
+def icon_legend(sids):
+    return "\n⏳ working · ❓ needs your answer" if any(busy_mark(sid) for sid in sids) else ""
+
+
 def session_row(sid, s):
-    icon = "✅" if sid == state["current"] else "⏳" if sid in running else "💬"
+    mark_ = busy_mark(sid)
+    icon = "✅" + mark_ if sid == state["current"] else mark_ or "💬"
     updated = time.strftime("%d.%m. %H:%M", time.localtime(s["updated"]))
     return [(f"{icon} {title(sid)} ({updated})", f"use:{sid}"), ("🗑", f"del:{sid}")]
+
+
+def used_at(s):
+    return max(s.get("seen", 0), s["updated"])
+
+
+def clip(text, size):
+    """Cut with …, without leaving a code block open."""
+    if len(text) > size:
+        text = text[:size - 1].rstrip("`") + "…"
+    return text + "\n```" if text.count("```") % 2 else text
+
+
+def session_status(sid, last):
+    with lock:
+        asking = any(item["sid"] == sid for item in requests.values())
+        working = sid in running
+        queued = len(queues.get(sid, []))
+        held = sorted(job["at"] for job in state["jobs"] if job["sid"] == sid and job["kind"] == "limit")
+        cut = sid in state["interrupted"]
+    if asking:
+        out = ["❓ Waiting for your answer"]
+    elif working:
+        progress = progresses.get(sid)
+        if progress:
+            out = [f"⏳ Working for {elapsed(time.time() - progress.start)}"]
+            with progress.lock:
+                out.append(progress.doing().replace("```", "'''"))
+        else:
+            out = ["⏳ Working"]
+    elif held:
+        out = [f"⏸ Continues at {when(held[0]).replace('today ', '')} (usage limit)"]
+        queued += len(held) - 1
+    elif cut:
+        out = ["⚠️ Interrupted"]
+    else:
+        out = [f"💤 Idle, last used {when(last).replace('today ', '')}"]
+    if queued:
+        out.append(f"📨 {queued} queued")
+    return "\n".join(out)
+
+
+def last_exchange(sid):
+    """The last message of the user and the last text of Claude, in their order."""
+    try:
+        items = history(sid, TAIL)
+        path = transcript(sid)
+        long_ = bool(path) and path.stat().st_size > TAIL
+    except (OSError, AttributeError) as e:
+        log("cannot read the transcript:", repr(e))
+        return "The last messages cannot be read."
+    with lock:
+        prompt = visible(state["running"].get(sid, "")).strip() if sid in running else ""
+    if prompt and not any(r == "user" and t == prompt for r, t in items[-6:]):
+        items.append(("user", prompt))    # Claude has not written it down yet
+    if not items:
+        return "The last messages are too far back, see 📜 History." if long_ else \
+            "No messages yet. Write what Claude should do."
+    user = next((t for r, t in reversed(items) if r == "user"), None)
+    answer = next((t for r, t in reversed(items) if r == "assistant"), None)
+    asked = None if user is None else "👤 " + clip(user, 300)
+    if items[-1][0] == "user":    # the answer is older than the message
+        parts = [None if answer is None else "🤖 (earlier) " + clip(answer, 1200), asked]
+    else:
+        parts = [asked, None if answer is None else "🤖 " + clip(answer, 1200)]
+    return "\n\n".join(p for p in parts if p)
+
+
+def bring_below(sid):
+    """Move the progress message and then the open requests of a session to the bottom."""
+    progress, before = progresses.get(sid), None
+    if progress and progress.message_id and not progress.over:
+        before = progress.message_id
+        progress.force = progress.move = True
+    with lock:
+        found = [rid for rid, item in requests.items() if item["sid"] == sid and item["shown"]]
+    if not found:
+        return
+
+    def job():
+        end = time.monotonic() + MOVE_EVERY + 3
+        while before and progress.message_id == before and not progress.over and time.monotonic() < end:
+            time.sleep(0.05)
+        for rid in found:
+            present(rid, again=True)
+    threading.Thread(target=job, daemon=True).start()
+
+
+def show_session(sid, last=None):
+    with lock:    # the session view is the message that carries the session's buttons
+        s = state["sessions"].get(sid)
+        if not s:
+            return notice("This session no longer exists.")
+        last = last or used_at(s)
+        working = sid in running
+    text = f"💬 **{label(sid)}**".replace("```", "'''") + f"\n{session_status(sid, last)}\n\n{last_exchange(sid)}"
+    if session_level(sid, text) and working:
+        bring_below(sid)
 
 
 def paginate(items, page, callback, names=("‹ Newer", "Older ›")):
@@ -3495,7 +4299,7 @@ def show_sessions(page=0):
              "Rename the current one: /rename Text") if items else "No sessions yet."
     if state["cleanup"]:
         text += "\nSessions unused for 12 hours are deleted automatically."
-    show(text, rows)
+    show(text + icon_legend(sid for sid, _ in shown), rows)
 
 
 def show_project(project, page=0, note="", extra=()):
@@ -3510,9 +4314,13 @@ def show_project(project, page=0, note="", extra=()):
     if found:
         rows.append([(f"💡 {found} tip{'' if found == 1 else 's'}", f"tp:{key(project)}")])
     rows += [*extra, [("⬅️ All sessions", "sessions"), ("📁 Projects", "projects")]]
-    number_of = f"{len(items)} session{'' if len(items) == 1 else 's'}{count}"
     hint = "Tap a session to continue it." if items else "No sessions yet."
-    show((f"{note}\n" if note else "") + f"📁 **{project}**\n{project_kind(project)} · {number_of}\n{hint}", rows)
+    hint += icon_legend(sid for sid, _ in shown)
+    show((f"{note}\n" if note else "") + f"{project_head(project, len(items))}{count}\n{hint}", rows)
+
+
+def project_head(project, count):
+    return f"📁 **{project}**\n{project_kind(project)} · {count} session{'' if count == 1 else 's'}"
 
 
 # ---------------------------------------------------------------- New sessions
@@ -3520,40 +4328,47 @@ def show_project(project, page=0, note="", extra=()):
 def ask_project(pid=None, note=""):
     """Let the user choose where a new session starts; pid names kept messages."""
     suffix = f":{pid}" if pid else ""
-    buttons = [(project_mark(n) + n, f"np:{key(n)}{suffix}") for n in ordered_projects()]
-    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    rows += [[("➕ New project", "newproj")], [("Cancel", f"npcancel:{pid}" if pid else "cancel")]]
+    rows = in_pairs([(project_mark(n) + shorten(n, 24), f"np:{key(n)}{suffix}") for n in ordered_projects()])
+    rows += fixed((("➕ New project", "📥 Clone"),))
+    rows.append([("⬅️ Cancel", f"npcancel:{pid}" if pid else "menu")])
     text = note + "In which project should the new session start?"
     if pid:
         count = len(state["waiting"].get(pid, []))
         what = "Your message" if count == 1 else f"Your {count} messages"
         text += f"\n📨 {what} will be sent there."
-    show(text, rows)
+    open_level(f"pick:{pid or ''}", text, rows)
 
 
 def new_in_project(project):
-    new_session(project)
-    show(f"➕ New session in **{project}**. What should Claude do?")
+    sid = new_session(project)
+    session_level(sid, f"➕ New session in **{project}**. What should Claude do?")
+
+
+def recent_waiting():
+    """The id of the kept messages a new one would join, or None."""
+    with lock:
+        pid = next(reversed(state["waiting"]), None)
+        if pid and time.time() - state["waiting"][pid][-1].get("date", 0) <= WAITING_TIME:
+            return pid
+    return None
 
 
 def choose_new():
-    names = projects()
-    if not names:
-        show_projects()
-    elif len(names) == 1:
-        new_in_project(names[0])
+    names, pid = projects(), recent_waiting()
+    if len(names) == 1:
+        send_waiting(names[0], pid) if pid else new_in_project(names[0])
+    elif names or pid:
+        ask_project(pid)
     else:
-        ask_project()
+        projects_level()
 
 
 def hold_message(msg):
     """Keep a message until the user has chosen a project for it."""
     with lock:
         waiting = state["waiting"]
-        pid = next(reversed(waiting), None)
         # An old, forgotten message must not be sent along with a new one.
-        if not pid or time.time() - waiting[pid][-1].get("date", 0) > WAITING_TIME:
-            pid = uuid.uuid4().hex[:8]
+        pid = recent_waiting() or uuid.uuid4().hex[:8]
         waiting.setdefault(pid, []).append(msg)
         for old in list(waiting)[:-MAX_WAITING]:
             del waiting[old]
@@ -3569,10 +4384,11 @@ def send_waiting(project, pid):
             del state["waiting"][pid]
             sid = new_session(project)    # saves both changes at once
     if not messages:
-        return send("Already sent or cancelled.")
+        return notice("Already sent or cancelled.")
     if not project:
         return ask_project(pid, "This project no longer exists.\n")
-    show(f"➕ New session in **{project}**.")
+    picked(f"➕ New session in **{project}**.")
+    session_level(sid, f"➕ New session in **{project}**.")
     for msg in messages:
         try:
             deliver_message(msg, sid)
@@ -3581,20 +4397,27 @@ def send_waiting(project, pid):
             send(f"⚠️ A message could not be delivered: {redact(e)}")
 
 
+def picked(text):
+    """A choice made with an inline button of an older message stays there as one line."""
+    if view.source and view.source != state.get("menu"):
+        replace(view.source, text)
+
+
 def drop_waiting(pid):
     with lock:
         messages = state["waiting"].pop(pid, None)
         save()
     if not messages:
-        return send("Already sent or cancelled.")
-    show("Cancelled. " + ("The message was" if len(messages) == 1 else f"{len(messages)} messages were")
-         + " not sent.")
+        return notice("Already sent or cancelled.")
+    text = "Cancelled. " + ("The message was" if len(messages) == 1 else f"{len(messages)} messages were") + " not sent."
+    picked(text)
+    main_level(text)
 
 
 def show_history(sid):
     items = history(sid)
     if not items:
-        return send("This session has no history yet. Write a message to start it.")
+        return notice("This session has no history yet. Write a message to start it.")
     texts = [("👤 " if r == "user" else "🤖 ") + (t if len(t) < 500 else t[:500] + " …")
              for r, t in items[-10:]]
     send(f"📜 **{label(sid)}** (last {len(texts)} of {len(items)})\n\n" + "\n\n".join(texts),
@@ -3631,8 +4454,8 @@ def forget(sid):
 
 def delete(sid):
     if sid in running or sid in lanes:
-        return send("This session is working. Stop it first with /stop.")
-    name, project = label(sid), state["sessions"][sid]["project"]
+        return notice("This session is working. Stop it first with /stop.")
+    name = label(sid)
     remove_transcript(sid)
     with lock:
         forget(sid)
@@ -3640,8 +4463,11 @@ def delete(sid):
             rest = project_sessions(state["project"])
             state["current"] = rest[0][0] if rest else None
         save()
-    show(f"🗑 Deleted: {name}\nCurrent: {label(state['current']) if state['current'] else 'no session'}",
-         [[(f"📁 {project}", f"p:{key(project)}"), ("💬 Sessions", "sessions")]])
+    text = f"🗑 Deleted: {name}"
+    if not state["tidy"] and view.source:
+        replace(view.source, text)
+    sessions_level()
+    notice(text)
 
 
 def expired(sid):
@@ -3692,13 +4518,14 @@ def clone_name(url):
 def clone(url):
     name = clone_name(url)
     if not name:
-        return send("Usage: /clone https://github.com/NAME/PROJECT")
+        return notice("Usage: /clone https://github.com/NAME/PROJECT", failed=True)
     with lock:
         if project_exists(name):
-            return send(f"{name} already exists.")
+            return notice(f"{name} already exists.", failed=True)
         clones.add(name)
     report()
-    send(f"⏳ Cloning {name} …")
+    msg = send(f"⏳ Cloning {name} …")
+    waiting = msg["message_id"] if msg and state["tidy"] else None
 
     def job():
         try:
@@ -3715,13 +4542,14 @@ def clone(url):
                 shutil.rmtree(PROJECTS / name, ignore_errors=True)
                 error = "Timed out."
             if proc.returncode:
-                send(f"⚠️ Cloning failed:\n{hide_secrets(error).strip()[-800:]}")
+                finish_note(waiting, f"⚠️ Cloning failed:\n{hide_secrets(error).strip()[-800:]}")
             else:
                 forget_project(name)
-                send(f"✅ {name} is here.", [[(f"📁 Open {name}", f"p:{key(name)}")]] + waiting_row(name))
+                finish_note(waiting, f"✅ {name} is here.",
+                            [[(f"📁 Open {name}", f"lv:project:{key(name)}")]] + waiting_row(name))
         except Exception as e:
             log("clone failed:", repr(e))
-            send(f"⚠️ Cloning failed: {redact(e)}")
+            finish_note(waiting, f"⚠️ Cloning failed: {redact(e)}")
         finally:
             with lock:
                 clones.discard(name)
@@ -3757,14 +4585,14 @@ def show_status():
          f"Prompt style: {marked(project, 'style')}\n"
          f"Running: {', '.join(tasks) or 'nothing'}\n"
          f"{commit_line()}```\n{branch}\n```" + (f"\n{usage_line()}" if usage_line() else ""),
-         [[("⬅️ Back", "menu")]])
+         [[("⬅️ More", "lv:more")]])
 
 
 def show_modes():
-    text = "**Work mode**\n\n" + "\n".join(f"{t}: {why}" for t, why in MODES.values()) \
-        + own_note(active_project(), "mode")
-    show(text, [[(("✅ " if m == state["mode"] else "") + t, f"m:{m}")] for m, (t, _) in MODES.items()]
-         + [[("⬅️ Back", "settings")]])
+    text = "\n".join(["**Work mode**"] + explain("mode", options("mode")) + [f"Now: {MODES[state['mode']][0]}"])
+    show(text + own_note(active_project(), "mode"),
+         [[(("✅ " if m == state["mode"] else "") + t, f"m:{m}")] for m, (t, _) in MODES.items()]
+         + [[(back_to("claude"), "sg:-:claude")]], name="page")
 
 
 # ---------------------------------------------------------------- New projects
@@ -3785,7 +4613,6 @@ def valid_name(text):
 def forget_project(name):
     """A new project must not get the settings of an earlier one with the same name."""
     with lock:
-        ignore_picks.pop(name, None)
         if state["config"]["projects"].pop(name, None) is not None:
             save()
 
@@ -3812,13 +4639,13 @@ def create_project(text, git):
         code, out = run_git(name, "init", "-b", "main")
         if code:
             note = f"⚠️ The folder was created, but Git failed:\n{out.strip()[-800:]}"
-    show_project(name, note=note, extra=waiting_row(name))
+    project_level(name, note, waiting_row(name))
     return None
 
 
 def show_new_project():
     show("➕ **New project**", [[("📂 Local folder", "nk:local")], [("🌿 Local with Git", "nk:git")],
-                               [("📥 Clone from URL", "nk:clone")], [("⬅️ Back", "projects")]])
+                               [("📥 Clone from URL", "nk:clone")], [("⬅️ Projects", "projects")]])
 
 
 def input_project(pending, text):
@@ -3893,16 +4720,25 @@ def project_kind(project):
 
 def show_git(project):
     scope = key(project)
-    end = [[("📄 .gitignore", f"gi:{scope}")], [("⬅️ Back", f"p:{scope}")]]
+    end = [[("📄 .gitignore", f"gi:{scope}")], [(f"⬅️ {shorten(project, 40)}", f"p:{scope}")]]
     if not is_repo(project):
         return show(f"🌿 **{project}**\nThis project has no Git.", [[("➕ Add Git", f"ga:{scope}")]] + end)
     info = git_info(project)
     if not info:
         return show(f"🌿 **{project}**\nGit status failed.", end)
-    text = [f"🌿 **{project}**", f"Branch: {info['branch']}", f"Changes: {len(info['files'])}"]
-    if info["upstream"]:
-        text.append(f"Ahead {info['ahead']} · behind {info['behind']}")
-    text.append(f"Remote: {info['remote'] or 'none'}")
+    def count(n, one):
+        return f"{n} {one}{'' if n == 1 else 's'}"
+    files, ahead, behind = len(info["files"]), info["ahead"], info["behind"]
+    text = [f"🌿 **{project}**", f"Branch: {info['branch']}",
+            f"{count(files, 'changed file')}, not committed yet" if files else "No uncommitted changes"]
+    if ahead:
+        text.append(f"{count(ahead, 'commit')} not pushed yet")
+    if behind:
+        text.append(f"{count(behind, 'new commit')} on the server")
+    if info["upstream"] and not ahead and not behind:
+        text.append("Same as the server")
+    text.append(f"Remote (server): {info['remote'] or 'none'}")
+    text.append("Commit saves a version here, Push sends it to the server.")
     blocked = git_blocked(project, "push")
     if blocked:
         text.append(blocked)
@@ -3926,9 +4762,10 @@ def git_job(project, heading, *commands):
         taken = project in git_busy
         git_busy.add(project)
     if taken:
-        return send("Git is still working in this project.")
+        return notice("Git is still working in this project.", failed=True)
     report()
-    show(f"⏳ {heading} in {project} …")
+    show(f"⏳ {heading} in {project} …", keep=True)
+    waiting = view.shown if state["tidy"] else None
 
     def job():
         try:
@@ -3940,11 +4777,11 @@ def git_job(project, heading, *commands):
                     break
             result = f"⚠️ {heading} failed" if code else f"✅ {heading}"
             tail = output.strip()[-800:]
-            send(f"{result} · {project}" + (f"\n```\n{tail}\n```" if tail else ""),
-                 [[("🌿 Git", f"gg:{key(project)}")]])
+            finish_note(waiting, f"{result} · {project}" + (f"\n```\n{tail}\n```" if tail else ""),
+                        [[("🌿 Git", f"gg:{key(project)}")]])
         except Exception as e:
             log("git job failed:", repr(e))
-            send(f"⚠️ {heading} failed: {redact(e)}")
+            finish_note(waiting, f"⚠️ {heading} failed: {redact(e)}")
         finally:
             with lock:
                 git_busy.discard(project)
@@ -3955,12 +4792,12 @@ def git_job(project, heading, *commands):
 def ask_commit(project, note=""):
     blocked = git_blocked(project, "commit")
     if blocked:
-        return send(blocked)
+        return notice(blocked, failed=True)
     info = git_info(project)
     if not info or not info["files"]:
         return show_git(project)
     if info["conflicts"]:
-        return send("There are merge conflicts. Solve them first, for example with Claude.")
+        return notice("There are merge conflicts. Solve them first, for example with Claude.")
     files = info["files"]
     text = [f"{note}**Commit all in {project}**", "```", *[shorten(f, 100) for f in files[:40]]]
     if len(files) > 40:
@@ -3981,7 +4818,7 @@ def input_commit(pending, text):
     blocked = git_blocked(project, "commit")
     info = None if blocked else git_info(project)
     if blocked:
-        send(blocked)
+        notice(blocked, failed=True)
     elif not info or info["digest"] != pending["digest"]:
         ask_commit(project, "The files changed meanwhile, nothing was committed.\n")
     else:
@@ -4000,6 +4837,7 @@ def input_remote(pending, text):
     exists = not run_git(project, "remote", "get-url", "origin")[0]
     code, out = run_git(project, "remote", "set-url" if exists else "add", "origin", text)
     if code:
+        view.failed = True
         send(f"⚠️ Setting the remote failed:\n{out.strip()[-800:]}")
     else:
         show_git(project)
@@ -4009,7 +4847,7 @@ def input_remote(pending, text):
 def push(project, confirmed):
     blocked = git_blocked(project, "push")
     if blocked:
-        return send(blocked)
+        return notice(blocked, failed=True)
     info = git_info(project)
     if not info or not (info["remote"] or info["upstream"]) or not info["commits"]:
         return show_git(project)
@@ -4022,6 +4860,24 @@ def push(project, confirmed):
 
 # ---------------------------------------------------------------- .gitignore
 
+ABOUT = {    # template: what it is for
+    "private": "Keeps all dot files and folders private, except .gitignore.",
+    "general": "Logs, temporary and editor files of any project.",
+    "python": "Caches, virtual environments and build results of Python.",
+    "django": "Local settings, database and collected files of Django.",
+    "node": "Installed packages, build results and local secrets of Node.",
+    "go": "Programs and test files built by Go.",
+    "rust": "Build results of Rust.",
+    "java": "Compiled classes, archives and build folders of Java and Kotlin.",
+    "c": "Object files, libraries and programs built from C or C++.",
+    "dotnet": "Build folders and user files of .NET.",
+    "php": "Composer packages and caches of PHP.",
+    "ruby": "Gems, logs and temporary files of Ruby.",
+    "flutter": "Generated files of Flutter.",
+    "terraform": "State and variable files of Terraform, which can hold secrets.",
+    "arduino": "Build folder and firmware files.",
+    "latex": "Helper files written while LaTeX builds.",
+}
 IGNORES = {    # id: (label, lines); "private" stays first, it starts with ".*"
     "private": ("Private dot files", (".*", "!.gitignore")),
     "general": ("General", ("*.log", "*.tmp", "*.bak", "*~", "*.swp", "Thumbs.db", "Desktop.ini", ".DS_Store",
@@ -4046,36 +4902,205 @@ IGNORES = {    # id: (label, lines); "private" stays first, it starts with ".*"
 }
 
 
-def ignore_text(project):
-    """The .gitignore ("" if there is none), or None if it must not be touched."""
+def ignore_bytes(project):
+    """The .gitignore (b"" if there is none), or None if it must not be touched."""
     path = PROJECTS / project / ".gitignore"
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):    # a symlink would lead elsewhere
             return None
-        return path.read_bytes().decode("utf-8", "replace")
+        return path.read_bytes()
     except FileNotFoundError:
-        return ""
+        return b""
     except OSError as e:
         log("cannot read .gitignore:", repr(e))
         return None
 
 
+def ignore_text(project):
+    data = ignore_bytes(project)
+    return None if data is None else data.decode("utf-8", "replace")
+
+
+def rule_of(line):
+    """A line as Git compares it: trailing blanks count only after a backslash."""
+    return line.rstrip("\r") if "\\" in line else line.rstrip()
+
+
+def ignore_rules(text):
+    return [rule_of(line) for line in text.split("\n") if line.strip() and not line.startswith("#")]
+
+
+def expand(pattern):
+    """*.py[cod] is *.pyc, *.pyo and *.pyd."""
+    found = re.search(r"\[(\w+)\]", pattern)
+    if not found or "\\" in pattern or pattern.count("[") != 1:
+        return [pattern]
+    return [pattern[:found.start()] + c + pattern[found.end():] for c in found[1]]
+
+
+def broader(pattern):
+    """Spellings of rules that ignore at least what `pattern` ignores."""
+    found = [pattern] + ([pattern[:-1]] if pattern.endswith("/") else [])
+    for form in list(found):
+        if form.startswith("**/"):
+            if "/" not in form[3:].rstrip("/"):
+                found.append(form[3:])
+        elif not form.startswith("/"):
+            found.append("**/" + form)
+    return found
+
+
+def last_name(pattern):
+    return pattern.rstrip("/").split("/")[-1]
+
+
+def coverage(rules, wanted):
+    """None if the line is missing, "" if it is there, else the rules that cover it.
+    When unsure it counts as missing."""
+    if wanted.startswith("!"):
+        return "" if wanted in rules else None
+    name, glob = last_name(wanted), any(c in wanted for c in "*?[")
+
+    def undone(index, forms, broad=False):
+        """A later "!" line takes it back."""
+        for rule in rules[index + 1:]:
+            if not rule.startswith("!"):
+                continue
+            other = last_name(rule[1:])
+            if not other.strip("*") and "/" in rule.rstrip("/"):
+                continue    # "!.github/**" is only about that folder
+            if rule[1:] in forms or (broad or not glob) and fnmatch.fnmatchcase(name, other) \
+                    or broad and fnmatch.fnmatchcase(other, name):
+                return True
+        return False
+    for index in reversed(range(len(rules))):
+        if rules[index] == wanted:
+            if not undone(index, broader(wanted)):
+                return ""
+            break
+    by = []
+    for single in expand(wanted):
+        forms = broader(single)
+        found = next((rules[i] for i in reversed(range(len(rules))) if not rules[i].startswith("!")
+                      and set(forms) & set(expand(rules[i])) and not undone(i, forms)), None)
+        bare = single[3:] if single.startswith("**/") else single
+        if found is None and bare.startswith(".") and "/" not in bare.rstrip("/") and single != ".*" \
+                and ".*" in rules:
+            if not undone(max(i for i, r in enumerate(rules) if r == ".*"), forms, broad=True):
+                found = ".*"
+        if found is None:
+            return None
+        by.append(found)
+    return ", ".join(dict.fromkeys(by))
+
+
+def overrides(pattern, negation):
+    """Appending `pattern` would undo this "!" line."""
+    return pattern == ".*" or fnmatch.fnmatchcase(last_name(negation[1:]), last_name(pattern))
+
+
 def missing_lines(text, ids):
     """The lines to append to this .gitignore for the chosen templates."""
-    old = [line.rstrip() for line in text.split("\n")]
-    have, added = set(old), []
+    rules, added = ignore_rules(text), []
     for ident, (label_, lines) in IGNORES.items():
         if ident not in ids:
             continue
-        new = [line for line in lines if line not in have]
-        if ".*" in new:
-            # The last match wins: the user's exceptions must come after ".*" again.
-            kept = [line for line in dict.fromkeys(old) if line.startswith("!")]
-            new = [".*", *kept, *[line for line in new[1:] if line not in kept]]
-        if new:
-            have.update(new)
-            added += [f"# {label_}", *new]
+        new = [line for line in lines if coverage(rules, line) is None]
+        # The last match wins: the user's exceptions must come again after what would undo them.
+        again = [r for r in dict.fromkeys(rules) if r.startswith("!")
+                 and any(not p.startswith("!") and overrides(p, r) for p in new)]
+        block = [line for line in new if not line.startswith("!")] + again
+        block += [line for line in new if line.startswith("!") and line not in again]
+        if block:
+            rules += block
+            added += [f"# {label_}", *block]
     return added
+
+
+def line_count(lines):
+    return sum(not line.startswith("#") for line in lines)
+
+
+def duplicate_lines(text):
+    """Indices of rule lines that a later, identical one makes redundant."""
+    found = {}
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if line.strip() and not line.startswith("#"):
+            found.setdefault(rule_of(line), []).append(index)
+    drop = []
+    for rule, places in found.items():
+        between = lines[places[0]:places[-1]]
+        # An exception repeated after what would undo it is there on purpose.
+        if rule.startswith("!") and any(x.strip() and not x.startswith(("#", "!"))
+                                        and overrides(rule_of(x), rule) for x in between):
+            continue
+        drop += places[:-1]
+    return sorted(drop)
+
+
+def section_lines(text, ident):
+    """Indices of the template's lines directly below the bot's own heading, and of emptied headings."""
+    lines = text.split("\n")
+    label_, own = IGNORES[ident]
+    drop = []
+    for start, line in enumerate(lines):
+        if line.rstrip() != f"# {label_}":
+            continue
+        end, found, kept = start + 1, [], False
+        while end < len(lines):
+            rule = lines[end].rstrip()
+            if rule in own:
+                found.append(end)
+            elif rule.startswith("!"):    # an exception stays
+                kept = True
+            else:
+                break
+            end += 1
+        if found and not kept and (end >= len(lines) or not lines[end].strip() or lines[end].startswith("#")):
+            found.insert(0, start)
+        drop += found
+    return drop
+
+
+def without(text, indices):
+    return "\n".join(line for n, line in enumerate(text.split("\n")) if n not in set(indices))
+
+
+def digest_of(data):
+    return hashlib.sha1(data).hexdigest()[:12]
+
+
+def rewrite_ignore(project, expected, change):
+    """Replace .gitignore atomically if it is still what the preview was made from.
+    "ok", "changed" or "refused"."""
+    path = PROJECTS / project / ".gitignore"
+    data = ignore_bytes(project)
+    if data is None:
+        return "refused"
+    if digest_of(data) != expected:
+        return "changed"
+    temporary = None
+    try:
+        new = change(data.decode("utf-8")).encode("utf-8")
+        mode = stat.S_IMODE(os.lstat(path).st_mode)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".gitignore.", suffix=".tmp")
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+        if ignore_bytes(project) != data:
+            return "changed"
+        os.replace(temporary, path)
+        temporary = None
+    except (OSError, UnicodeDecodeError) as e:
+        log("cannot rewrite .gitignore:", repr(e))
+        return "refused"
+    finally:
+        if temporary:
+            os.unlink(temporary)
+    return "ok"
 
 
 def append_lines(project, lines):
@@ -4097,43 +5122,165 @@ def append_lines(project, lines):
     return True
 
 
-def picks(project):
-    with lock:
-        found = ignore_picks.get(project)
-    return found if found is not None else ignore_picks.setdefault(project, {*detect_types(project), "general"})
-
-
 REFUSED = ".gitignore is not a normal file, the bot does not touch it."
+NOT_TEXT = ".gitignore is not a normal UTF-8 file, the bot does not change it."
+SHOWN_RULES = 25
 
 
-def show_ignore(project):
-    scope, chosen = key(project), picks(project)
-    buttons = [(("✅ " if i in chosen else "") + label_, f"gt:{scope}:{i}") for i, (label_, _) in IGNORES.items()]
-    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    rows += [[("👁 Preview", f"gp:{scope}")], [("⬅️ Back", f"gg:{scope}")]]
-    show(f"📄 **.gitignore** · {project}\nChoose templates. Only missing lines are added.", rows)
+def block(lines):
+    return "```\n" + "\n".join(shorten(line, 80).replace("```", "'''") for line in lines) + "\n```"
 
 
-def preview_ignore(project):
+def plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def template_button(project, rules, ident, recommended=False):
+    label_, lines = IGNORES[ident]
+    have = sum(coverage(rules, line) is not None for line in lines)
+    text = f"✅ {label_}" if have == len(lines) else f"➕ {label_}" if not have \
+        else f"◐ {label_} {have}/{len(lines)}"
+    return (text + (" · 💡 recommended" if recommended else ""), f"iv:{key(project)}:{ident}")
+
+
+def recommended_lines(project, text):
+    return missing_lines(text, detect_types(project))
+
+
+def show_ignore(project, note=""):
     scope, text = key(project), ignore_text(project)
-    back = [("⬅️ Back", f"gi:{scope}")]
+    back = [("⬅️ Git", f"gg:{scope}")]
     if text is None:
         return show(REFUSED, [back])
-    lines = missing_lines(text, picks(project))
-    if not lines:
-        return show("Everything is already there." if picks(project) else "Nothing chosen.", [back])
-    block = "\n".join(lines)
-    show(f"```\n{block}\n```\n{len(lines)} lines are added at the end, nothing is removed.",
-         [[("✅ Write", f"gw:{scope}")], back])
+    rules, found = ignore_rules(text), detect_types(project)
+    out = [f"{note}\n"] if note else []
+    out += [f"📄 **.gitignore** · {project}",
+            f"Files listed here are never committed by Git. File: {project}/.gitignore"]
+    exists = (PROJECTS / project / ".gitignore").exists()
+    if not exists:
+        out.append("The file does not exist yet.")
+    else:
+        out.append(f"Now in the file ({plural(len(rules), 'rule')}):")
+        if rules:
+            out.append(block(rules[:SHOWN_RULES]))
+        if len(rules) > SHOWN_RULES:
+            out.append(f"… and {len(rules) - SHOWN_RULES} more")
+    rows = []
+    missing = line_count(recommended_lines(project, text))
+    if missing:
+        rows.append([(f"💡 Add recommended ({plural(missing, 'line')})", f"ip:{scope}")])
+    rows += [[template_button(project, rules, ident, True)] for ident in IGNORES if ident in found]
+    rows.append([("More templates", f"im:{scope}")])
+    extra = len(duplicate_lines(text))
+    if extra:
+        out.append(f"⚠️ {plural(extra, 'duplicate line')}")
+        rows.append([("🧹 Remove duplicates", f"id:{scope}")])
+    if len(rules) > SHOWN_RULES:
+        rows.append([("📄 Whole file", f"if:{scope}")])
+    out.append("✅ complete · ◐ partly · ➕ not added")
+    show("\n".join(out), rows + [back], name="page")
 
 
-def write_ignore(project):
+def show_more_templates(project):
+    scope, text = key(project), ignore_text(project)
+    if text is None:
+        return show_ignore(project)
+    rules, found = ignore_rules(text), detect_types(project)
+    rows = in_pairs([template_button(project, rules, ident) for ident in IGNORES if ident not in found])
+    show(f"📄 **More templates** · {project}\n✅ complete · ◐ partly · ➕ not added",
+         rows + [[("⬅️ .gitignore", f"gi:{scope}")]], name="page")
+
+
+def show_template(project, ident, note=""):
+    scope, text = key(project), ignore_text(project)
+    if text is None:
+        return show_ignore(project)
+    label_, lines = IGNORES[ident]
+    rules, new = ignore_rules(text), missing_lines(text, [ident])
+    out = [f"{note}\n"] if note else []
+    out += [f"📄 **{label_}** · {project}", ABOUT[ident]]
+    for line in lines:
+        by = coverage(rules, line)
+        state_ = "+ new" if by is None else f"✓ covered by `{by}`" if by else "✓ already there"
+        out.append(f"`{line}` {state_}")
+    again = [line for line in new[1:] if line not in lines]
+    out += [f"`{line}` + again, keeps your exception" for line in again]
+    rows = [[(f"➕ Add {plural(line_count(new), 'line')}", f"ia:{scope}:{ident}")]] if new else []
+    if section_lines(text, ident):
+        rows.append([("🗑 Remove these lines", f"ir:{scope}:{ident}")])
+    rows.append([("⬅️ .gitignore", f"gi:{scope}") if ident in detect_types(project)
+                 else ("⬅️ More templates", f"im:{scope}")])
+    show("\n".join(out), rows, name="page")
+
+
+def add_ignore(project, ids, name):
     text = ignore_text(project)
-    lines = missing_lines(text, picks(project)) if text is not None else []
-    if text is None or lines and not append_lines(project, lines):
-        return send(REFUSED)
-    note = " Files that are already tracked stay tracked." if is_repo(project) else ""
-    show(f"✅ {len(lines)} lines added to .gitignore.{note}", [[("🌿 Git", f"gg:{key(project)}")]])
+    if text is None:
+        return notice(REFUSED, failed=True)
+    lines = missing_lines(text, ids)
+    if not lines:
+        return show_ignore(project, f"Nothing to add ({name}), it is all there.")
+    if not append_lines(project, lines):
+        return notice(REFUSED, failed=True)
+    note = "\nFiles that Git already tracks stay tracked." if is_repo(project) else ""
+    show_ignore(project, f"✅ Added {plural(line_count(lines), 'line')} ({name}){note}")
+
+
+def preview_recommended(project):
+    scope, text = key(project), ignore_text(project)
+    lines = recommended_lines(project, text) if text is not None else []
+    if not lines:
+        return show_ignore(project)
+    show(f"{block(lines)}\n{plural(line_count(lines), 'line')} are added at the end, nothing is removed.",
+         [[(f"✅ Add {plural(line_count(lines), 'line')}", f"iy:{scope}")], [("⬅️ .gitignore", f"gi:{scope}")]],
+         name="page")
+
+
+def preview_removal(project, what, note=""):
+    """what: a template, or None for the duplicates."""
+    scope, data = key(project), ignore_bytes(project)
+    try:
+        text = None if data is None else data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None:
+        return notice(NOT_TEXT, failed=True)
+    drop = section_lines(text, what) if what else duplicate_lines(text)
+    if not drop:
+        return show_ignore(project, note.strip())
+    lines = text.split("\n")
+    if what:
+        head = f"These lines are removed ({IGNORES[what][0]}):"
+        yes = ("🗑 Yes, remove", f"iry:{scope}:{what}:{digest_of(data)}")
+        cancel = ("Cancel", f"iv:{scope}:{what}")
+    else:
+        head = "These repeated lines are removed. The last copy of each stays, so Git ignores the same files."
+        yes = ("🧹 Yes, remove", f"idy:{scope}:{digest_of(data)}")
+        cancel = ("Cancel", f"gi:{scope}")
+    show(f"{note}{head}\n{block(rule_of(lines[n]) for n in drop)}", [[yes], [cancel]], name="page")
+
+
+def remove_ignore(project, what, expected):
+    removed = []
+
+    def change(text):
+        drop = section_lines(text, what) if what else duplicate_lines(text)
+        removed.extend(line for n, line in enumerate(text.split("\n")) if n in set(drop))
+        return without(text, drop)
+    result = rewrite_ignore(project, expected, change)
+    if result == "changed":
+        return preview_removal(project, what, "The file changed meanwhile, nothing was removed.\n")
+    if result == "refused":
+        return notice(NOT_TEXT, failed=True)
+    name = IGNORES[what][0] if what else "duplicates"
+    show_ignore(project, f"✅ Removed {plural(line_count(removed), 'line')} ({name})")
+
+
+def whole_ignore(project):
+    text = ignore_text(project)
+    if not text:
+        return show_ignore(project)
+    send_file("gitignore.txt", text, "text/plain")
 
 
 # ---------------------------------------------------------------- Types and tips
@@ -4274,7 +5421,7 @@ def show_tips(project):
         text.append(f"{number_}. {tip}")
         row = [(f"{number_} · {label_}", f"ta:{scope}:{ident}")] if label_ else []
         rows.append(row + [(f"✖️ Hide {number_}", f"tx:{scope}:{ident}")])
-    show("\n\n".join(text), rows + [[("⬅️ Back", f"p:{scope}")]])
+    show("\n\n".join(text), rows + [[(f"⬅️ {shorten(project, 40)}", f"p:{scope}")]])
 
 
 def apply_tip(project, ident):
@@ -4295,7 +5442,7 @@ def apply_tip(project, ident):
         old = (ignore_text(project) or "").split("\n")
         lines = [ignore_entry(n) for n in sorted(set(tracked + loose)) if not n.startswith('"')]
         if not append_lines(project, [line for line in lines if line not in old]):
-            return send(REFUSED)
+            return notice(REFUSED, failed=True)
     show_tips(project)
 
 
@@ -4312,21 +5459,36 @@ def project_action(name, arg):
     project_key, _, rest = arg.partition(":")
     project = find_project(project_key)
     if not project:
-        return send("This project no longer exists.")
+        return notice("This project no longer exists.")
     if name == "gg":
         return show_git(project)
     if name == "ga":
         return add_git(project)
-    if name == "gi":
+    if name in ("gi", "gt", "gp", "gw"):    # the last three: buttons of earlier versions
         return show_ignore(project)
-    if name == "gt":
-        if rest in IGNORES:
-            picks(project).symmetric_difference_update({rest})
-        return show_ignore(project)
-    if name == "gp":
-        return preview_ignore(project)
-    if name == "gw":
-        return write_ignore(project)
+    if name == "im":
+        return show_more_templates(project)
+    if name == "ip":
+        return preview_recommended(project)
+    if name == "iy":
+        return add_ignore(project, detect_types(project), "recommended")
+    if name == "if":
+        return whole_ignore(project)
+    if name == "id":
+        return preview_removal(project, None)
+    if name == "idy":
+        return remove_ignore(project, None, rest)
+    if name in ("iv", "ia", "ir", "iry"):
+        ident, _, expected = rest.partition(":")
+        if ident not in IGNORES:
+            return show_ignore(project)
+        if name == "iv":
+            return show_template(project, ident)
+        if name == "ia":
+            return add_ignore(project, [ident], IGNORES[ident][0])
+        if name == "ir":
+            return preview_removal(project, ident)
+        return remove_ignore(project, ident, expected)
     if name == "tp":
         return show_tips(project)
     if name == "ta":
@@ -4420,7 +5582,7 @@ def show_updates(note=""):
             text, buttons = update_section(name, updates.read_status(name))
             texts.append(text)
             rows += buttons
-    show("\n\n".join([note] * bool(note) + texts), rows + [[("⬅️ Back", "more")]])
+    show("\n\n".join([note] * bool(note) + texts), rows + [[("⬅️ More", "lv:more")]])
 
 
 def ask(name, line):
@@ -4446,6 +5608,8 @@ def check_updates():
         errors = [ask(n, "check") for n in BOTS if n == "claudebot" or updates.installed(n)]
         view.edit = message_id
         errors = [e for e in errors if e and e != "busy"]
+        if state["tidy"] and state.get("menu") != message_id:
+            return    # the menu is gone, a new one would only be in the way
         show_updates(f"⚠️ Check failed: {errors[0]}" if errors else "")
 
     def safe():
@@ -4461,7 +5625,7 @@ def update_action(name, arg):
         check_updates()
     elif name == "updyes":
         if not re.fullmatch(r"[0-9a-f]{40}", arg):
-            return send("Unknown version.")
+            return notice("Unknown version.")
         error = ask("claudebot", f"install {arg}")
         if error:
             return show_updates(f"⚠️ Cannot install: {error}")
@@ -4474,7 +5638,7 @@ def update_action(name, arg):
     elif name == "upddiff":
         path = updates.diff_path("claudebot")
         if not path:
-            return send("No changes to show.")
+            return notice("No changes to show.")
         send_file("changes.diff", Path(path).read_text("utf-8", "replace"), "text/plain")
     elif name == "updterm":
         error = ask("termbot", "check")
@@ -4489,16 +5653,25 @@ def action(name, arg=""):
         dropped = [state.pop(k, None) for k in ("input",) + (() if name == "later" else ("later",))]
         if any(dropped):
             save()
-    if name in ("use", "del", "delyes", "export") and arg not in state["sessions"]:
-        return send("This session no longer exists.")
-    if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not cur:
-        return send("No active session. Use ➕ New or 💬 Sessions.")
-    if name in ("history", "compact", "delete", "in", "at", "later", "rename") and not touch(cur):
-        return send("This session no longer exists.")
-    if name in ("start", "menu"):
-        show_menu()
+    if name in ("use", "del", "delyes", "export", "hist") and arg not in state["sessions"]:
+        return notice("This session no longer exists.", failed=True)
+    if name in ("history", "compact", "delete", "in", "at", "later", "rename", "retitle") and not cur:
+        return notice("No active session. Use ➕ New or 💬 Sessions.", failed=True)
+    if name in ("history", "compact", "delete", "in", "at", "later", "rename", "retitle") and not touch(cur):
+        return notice("This session no longer exists.", failed=True)
+    if name in ("start", "menu", "more"):    # "more": a button of earlier versions
+        main_level()
+    elif name == "lv":
+        # An inline "back" to the level the keyboard is on only closes the page.
+        if state["tidy"] and view.source and view.source == state.get("menu") and arg == state["level"] \
+                and arg.partition(":")[0] not in ("settings", "psettings"):    # these show values that may have changed
+            close_menu()
+        else:
+            problem = go(arg)
+            if problem:
+                notice(problem)
     elif name == "help":
-        send(HELP)
+        show(HELP, [[("⬅️ More", "lv:more")]])
     elif name == "settings":
         show_settings()
     elif name == "cleanup":    # button of earlier versions
@@ -4512,9 +5685,17 @@ def action(name, arg=""):
         rule_action(name, arg)
     elif name == "detail":
         next_detail()
-        show_settings()
+        show_group(None, "sess", f"✅ Saved: Progress detail: {DETAILS[state['progress']]}")
     elif name == "progress":
         next_detail()
+    elif name == "tidy":
+        with lock:
+            state["tidy"] = not state["tidy"]
+            if not state["tidy"]:
+                state.pop("menu", None)
+                state.pop("notice", None)
+            save()
+        show_group(None, "sess", f"✅ Saved: Tidy chat: {'on' if state['tidy'] else 'off'}")
     elif name == "rq":
         request_action(arg)
     elif name == "usage":
@@ -4525,16 +5706,17 @@ def action(name, arg=""):
         show_steps(arg)
     elif name == "style" or name in ("st", "stv", "stn", "stt", "std", "stdy", "stadd", "stcancel"):
         style_action(name, arg)
-    elif name == "more":
-        show_more()
     elif name == "projects":
         show_projects()
     elif name in ("p", "pp"):
         project_key, _, page = arg.partition(":")
         project = find_project(project_key)
         if not project:
-            return send("This project no longer exists.")
-        show_project(project, int(page) if page.isdigit() else 0)
+            return notice("This project no longer exists.")
+        if name == "p" and view.source and state["level"] == "projects":
+            project_level(project)    # chosen in the list of all projects
+        else:
+            show_project(project, int(page) if page.isdigit() else 0)
     elif name == "new":
         choose_new()
     elif name == "np":
@@ -4545,7 +5727,7 @@ def action(name, arg=""):
         elif project:
             new_in_project(project)
         else:
-            send("This project no longer exists.")
+            notice("This project no longer exists.")
     elif name == "npcancel":
         drop_waiting(arg)
     elif name == "sessions":
@@ -4553,29 +5735,34 @@ def action(name, arg=""):
     elif name == "sess" and arg.isdigit():
         show_sessions(int(arg))
     elif name == "rename":
-        new = " ".join(arg.split())[:40]
-        if not new:
-            return send("Usage: /rename New title")
-        with lock:
-            state["sessions"][cur]["title"] = new
-            save()
-        send(f"✏️ Renamed: {label(cur)}")
+        if not rename(cur, arg):
+            return notice("Usage: /rename New title", failed=True)
+        if state["level"] == f"session:{cur}":
+            show_session(cur)    # its title is on the screen
+        else:
+            notice(f"✏️ Renamed: {label(cur)}")
+    elif name == "retitle":
+        ask_input("session", cancel="cancel", sid=cur)
     elif name == "use":
         with lock:
-            if not touch(arg):
-                return send("This session no longer exists.")
+            if arg not in state["sessions"]:
+                return notice("This session no longer exists.")
+            last = used_at(state["sessions"][arg])
+            touch(arg)
             state["current"], state["project"] = arg, state["sessions"][arg]["project"]
             save()
-        project = state["sessions"][arg]["project"]
-        show(f"↪️ Active: **{label(arg)}**",
-             [[("📜 History", "history"), (f"➕ New in {project}", f"np:{key(project)}")]])
+        show_session(arg, last)
+    elif name == "hist":
+        touch(arg)
+        show_history(arg)
     elif name == "history":
         show_history(cur)
     elif name == "export":
         export(arg)
     elif name == "compact":
         if not transcript(cur):
-            return send("This session is still empty.")
+            return notice("This session is still empty.")
+        close_menu()
         submit(cur, f"/compact {arg}".strip())
     elif name == "delete":
         ask_delete(cur)
@@ -4587,22 +5774,31 @@ def action(name, arg=""):
         show("Cancelled, nothing changed.")
     elif name == "stop":
         if not stop(arg or cur):
-            send("Nothing is running here.")
+            with lock:
+                others = [] if arg else list(running)
+            if others:
+                show("Nothing is running in the active session. Stop another one?",
+                     [[(f"⛔ {label(sid)}"[:60], f"stop:{sid}")] for sid in others[:10]])
+            else:
+                notice("Nothing is running here.")
     elif name == "cont":
         with lock:
             prompts = state["interrupted"].pop(arg, None)
             save()
         if not prompts or not touch(arg):
-            return send("Nothing to continue.")
-        quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=view.source)
+            return notice("Nothing to continue.")
+        if view.source:
+            quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=view.source)
         for prompt in prompts:
             submit(arg, prompt, announce=False)
+        if not view.source:    # tapped on the keyboard, whose Continue button goes now
+            show_session(arg)
     elif name == "retry":
         with lock:
             item = state["retry"].pop(arg, None)
             save()
         if not item or not touch(item["sid"]):
-            return send("Nothing to retry.")
+            return notice("Nothing to retry.")
         quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=view.source)
         submit(item["sid"], item["prompt"])
     elif name == "status":
@@ -4613,13 +5809,12 @@ def action(name, arg=""):
         with lock:
             state["mode"] = arg
             save()
-        show(f"Mode: {MODES[arg][0]}\n{MODES[arg][1]}" + own_note(active_project(), "mode"),
-             [[("⬅️ Back", "menu")]])
+        show_group(None, "claude", saved("mode", arg) + own_note(active_project(), "mode"))
     elif name == "clone":
         if arg:
             clone(arg)
         else:
-            ask_input("clone", cancel="projects")
+            ask_input("clone", cancel="cancel")
     elif name == "newproj":
         show_new_project()
     elif name == "nk":
@@ -4631,10 +5826,11 @@ def action(name, arg=""):
         if arg:
             problem = create_project(arg, git=False)
             if problem:
-                send(problem)
+                notice(problem, failed=True)
         else:
             show_new_project()
-    elif name in ("gg", "ga", "gr", "gc", "gl", "gu", "guy", "gi", "gt", "gp", "gw", "tp", "ta", "tx"):
+    elif name in ("gg", "ga", "gr", "gc", "gl", "gu", "guy", "gi", "gt", "gp", "gw", "tp", "ta", "tx",
+                  "im", "ip", "iy", "if", "id", "idy", "iv", "ia", "ir", "iry"):
         project_action(name, arg)
     elif name == "in":
         if arg:
@@ -4678,10 +5874,12 @@ def is_media(msg):
 
 def deliver_message(msg, sid):
     """Hand a text, file or voice message to a session, keeping their order."""
+    close_menu()
     if is_media(msg):
         if msg.get("voice"):
-            send("🎙 Transcribing …")
-            return in_lane(sid, lambda: receive_voice(msg, sid))
+            sent = send("🎙 Transcribing …")
+            waiting = sent["message_id"] if sent and state["tidy"] else None
+            return in_lane(sid, lambda: receive_voice(msg, sid, waiting))
         return in_lane(sid, lambda: receive_file(msg, sid))
     text = msg["text"].strip()
 
@@ -4705,9 +5903,23 @@ def route(msg):
         hold_message(msg)    # also without any project: one can be created for it
 
 
+def tidy_up(msg, text):
+    """Delete a message that only operated the bot, unless something went wrong."""
+    if state["tidy"] and not view.failed and len(text) <= TIDY_INPUT and msg.get("message_id"):
+        quiet("deleteMessage", chat_id=ALLOWED, message_id=msg["message_id"])
+
+
 def handle(update):
-    global last_ignored
+    view.level_tried = False
+    if dispatch(update) and not state.get("carrier") and not view.level_tried:
+        main_level(first=True)    # the first use: there is no keyboard of this version yet
+
+
+def dispatch(update):
+    """True if the update came from the user."""
+    global last_ignored, chat_count
     view.edit = view.source = None
+    view.failed = False
     cb = update.get("callback_query")
     msg = cb.get("message", {}) if cb else update.get("message")
     if not msg:
@@ -4722,34 +5934,61 @@ def handle(update):
         quiet("answerCallbackQuery", callback_query_id=cb["id"])
         welcome()
         view.source = msg.get("message_id")
-        if not str(msg.get("text", "")).startswith(NO_EDIT):
+        pressed = str(msg.get("text", ""))
+        # A menu page may start with ✅ or similar and is still a menu.
+        if views.get(view.source) == "page" \
+                or not (pressed.startswith(NO_EDIT) or state["tidy"] and pressed.startswith("🕒 Scheduled for")):
             view.edit = view.source
         name, _, arg = cb.get("data", "").partition(":")
         action(name, arg)
-        return
+        return True
     welcome()
     if is_media(msg):
         if state.pop("input", None):
             save()
-        return route(msg)
+        route(msg)
+        return True
+    chat_count += 1
     text = (msg.get("text") or "").strip()
     if not text:
-        return send("I only understand text and files.")
-    button = BUTTONS.get(text) or LEGACY_BUTTONS.get(text)
+        notice("I only understand text and files.", failed=True)
+        return True
+    button = BUTTONS.get(text) or LEGACY_BUTTONS.get(text) or state["keys"].get(text)
     if button:
-        action(button)
-        return
+        tap(button)
+        tidy_up(msg, text)
+        return True
+    if outdated(text):
+        state.pop("input", None)
+        go(state["level"])
+        notice("This button is out of date.")
+        return True    # the text stays: it might be the user's own
     m = re.match(r"/(\w+)(?:@\w+)?(?:\s+(.*))?$", text, re.S)
     if m and (m[1].lower() in COMMANDS or m[1].lower() in ("start", "help")):
-        action(m[1].lower(), (m[2] or "").strip())
-        return
+        name, arg = m[1].lower(), (m[2] or "").strip()
+        if name in ("projects", "sessions", "settings"):    # the same as the button
+            tap(f"lv:{name}")
+        else:
+            action(name, arg)
+        if not (arg and name in ("in", "at", "compact")):    # these carry words for Claude
+            tidy_up(msg, text)
+        return True
     if text.startswith("/"):
         if state.pop("input", None):
             save()
-    elif take_input(text) or answer_by_text(text):
-        return
+    else:
+        prompt = state.get("menu") if "input" in state else None
+        if take_input(text):
+            if prompt and state.get("menu") == prompt and not view.failed:
+                close_menu()    # nothing replaced the question for the input
+            tidy_up(msg, text)
+            return True
+        if answer_by_text(text):
+            tidy_up(msg, text)
+            return True
     # Everything else, including other slash commands, goes to Claude Code.
     route(msg)
+    return True
 
 
 # ---------------------------------------------------------------- Start

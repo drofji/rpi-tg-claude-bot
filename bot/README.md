@@ -18,7 +18,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
   `usage`, `warned`, `styles`, `style`, `progress`, `input`, `whatsnew`,
-  `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
+  `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level`, `keys` (the
+  keyboard menu), `menu` and `notice` (message ids of the only
+  menu and remark), `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
   counts as unused since before this time), `waiting` (messages sent without an
   active session, kept until a project is chosen: id to Telegram messages, the
   newest 10), `config` (`common`: `values`, `rules`, `instructions`;
@@ -36,17 +38,38 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - `➕ New project` makes the folder itself. Creating or cloning a project drops
   stored settings of an earlier project with the same name.
 - The Git page runs `git` from `PATH` in its own thread (one job per project,
-  counted as busy), without a terminal prompt and with redacted output. The
-  chosen `.gitignore` templates are kept in memory only.
+  counted as busy), without a terminal prompt and with redacted output. `.gitignore`
+  is appended to; removing lines replaces the file atomically, only if it still
+  matches the preview (digest), never a symlink or a non-UTF-8 file.
+- The session view reads only the last 2 MB of a transcript. Opening a session
+  moves its progress message (reporter thread) and sends its open requests
+  again (same request id, the old message is deleted).
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
 - The active session determines the active project. Looking at a project changes
   nothing. A new session is always created in a chosen project; with only one
   project folder it is chosen without asking.
+- Queued prompts are joined into one (`next_batch`, `joined`): up to the next
+  slash command, only with the same prompt style, at most 20000 characters.
 - Every 10 minutes, if switched on, sessions unused for 12 hours are deleted
   with their transcript. Sessions that are running or have queued or scheduled
   messages are kept.
+- With `tidy`, only message ids the bot recorded itself, or the id of the
+  message just handled, are deleted. A failed delete or edit changes nothing
+  else.
+- Exactly one message carries the reply keyboard (`open_level`, state
+  `carrier`, `carrier_parts`, `level`), because a client may drop the keyboard
+  with its message. `remove_message` refuses it; the old one is deleted only
+  after the new one was sent. No other message carries a reply keyboard, also
+  not from the outbox.
+- Reply buttons only send their text. Fixed labels are in `BUTTONS`, the others
+  in state `keys` (text to callback data, newest 300), written before the
+  keyboard is sent. An unknown text that looks like a session button is refused
+  instead of going to Claude.
+- Only the reporter thread replaces the progress message (`Progress.move`);
+  `end_progress` also covers a run that ends during the move. A move happens at
+  most every 2 s.
 - A progress message is edited by its own thread, at most every 4 s (more slowly
   after a Telegram 429), so Claude's output is always read.
 - The prompt style is appended to the user message as a

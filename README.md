@@ -10,7 +10,8 @@ Telegram chat. The bot serves exactly one Telegram user.
   sessions per project; history, export, rename, compact, delete.
 - Sessions of all projects in one list, grouped by project.
 - Sessions unused for 12 hours are deleted automatically (can be switched off).
-- Messages are queued per session; a limited number of sessions run in parallel.
+- Messages are queued per session and go to Claude together when it is free; a
+  limited number of sessions run in parallel.
 - A Git page per project, `.gitignore` templates and scripted tips.
 - Settings for all projects or one, command rules, Git rules.
 - Work settings: subagents and their models, own instructions, profiles.
@@ -84,15 +85,72 @@ listed in [`bot/README.md`](bot/README.md).
 
 ## Commands and buttons
 
-Keyboard: `📁 Projects`, `💬 Sessions`, `➕ New` / `🎛 Settings`, `📊 Usage`,
-`⛔ Stop` / `☰ Menu`.
+The buttons below the chat are a nested menu. One message carries them; it is
+replaced when you move to another level, and `⬅️` / `🏠` buttons name where they
+lead. `/menu` or `/start` bring the menu back if it is ever missing.
 
-Menu: Stop buttons for running tasks, Projects, Sessions, New session, History,
-Prompt style, Work mode, Send later, Scheduled, and under More: Compact, Delete
-session, New project, Updates, Usage, Status.
-Settings: the groups Claude (work mode, prompt style, model, effort), Work, Git,
-Permissions (command rules) and Sessions (auto-delete after 12 h), plus
-Progress detail.
+- **Main:** `💬 Sessions`, `📁 Projects`, `➕ New` / `🎛 Settings`, `📊 Usage`,
+  `⛔ Stop` / `⋯ More`. Its text shows project, session, mode, running tasks and
+  limits.
+- **💬 Sessions:** the 6 last used sessions, `📋 All sessions`, `➕ New`.
+- **A session:** `📜 History`, `✏️ Rename`, `🗜 Compact` / `🗑 Delete`,
+  `➕ New here`, `⛔ Stop` (and `▶️ Continue` after an interruption).
+- **📁 Projects:** up to 8 projects, `➕ New project`, `📋 All projects`.
+- **A project:** its 5 newest sessions, `➕ New here`, `🌿 Git`, `📄 .gitignore`,
+  `⚙️ Project settings`, `💡 Tips`.
+- **🎛 Settings** and **⚙️ Project settings:** the groups; a group opens as a
+  page with buttons under the message, edited in place.
+- **⋯ More:** `⏰ Send later`, `🕒 Scheduled`, `📥 Clone` / `🔄 Updates`,
+  `ℹ️ Status`, `❓ Help`.
+
+Settings shows one line of current values per group:
+🤖 Model & style (work mode, main model, thinking effort, prompt style; by
+default Opus and medium), 👥 Subagents, 📝 Working habits, 🌿 Git,
+🔐 Permissions (command rules) and 🧹 Chat & sessions (auto-delete, longest task
+time, Tidy chat, progress detail). Every option page explains the setting; after
+a choice you return to the group with `✅ Saved`.
+
+## Sessions
+
+Opening a session shows its state (working, waiting for your answer, queued,
+paused by a usage limit, interrupted or idle), your last message and Claude's
+last answer, both shortened (`📜 History` shows more). A working task's progress
+message and open questions move below it. In lists `⏳` marks a working session
+and `❓` one that needs your answer.
+
+## .gitignore
+
+`🌿 Git` → `📄 .gitignore` shows the rules that are in the file now. Templates
+matching the project come first (`💡 recommended`), marked `✅` complete, `◐`
+partly or `➕` not added. A template page shows which lines are there, which are
+covered by another rule and which are new; adding only appends the new ones.
+`Remove these lines` removes only lines below the heading the bot wrote, and
+`Remove duplicates` keeps the last copy of each repeated rule, so Git ignores
+the same files. Both show the lines first and ask.
+
+## Tidy chat
+
+On by default (Settings → Chat & sessions → Tidy chat). It keeps the chat short:
+
+- Old menu messages are removed: there is the message with the keyboard and at
+  most one page with buttons. Tapped button texts, commands and short answers to
+  the bot's own questions are removed once they worked. Short remarks replace
+  each other.
+- Claude's questions share one message, which ends as a short result. A decided
+  permission or plan shrinks to one line. The progress message moves below it
+  and shows what you chose. The answer sums up the decisions, and their
+  messages are removed. A stopped or failed task keeps them.
+- A queued message moves the progress message down, which lists what waits.
+  When the task ends, all waiting messages are sent as one prompt (commands run
+  alone; `Settings` → `Chat & sessions` → `Queued messages` → `one by one` turns
+  this off). A message with the time tells which ones were taken and how many.
+- Voice messages become their
+  text, files sent in a row share one `Saved` message, and Git and clone jobs
+  turn their waiting message into the result.
+
+Your messages to Claude, its answers and warnings are never removed. Telegram
+lets bots delete messages only for 48 hours; an older menu just loses its
+buttons. Switched off, every message stays.
 
 The active session determines the active project.
 
@@ -100,11 +158,9 @@ The active session determines the active project.
   project it starts at once).
 - A message, file or voice message sent while no session is active is kept until
   you choose the project, then sent there. `Cancel` discards it.
-- `📁 Projects` lists the projects, most recently used first, and `➕ New
-  project`. Tapping one shows its kind, its sessions, `➕ New session here`,
-  `🌿 Git`, `⚙️ Project settings` and tips; looking changes nothing.
-- `💬 Sessions` lists the sessions of all projects, grouped by project, the most
-  recently used project first. Tap a session to continue it.
+- Opening a project changes nothing; only opening or creating a session does.
+- `📋 All sessions` lists the sessions of all projects, grouped by project, the
+  most recently used project first.
 
 Auto-delete (on by default) removes sessions unused for 12 hours together with
 their history, without a message. Running sessions and sessions with queued or
@@ -123,9 +179,9 @@ Any other text, including other slash commands, goes to Claude.
 ## Settings
 
 `🎛 Settings` holds the common values for all projects. A project can differ:
-`📁 Projects` → project → `⚙️ Project settings`. There `🌐` marks a common value
-and `📌` one that only this project has; `Use common` and `Reset all to common`
-go back.
+`📁 Projects` → project → `⚙️ Project settings`. It lists what differs from the
+common settings; in its groups `📌` marks a value only this project has.
+`Use the common value` and `Reset all to common` go back.
 
 Git settings (commit and push: when asked, when work is finished or never;
 message style and language; author; blocked hours) apply to projects with a Git
@@ -135,11 +191,12 @@ Blocked hours use the system's local time and accept own input such as
 
 ## Work settings
 
-`🤝 Work` sets how Claude works, for all projects or one:
+`👥 Subagents` and `📝 Working habits` set how Claude works, for all projects or
+one:
 
 - **Subagents**: Delegate the work (default), Claude decides or None.
-- **Worker** model and effort (Sonnet, low) and **planner** model and effort
-  (Opus, medium); `Like the session` and `Default` set nothing.
+- **Subagent** model and effort (Sonnet, low) and **planner** model and effort
+  (Opus, medium); `Like the main session` sets nothing.
 - Subagents at once (2), subagents of subagents (no), plan big tasks first
   (yes), short answers for the phone (yes), check work before finishing (yes),
   keep READMEs current (no).
