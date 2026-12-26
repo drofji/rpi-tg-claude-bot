@@ -685,7 +685,7 @@ class SessionListTests(BotCase):
         self.said("10 sessions (1/2)")
         first = rows(self.tg.of("editMessageText")[-1])
         self.assertEqual(first[0], [f"use:{sid_of(10)}", f"del:{sid_of(10)}"])
-        self.assertEqual(first[8:], [[f"pp:{demo}:1"], [f"np:{demo}"], [f"gg:{demo}", f"sg:{demo}"], [f"tp:{demo}"],
+        self.assertEqual(first[8:], [[f"pp:{demo}:1"], [f"np:{demo}"], [f"gg:{demo}", f"sg:{demo}", f"rm:{demo}"], [f"tp:{demo}"],
                                       ["sessions", "projects"]])
         self.press(f"pp:{demo}:1")
         self.said("(2/2)")
@@ -2199,7 +2199,7 @@ class SessionViewTests(RequestCase):
         return self.last("💬 <b>demo")
 
     SESSION = [["📜 History", "✏️ Rename", "🗜 Compact"], ["🗑 Delete", "➕ New here", "⛔ Stop"],
-               ["⬅️ Sessions", "🏠 Main menu"]]
+               ["⬅️ Sessions", "🗺 Roadmap", "🏠 Main menu"]]
 
     def test_idle_empty_limit_and_interrupted(self):
         other, held = sid_of(1), sid_of(2)
@@ -2665,7 +2665,7 @@ class TidyMoveTests(InProcess, unittest.TestCase):
 MAIN = [["💬 Sessions", "📁 Projects", "➕ New"], ["🎛 Settings", "📊 Usage", "⛔ Stop"], ["⋯ More"]]
 MORE = [["⏰ Send later", "🕒 Scheduled", "📥 Clone"], ["🔄 Updates", "ℹ️ Status", "❓ Help"], ["⬅️ Main menu"]]
 IN_SESSION = [["📜 History", "✏️ Rename", "🗜 Compact"], ["🗑 Delete", "➕ New here", "⛔ Stop"],
-              ["⬅️ Sessions", "🏠 Main menu"]]
+              ["⬅️ Sessions", "🗺 Roadmap", "🏠 Main menu"]]
 
 
 class MenuCase(TidyCase):
@@ -2720,7 +2720,7 @@ class KeyboardTests(MenuCase):
         self.assertEqual(self.keys(), [["✅ other", "📁 demo"], ["➕ New project", "⬅️ Main menu"]])
         self.say(self.key("demo"), "📁 <b>demo")
         self.assertEqual(self.keys()[1:], [["➕ New here", "🌿 Git", "📄 .gitignore"],
-                                           ["⚙️ Project settings", self.key("Tips")],
+                                           ["⚙️ Project settings", "🗺 Roadmap", self.key("Tips")],
                                            ["⬅️ Projects", "🏠 Main menu"]])
         self.say("⚙️ Project settings", "settings")
         self.assertEqual(self.keys()[-1], ["⬅️ demo"])
@@ -3120,6 +3120,515 @@ class AnswerTests(SettingsCase):
         self.said("answer to hidden")
         self.assertEqual(self.claude_calls()[0]["prompt"], "hidden")
 
+
+class RoadmapCase(SettingsCase):
+    def setUp(self):
+        super().setUp()
+        self.demo = self.tmp / "home/projects/demo"
+        self.file = self.demo / ".claude" / "ROADMAP.json"
+
+    def begin(self):
+        self.start(old_state(whatsnew=VERSION))
+        self.message("/menu")    # the first use sends the keyboard
+        self.sync()
+
+    def data_(self):
+        return json.loads(self.file.read_text())
+
+    def page(self, *data):
+        """Tap and return (text, callback data) of the screen that results."""
+        self.tg.calls.clear()
+        self.tap(*data)
+        with self.tg.cond:
+            found = [p for m, p in self.tg.calls if m in ("sendMessage", "editMessageText")]
+        return found[-1]["text"], self.buttons(found[-1])
+
+    def typed(self, text):
+        self.tg.calls.clear()
+        self.message(text)
+        self.sync()
+        with self.tg.cond:
+            found = [p for m, p in self.tg.calls if m in ("sendMessage", "editMessageText")]
+        return found[-1]["text"], self.buttons(found[-1])
+
+    def one(self, buttons, start):
+        return next(d for d in buttons if d.startswith(start))
+
+
+class RoadmapTests(RoadmapCase):
+    def test_add_move_close(self):
+        self.begin()
+        text, buttons = self.page(f"rm:{DEMO}")
+        self.assertIn("No roadmap yet", text)
+        self.assertFalse(self.file.exists())
+        self.assertIn("name of the version", self.page(f"rma:{DEMO}")[0])
+        self.assertIn("first line", self.typed("0.9")[0])
+        text, buttons = self.typed("Add <b> & things\nMore [words](http://example.com)")
+        self.assertIn("Saved as #1: Add &lt;b&gt; &amp; things", text)
+        self.assertIn(f"rmp:{DEMO}:1", buttons)
+        self.assertFalse([d for d in buttons if d.split(":")[0] in ("rmy", "rmu", "rms", "rme", "rmq")])
+        task = self.data_()["tasks"][0]
+        self.assertEqual((task["title"], task["version"]), ("Add <b> & things", "0.9"))
+        text, buttons = self.page(f"rmt:{DEMO}:1")
+        self.assertNotIn("<a href", text)
+        self.assertIn(f"rmd:{DEMO}:1", buttons)
+        self.assertNotIn(f"rmx:{DEMO}:1", buttons)
+        choose = self.page(f"rmv:{DEMO}:1")[1]
+        move = self.one(choose, "rmm:")
+        self.assertIn("Now in version 0.10", self.page(move)[0])
+        self.page(move)    # a second tap moves no further
+        self.assertEqual(self.data_()["tasks"][0]["version"], "0.10")
+        overview = self.page(f"rm:{DEMO}")[1]
+        first, second = [d for d in overview if d.startswith("rml:")]
+        close = self.one(self.page(second)[1], "rmc:")
+        text, buttons = self.page(close)
+        self.assertIn("Add something else?", text)
+        self.assertIn("no tag, release or version bump", text)
+        confirm = self.one(buttons, "rmcm:")
+        self.page(f"rma:{DEMO}")
+        self.typed("Another")
+        self.page(f"rmm:{DEMO}:2:{move.rsplit(':', 1)[1]}")
+        self.assertIn("have changed", self.page(confirm)[0])
+        confirm = self.one(self.page(close)[1], "rmcm:")
+        self.assertIn("is closed", self.page(confirm)[0])
+        data = self.data_()
+        self.assertEqual({v["name"]: v["status"] for v in data["versions"]}, {"0.9": "open", "0.10": "closed"})
+        self.assertEqual([t["version"] for t in data["tasks"]], ["0.9", "0.9"])
+        self.assert_short_buttons()
+
+    def test_states_lists_command_and_damage(self):
+        self.begin()
+        self.message("/roadmap")
+        self.said("No roadmap yet")
+        self.page(f"rmn:{DEMO}")
+        self.assertIn("Version 0.9 added", self.typed("0.9")[0])
+        for n in range(10):
+            self.page(f"rma:{DEMO}")
+            self.typed(f"Task {n}")
+        listing = self.one(self.page(f"rm:{DEMO}")[1], "rml:")
+        buttons = self.page(listing)[1]
+        self.assertEqual(len([d for d in buttons if d.startswith("rmt:")]), 8)
+        self.assertEqual(len([d for d in self.page(listing[:-1] + "1")[1] if d.startswith("rmt:")]), 2)
+        self.assertIn("dropped", self.page(f"rmd:{DEMO}:1")[0])
+        self.assertIn("is dropped", self.page(f"rmd:{DEMO}:1")[0])
+        self.assertIn("idea", self.page(f"rmo:{DEMO}:1")[0])
+        data = self.data_()
+        data["tasks"][0]["status"] = "in_progress"
+        self.file.write_text(json.dumps(data))
+        self.assertIn("planned", self.page(f"rmh:{DEMO}:1")[0])
+        data["tasks"] = [{**data["tasks"][0], "status": "in_progress"}]
+        self.file.write_text(json.dumps(data))
+        text, buttons = self.page(f"rmx:{DEMO}:1")
+        self.assertIn("last open task", text)
+        self.assertIn("is closed", self.page(self.one(buttons, "rmcy:"))[0])
+        self.file.write_text("{")
+        self.assertIn("damaged", self.page(f"rm:{DEMO}")[0])
+
+    def test_warning_while_git_sees_the_file(self):
+        subprocess.run(["git", "init", "-q", str(self.demo)], check=True)
+        self.begin()
+        self.page(f"rmn:{DEMO}")
+        text, buttons = self.typed("0.9")
+        self.assertIn("does not ignore", text)
+        self.assertIn(f"gi:{DEMO}", buttons)
+        self.assertFalse((self.demo / ".gitignore").exists())
+        (self.demo / ".gitignore").write_text(".*\n")
+        self.assertNotIn("does not ignore", self.page(f"rm:{DEMO}")[0])
+
+
+class RoadmapFlowTests(RoadmapCase):
+    """Planning, approval and start with a fake claude that calls the real tool."""
+
+    def ready(self, title="Feature", mode=None):
+        self.begin()
+        self.page(f"rmn:{DEMO}")
+        self.typed("0.9")
+        self.page(f"rma:{DEMO}")
+        self.typed(title)
+
+    def runs(self, count):
+        self.wait(lambda: len(self.claude_calls()) >= count, f"{count} runs")
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+        return self.claude_calls(raw=True)[count - 1]
+
+    def task(self):
+        return self.data_()["tasks"][0]
+
+    def assert_locked(self, call):
+        self.assertEqual(self.option(call, "--permission-mode"), "default")
+        settings = json.loads(self.option(call, "--settings"))
+        for tool in ("Edit", "Write", "NotebookEdit", "ExitPlanMode"):
+            self.assertIn(tool, settings["permissions"]["deny"])
+        found = hook_snapshot(settings)
+        rules = found["rules"] if isinstance(found, dict) else found
+        self.assertLessEqual({"Edit", "Write", "NotebookEdit", "ExitPlanMode"}, {r["pattern"] for r in rules})
+
+    def assert_unlocked(self, call, mode="auto"):
+        self.assertEqual(self.option(call, "--permission-mode"), mode)
+        settings = json.loads(self.option(call, "--settings"))
+        self.assertNotIn("Edit", settings["permissions"]["deny"])
+        self.assertNotIn("Write", settings["permissions"]["deny"])
+
+    def plan_message(self):
+        found = self.last("Plan for #1")
+        return self.buttons(found)
+
+    def test_plan_approve_start_done_close(self):
+        self.ready("roadmapplan:1")
+        self.tap(f"rmp:{DEMO}:1")
+        call = self.runs(1)
+        self.assert_locked(call)    # "auto" is the user's mode, the most permissive one
+        self.assertIn("<roadmap-rules>", call["prompt"])
+        self.assertIn("Planning task #1", call["prompt"])
+        self.assertEqual(call["roadmap"], [str(self.demo), str(self.tmp / "state" / "roadmap.json")])
+        allow = json.loads(self.option(call, "--settings"))["permissions"]["allow"]
+        self.assertTrue([r for r in allow if r.startswith("Bash(/usr/bin/python3 -I ") and "--roadmap *)" in r])
+        buttons = self.plan_message()
+        self.assertEqual(self.task()["status"], "planned")
+        start = self.one(buttons, "rmu:")
+        self.message("again")    # typed into the planning session
+        self.assert_locked(self.runs(2))
+        self.assertEqual(len([t for t in self.tg.texts() if "Plan for #1" in t]), 1)
+        self.press(start)
+        self.press(start)    # a double tap starts once
+        self.sync()
+        call = self.runs(3)
+        self.assert_unlocked(call)
+        self.assertIn("done 1 --result", call["prompt"])
+        self.assertIn("Start task #1", call["prompt"])
+        self.assertEqual(self.task()["status"], "in_progress")
+        self.assertEqual(len(self.claude_calls()), 3)
+        self.assertEqual(len(self.state()["sessions"]), 11)    # the planning session went on
+        self.message("roadmapdone:1")
+        self.runs(4)
+        self.said("All tasks of 0.9 are done")
+        self.message("more")
+        self.runs(5)
+        self.assertEqual(len([t for t in self.tg.texts() if "All tasks of 0.9" in t]), 1)
+
+    def test_queued_prompt_stays_locked_and_end_planning(self):
+        self.ready("slow roadmapplan:1")
+        self.tap(f"rmp:{DEMO}:1")
+        self.wait(self.claude_calls, "claude")
+        self.message("queued one")
+        self.said("queued")
+        (self.tmp / "release").touch()
+        self.assert_locked(self.runs(2))
+        text, buttons = self.page(f"rmt:{DEMO}:1")
+        self.assertIn(f"rmq:{DEMO}:1", buttons)
+        self.assertIn("Planning ended", self.page(f"rmq:{DEMO}:1")[0])
+        self.message("free")
+        self.assert_unlocked(self.runs(3))
+
+    def test_outdated_approval_and_deleted_session(self):
+        self.ready("roadmapplan:1")
+        self.tap(f"rmp:{DEMO}:1")
+        self.runs(1)
+        old = self.one(self.plan_message(), "rmu:")
+        data = self.data_()
+        data["tasks"][0]["plan"]["steps"].append("and more")
+        self.file.write_text(json.dumps(data))
+        text, buttons = self.page(old)
+        self.assertIn("plan has changed", text)
+        self.assertEqual(self.task()["status"], "planned")
+        text, buttons = self.page(self.one(buttons, "rmy:"))
+        self.assertIn("Approved", text)
+        start = self.one(buttons, "rms:")
+        data = self.data_()
+        data["tasks"][0]["text"] = "changed after the approval"
+        self.file.write_text(json.dumps(data))
+        self.assertIn("plan has changed", self.page(start)[0])
+        text, buttons = self.page(f"rmt:{DEMO}:1")
+        self.tap(self.one(buttons, "rmy:"))
+        for sid in [s for s, v in self.state()["sessions"].items() if v.get("task")]:
+            self.tap(f"delyes:{sid}")
+        self.tap(self.one(self.page(f"rmt:{DEMO}:1")[1], "rms:"))
+        self.assert_unlocked(self.runs(2))
+        self.assertEqual(self.task()["status"], "in_progress")
+        (self.tmp / "state" / "roadmap.json").unlink()
+        self.assertIn("without your approval", self.page(f"rmt:{DEMO}:1")[0])
+
+    def test_change_plan(self):
+        self.ready("roadmapplan:1")
+        self.tap(f"rmp:{DEMO}:1")
+        self.runs(1)
+        self.plan_message()
+        self.page(f"rme:{DEMO}:1")
+        self.message("smaller please")
+        call = self.runs(2)
+        self.assert_locked(call)
+        self.assertIn("Change the plan of task #1: smaller please", call["prompt"])
+
+    def test_without_roadmap_arguments_are_unchanged(self):
+        self.begin()
+        before = self.run_prompt("one")
+        self.assertNotIn("roadmap", before["prompt"])
+        self.assertNotIn("--roadmap", " ".join(before["args"]))
+        self.assertNotIn("ROADMAP", self.option(before, "--settings") or "")
+        self.assertEqual(self.option(before, "--permission-mode"), "auto")
+
+    def test_foreign_project_gets_no_block_and_no_gate(self):
+        folder = self.demo / ".claude"
+        folder.mkdir()
+        (folder / "issues.json").write_text(json.dumps({"issues": []}))
+        (folder / "issues.py").write_text("")
+        self.file.write_text("{}")
+        self.begin()
+        call = self.run_prompt("hello")
+        self.assertNotIn("<roadmap", call["prompt"])
+        self.assertNotIn("ROADMAP", self.option(call, "--settings") or "")
+        self.assertEqual(call["roadmap"], [None, None])
+        self.assertIn("only reads it", self.page(f"rmp:{DEMO}:1")[0])
+
+
+class ForeignTests(RoadmapCase):
+    def test_read_only(self):
+        folder = self.demo / ".claude"
+        folder.mkdir()
+        (folder / "issues.json").write_text(json.dumps({"checklist_1_0": [{"done": True}], "issues": [
+            {"id": 5, "title": "Fix <it>", "milestone": "0.2", "status": "open", "priority": "P1"}]}))
+        (folder / "issues.py").write_text("print('BLOCKED by #5')\n")
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        self.begin()
+        writes = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq")
+
+        def read_only(found):
+            self.assertFalse([d for d in found[1] if d.split(":")[0] in writes], found)
+            return found
+        text, buttons = read_only(self.page(f"rm:{DEMO}"))
+        self.assertIn("read-only", text)
+        self.assertIn("1 of 1 done", text)
+        text, buttons = read_only(self.page(self.one(buttons, "rml:")))
+        check = self.one(buttons, "rmr:")
+        self.assertIn("Fix &lt;it&gt;", read_only(self.page(f"rmt:{DEMO}:5"))[0])
+        self.tap(check)
+        self.assertIn("BLOCKED by #5", self.last("BLOCKED by #5")["text"])
+        for data in ("rma", "rmn"):
+            self.assertIn("only reads it", self.page(f"{data}:{DEMO}")[0])
+        self.assertIn("only reads it", self.page(f"rmd:{DEMO}:5")[0])
+        self.assertNotIn("input", self.state())
+        self.tap(f"rmw:{DEMO}:5")
+        self.wait(self.claude_calls, "claude")
+        self.assertIn("use its issues.py", self.claude_calls()[0]["prompt"])
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+
+
+class RoadmapToolTests(InProcess, unittest.TestCase):
+    """The --roadmap tool as Claude runs it: no settings of the bot."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.tmp, self.project = tmp, tmp / "demo"
+        (self.project / ".git").mkdir(parents=True)
+        self.approvals = tmp / "state" / "roadmap.json"
+        self.file = self.project / ".claude" / "ROADMAP.json"
+
+    def env(self, **extra):
+        return {"PATH": os.environ["PATH"], "HOME": str(self.tmp), "ROADMAP_DIR": str(self.project),
+                "ROADMAP_APPROVALS": str(self.approvals), **extra}
+
+    def tool(self, *args, code=0, stdin="", env=None, cwd=None):
+        done = subprocess.run([sys.executable, "-I", str(BOT), "--roadmap", *map(str, args)], input=stdin,
+                              capture_output=True, text=True, timeout=30, env=env or self.env(), cwd=cwd or self.tmp)
+        self.assertEqual(done.returncode, code, (args, done.stdout, done.stderr))
+        self.assertNotIn("Traceback", done.stderr)
+        return done.stdout + done.stderr
+
+    def add(self, title="Add a thing", version="0.9", **kwargs):
+        return self.tool("add", stdin=json.dumps({"title": title, "version": version}), **kwargs)
+
+    def plan(self, task=1, code=0, **changes):
+        plan = {"goal": "It works", "acceptance": ["shown"], "steps": ["write it"], **changes}
+        return self.tool("plan", task, stdin=json.dumps(plan), code=code)
+
+    def data(self):
+        return json.loads(self.file.read_text())
+
+    def task(self, number=1):
+        return self.data()["tasks"][number - 1]
+
+    def approve(self, task=1):
+        digest = self.bot.roadmap_digest(self.task(task))
+        self.bot.roadmap_approve(self.project, self.approvals, task, digest[:8])
+
+    def refused(self, function, *args, code=1):
+        with self.assertRaises(self.bot.RoadmapError) as caught:
+            function(*args)
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+
+    def test_the_whole_way(self):
+        self.assertIn("No roadmap yet", self.tool("list"))
+        self.assertFalse(self.file.parent.exists())
+        self.assertIn("#1 [idea] 0.9 Add a thing", self.add())
+        self.tool("set", 1, "status=planning", "text=More words", "title=Better")
+        self.assertEqual((self.task()["status"], self.task()["title"]), ("planning", "Better"))
+        self.plan()
+        self.assertIn('"approved": false', self.tool("show", 1))
+        self.assertIn("not approved", self.tool("start", 1, code=1))
+        self.approve()
+        self.assertEqual(self.approvals.stat().st_mode & 0o777, 0o600)
+        self.assertIn('"approved": true', self.tool("show", "#1"))
+        self.tool("start", 1)
+        self.tool("start", 1, code=1)
+        self.assertIn("1 open", self.tool("close-check", "0.9", code=1))
+        self.tool("done", 1, "--result", "shipped")
+        self.assertEqual((self.task()["status"], self.task()["result"]), ("done", "shipped"))
+        self.assertIn("0 open", self.tool("close-check", "0.9"))
+        self.assertNotIn("Better", self.tool("list"))
+        self.assertIn("Better", self.tool("list", "--all"))
+        self.assertIn("Better", self.tool("list", "-v", "0.9", "--all"))
+
+    def test_usage_not_found_and_refused(self):
+        self.tool("list", env=self.env(ROADMAP_DIR=str(self.tmp / "none")), code=3)
+        self.tool("start", 1, code=3)
+        self.tool("add", stdin=json.dumps({"title": "x"}), code=1)    # no version yet
+        self.assertFalse(self.file.exists())
+        self.add()
+        for args in ((), ("approve", 1), ("show",), ("show", 1, 2), ("list", "-x"), ("done", 1, "x", "y"),
+                     ("set", 1, "title"), ("set", 1, "result=x")):
+            self.tool(*args, code=2)
+        self.tool("add", stdin="{", code=2)
+        self.tool("plan", 1, stdin='{"gaol": "x"}', code=2)
+        self.tool("set", 1, "status=done", code=1)
+        self.tool("set", 1, "title=" + "x" * 121, code=1)
+        self.tool("set", 1, "text=" + "x" * 3001, code=1)
+        for args in (("show", 9), ("list", "-v", "7"), ("close-check", "7"), ("move", 9, "1.0"), ("start", 9)):
+            self.tool(*args, code=3)
+        self.assertIn("only the user, in the bot", self.tool("close", "0.9", code=1))
+        self.tool("done", 1, "--result", "no", code=1)    # not in progress
+
+    def test_incomplete_plan_changes_nothing(self):
+        self.add()
+        before = self.file.read_bytes()
+        for changes in ({"goal": ""}, {"acceptance": []}, {"steps": [" "]}, {"open_questions": ["which?"]},
+                        {"steps": ["x"] * 21}, {"goal": "x" * 501}):
+            self.plan(code=1, **changes)
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_forged_and_outdated_approvals(self):
+        self.add()
+        self.plan()
+        uid, digest = self.data()["uid"], self.bot.roadmap_digest(self.task())
+        self.approvals.parent.mkdir()
+        for forged in ("{", "[]", json.dumps({uid: {"1": "0" * 64}}), json.dumps({"other": {"1": digest}})):
+            self.approvals.write_text(forged)
+            self.tool("start", 1, code=1)
+        self.approve()
+        self.tool("start", 1, env={k: v for k, v in self.env().items() if k != "ROADMAP_APPROVALS"}, code=1)
+        self.tool("set", 1, "text=changed afterwards")
+        self.tool("start", 1, code=1)
+        self.refused(self.bot.roadmap_approve, self.project, self.approvals, 1, digest)
+        self.approve()
+        self.plan(steps=["something else"])
+        self.tool("start", 1, code=1)
+
+    def test_moving_pausing_closing_and_reopening(self):
+        bot, project = self.bot, self.project
+        self.add()
+        self.add("Second")
+        self.plan()
+        self.approve()
+        self.tool("start", 1)
+        self.refused(bot.roadmap_close, project, "0.9", True)
+        self.tool("move", 1, "0.10")
+        task = self.task()
+        self.assertEqual((task["status"], task["version"]), ("planned", "0.10"))
+        self.assertIn("moved 0.9 -> 0.10", [h["what"] for h in task["history"]])
+        self.tool("start", 1)    # the approval stayed
+        bot.roadmap_pause(project, 1)
+        self.refused(bot.roadmap_close, project, "0.9")
+        self.refused(bot.roadmap_close, project, "0.9", True, "0" * 8)
+        digest = bot.roadmap_open_digest(self.data(), "0.9")[:8]
+        self.assertEqual(bot.roadmap_close(project, "0.9", True, digest), ([2], "0.10"))
+        self.tool("add", stdin='{"title": "late", "version": "0.9"}', code=1)
+        bot.roadmap_drop(project, 1)
+        self.refused(bot.roadmap_drop, project, 1)
+        self.assertEqual(bot.roadmap_reopen(project, 1, self.approvals)["status"], "planned")
+        self.tool("start", 1, code=1)    # a new approval is needed
+        bot.roadmap_drop(project, 2)
+        self.assertEqual(bot.roadmap_reopen(project, 2, self.approvals)["status"], "idea")
+        self.assertEqual(bot.roadmap_next_version(self.data(), "0.10"), "0.11")
+        self.refused(bot.roadmap_add_version, project, "0.10")
+
+    def test_parallel_adds(self):
+        self.add()
+        running = [subprocess.Popen([sys.executable, "-I", str(BOT), "--roadmap", "add"], stdin=subprocess.PIPE,
+                                    stdout=subprocess.DEVNULL, env=self.env()) for _ in range(8)]
+        for n, process in enumerate(running):
+            process.stdin.write(json.dumps({"title": f"task {n}"}).encode())
+            process.stdin.close()
+        self.assertEqual([p.wait(30) for p in running], [0] * 8)
+        self.assertEqual(sorted(t["id"] for t in self.data()["tasks"]), list(range(1, 10)))
+        self.assertEqual(sorted(p.name for p in self.file.parent.iterdir()), ["ROADMAP.json", "ROADMAP.lock"])
+
+    def test_locked(self):
+        self.add()
+        with open(self.file.with_name("ROADMAP.lock")) as f:
+            self.bot.fcntl.flock(f, self.bot.fcntl.LOCK_EX)
+            self.add("waits", code=5)
+        self.assertEqual(len(self.data()["tasks"]), 1)
+
+    def test_unusable_files_are_never_written(self):
+        self.add()
+        good = self.data()
+        for bad in ("{", "[]", json.dumps({**good, "format": 2}), json.dumps({**good, "next_id": "2"}),
+                    json.dumps({**good, "next_id": 1}), json.dumps({**good, "tasks": [{"id": 1}]})):
+            self.file.write_text(bad)
+            for args in (("list",), ("set", 1, "title=x")):
+                self.tool(*args, code=4)
+            self.add(code=4)
+            self.assertEqual(self.file.read_text(), bad)
+        self.file.write_text(json.dumps({**good, "format": 2}))
+        self.assertIn("newer version", self.tool("list", code=4))
+
+    def test_symlinks(self):
+        self.add()
+        outside = self.tmp / "outside.json"
+        self.file.rename(outside)
+        self.file.symlink_to(outside)
+        before = outside.read_bytes()
+        self.add(code=4)
+        self.file.unlink()
+        self.file.parent.rename(self.tmp / "elsewhere")
+        self.file.parent.symlink_to(self.tmp / "elsewhere")
+        self.add(code=4)
+        self.assertEqual(outside.read_bytes(), before)
+        self.assertFalse((self.tmp / "elsewhere" / "ROADMAP.json").exists())
+
+    def test_the_folder_is_found_from_below(self):
+        below = self.project / "a" / "b"
+        below.mkdir(parents=True)
+        env = {k: v for k, v in self.env().items() if k != "ROADMAP_DIR"}
+        self.add(env=env, cwd=below)
+        self.assertTrue(self.file.exists())
+
+    def test_foreign_tracker(self):
+        folder = self.file.parent
+        folder.mkdir()
+        issues = {"checklist_1_0": [{"id": "a", "done": True}, {"id": "b", "done": False}], "issues": [
+            {"id": 2, "title": "Later", "milestone": "1.10", "status": "open", "priority": "P2", "new": 1},
+            {"id": 3, "title": "Urgent", "milestone": "1.2", "status": "wontfix", "priority": "P1"},
+            {"id": 1}]}
+        (folder / "issues.json").write_text(json.dumps(issues))
+        self.assertTrue(self.bot.roadmap_foreign(self.project))
+        self.refused(self.bot.foreign_load, self.project, code=4)    # issues.py is missing
+        for args in (("list",), ("show", 1), ("start", 1)):
+            self.tool(*args, code=6)
+        self.add(code=6)
+        (folder / "issues.py").write_text("import sys\nprint('BLOCKED', sys.argv[1:])\nsys.exit(1)\n")
+        before = {p.name: p.read_bytes() for p in folder.iterdir()}
+        found = self.bot.foreign_load(self.project)
+        self.assertEqual([(t["id"], t["status"]) for t in found["tasks"]], [(3, "dropped"), (2, "idea"), (1, "idea")])
+        self.assertEqual([v["name"] for v in found["versions"]], ["", "1.2", "1.10"])
+        self.assertEqual(found["checklist"], [1, 2])
+        self.assertEqual(self.bot.foreign_release_check(self.project, "1.2", {}),
+                         (1, "BLOCKED ['release-check', '1.2']\n"))
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
+        (folder / "issues.json").write_text("{")
+        self.refused(self.bot.foreign_load, self.project, code=4)
 
 if __name__ == "__main__":
     unittest.main()

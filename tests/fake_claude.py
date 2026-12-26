@@ -21,11 +21,12 @@ if args[:2] == ["-p", "/usage"]:
     sys.exit(0)
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
-for block in ("prompt-style", "git-rules", "work-rules"):
+for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task"):
     words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
-    log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ)}) + "\n")
+    log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ),
+                          "roadmap": [os.environ.get("ROADMAP_DIR"), os.environ.get("ROADMAP_APPROVALS")]}) + "\n")
 
 
 def emit(**event):
@@ -100,6 +101,17 @@ def limits(five, seven=0.08):
 
 
 use("t0", "Bash", command="ls")
+for word in words.split():
+    # roadmapplan:ID and roadmapdone:ID call the real tool, as Claude would.
+    if word.startswith(("roadmapplan:", "roadmapdone:")):
+        kind, ident = word.split(":")
+        bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
+        command = [sys.executable, "-I", bot, "--roadmap"]
+        if kind == "roadmapplan":
+            subprocess.run(command + ["plan", ident], text=True, check=True, capture_output=True,
+                           input=json.dumps({"goal": "Goal", "acceptance": ["works"], "steps": ["do it"]}))
+        else:
+            subprocess.run(command + ["done", ident, "--result", "done"], check=True, capture_output=True)
 if "tools" in words:
     done("t0")
     use("t1", "TodoWrite", todos=[{"content": "Look around", "status": "completed"},

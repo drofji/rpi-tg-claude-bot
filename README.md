@@ -12,6 +12,8 @@ Telegram chat. The bot serves exactly one Telegram user.
 - Sessions unused for 12 hours are deleted automatically (can be switched off).
 - Messages are queued per session and go to Claude together when it is free; a
   limited number of sessions run in parallel.
+- A roadmap per project: versions and tasks, planned with Claude and started
+  only after your approval.
 - A Git page per project, `.gitignore` templates and scripted tips.
 - Settings for all projects or one, command rules, Git rules.
 - Work settings: subagents and their models, own instructions, profiles.
@@ -97,11 +99,15 @@ lead. `/menu` or `/start` bring the menu back if it is ever missing.
   `➕ New here`, `⛔ Stop` (and `▶️ Continue` after an interruption).
 - **📁 Projects:** up to 8 projects, `➕ New project`, `📋 All projects`.
 - **A project:** its 5 newest sessions, `➕ New here`, `🌿 Git`, `📄 .gitignore`,
-  `⚙️ Project settings`, `💡 Tips`.
+  `⚙️ Project settings`, `🗺 Roadmap`, `💡 Tips`.
 - **🎛 Settings** and **⚙️ Project settings:** the groups; a group opens as a
   page with buttons under the message, edited in place.
 - **⋯ More:** `⏰ Send later`, `🕒 Scheduled`, `📥 Clone` / `🔄 Updates`,
   `ℹ️ Status`, `❓ Help`.
+
+Commands: `/menu`, `/projects`, `/new`, `/sessions`, `/rename`, `/history`,
+`/compact`, `/delete`, `/stop`, `/status`, `/mode`, `/newproject`, `/clone`,
+`/in`, `/at`, `/jobs`, `/settings`, `/style`, `/usage`, `/roadmap`, `/help`.
 
 Settings shows one line of current values per group:
 🤖 Model & style (work mode, main model, thinking effort, prompt style; by
@@ -256,6 +262,30 @@ touched. With `Private dot files`, your `!` exceptions are repeated after `.*`.
 or remote, and files that look like secrets. Each can be hidden per project.
 The checks are simple file name rules and can miss things.
 
+## Roadmap
+
+`🗺 Roadmap` (project and session pages, or `/roadmap`) keeps versions and tasks
+of a project in `.claude/ROADMAP.json`. The order of the versions is the order of
+work. If Git does not ignore the file, the screen warns and offers to fix
+`.gitignore`; it is never changed silently.
+
+- `➕ Add`: the first line is the title, more lines describe the task.
+- `📝 Plan now`: Claude reads the code, asks what it cannot find out and saves a
+  plan (goal, done when, steps). Meanwhile the session cannot edit files.
+- The plan arrives as a message: `✅ Approve and start`, `✅ Approve only`,
+  `✏️ Change` or `➡️ Later version`. An approval counts for exactly that plan;
+  any later change of title, text or plan voids it.
+- `🔓 End planning` unlocks the session without approving anything.
+- When the last task of a version is done, closing is offered. Closing makes no
+  tag, release or version bump; open tasks are moved first.
+
+Claude uses the same data through a command of the bot, for example
+`/usr/bin/python3 -I /path/to/bot.py --roadmap list`. It can add, plan, start an
+approved task and mark it done; approving and closing are only yours.
+
+A project with `.claude/issues.json` or `.claude/issues.py` has its own tracker:
+the bot only shows it, runs its release check and can start a discussion.
+
 ## Command rules
 
 `Permissions` → `📜 Command rules`: ✅ allow, ❓ ask or ⛔ deny a command, for all
@@ -379,6 +409,12 @@ Remaining risks:
 - Any process of `claudebot`, including Claude, can ask the updater to install
   the pending commit of this repository's `main`. It cannot choose other code.
   Whoever can push to that branch can change the bot.
+- The planning lock of the roadmap stops Claude's editing tools in every work
+  mode, not the shell or other tools (for example MCP servers) that can write:
+  there you rely on the permission questions and your rules. Claude runs as the
+  same user as the bot, so a shell command could forge the roadmap, an approval
+  or the environment. The bot checks its own approvals and marks a task that is
+  in progress without one as "started without your approval".
 - In Auto mode, instructions hidden in files or web pages may mislead Claude.
 - Messages and files pass through Telegram's servers.
 

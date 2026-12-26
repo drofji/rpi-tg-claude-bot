@@ -243,11 +243,702 @@ import uuid  # noqa: E402
 import zoneinfo  # noqa: E402
 from pathlib import Path  # noqa: E402
 
+# ---------------------------------------------------------------- Roadmap, also run as a tool
+# Everything up to the tool's exit is pure: no settings, no state, no Telegram. The project folder and
+# the file with the user's approvals are always parameters.
+
+import fcntl  # noqa: E402
+
+ROADMAP_FORMAT = 1
+ROADMAP_WAIT = 5.0    # longest wait for the file lock
+ROADMAP_OK, ROADMAP_REFUSED, ROADMAP_USAGE, ROADMAP_NOT_FOUND = 0, 1, 2, 3
+ROADMAP_UNUSABLE, ROADMAP_LOCKED, ROADMAP_FOREIGN = 4, 5, 6
+ROADMAP_OPEN = ("idea", "planning", "planned", "in_progress")
+ROADMAP_STATES = ROADMAP_OPEN + ("done", "dropped")
+PLAN_LISTS = ("acceptance", "steps", "out_of_scope", "assumptions", "open_questions")
+TITLE_LIMIT, TEXT_LIMIT, ENTRY_LIMIT, LIST_LIMIT, NAME_LIMIT = 120, 3000, 500, 20, 40
+ROADMAP_HELP = """usage: --roadmap CMD
+  list [-v VERSION] [--all]      show ID      close-check VERSION
+  add                            JSON on stdin: {"title", "text", "version"}
+  plan ID                        JSON on stdin: {"goal", "acceptance", "steps", "out_of_scope",
+                                 "assumptions", "open_questions"}
+  set ID field=value...          title, text, status=planning
+  start ID      done ID --result TEXT      move ID VERSION"""
+
+
+class RoadmapError(Exception):
+    """A refused or impossible roadmap action; code is the exit code of the tool."""
+
+    def __init__(self, message, code=ROADMAP_REFUSED):
+        super().__init__(message)
+        self.code = code
+
+
+def roadmap_path(project):
+    return Path(project) / ".claude" / "ROADMAP.json"
+
+
+def roadmap_foreign(project):
+    """Does the project have its own tracker? It wins over ROADMAP.json, even if incomplete."""
+    return any(os.path.lexists(Path(project) / ".claude" / name) for name in ("issues.json", "issues.py"))
+
+
+def roadmap_safe(path):
+    """Refuses a symlinked file or folder."""
+    folder = path.parent
+    if folder.is_symlink() or os.path.lexists(folder) and not folder.is_dir():
+        raise RoadmapError(".claude is a link or not a folder", ROADMAP_UNUSABLE)
+    if path.is_symlink():
+        raise RoadmapError(f"{path.name} is a symbolic link", ROADMAP_UNUSABLE)
+
+
+def roadmap_read_json(path):
+    """The content of a regular file as JSON, or None if there is none."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise RoadmapError(f"{path.name} is not a file", ROADMAP_UNUSABLE)
+            return json.loads(f.read().decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise RoadmapError(f"{path.name} cannot be read: {e.strerror}", ROADMAP_UNUSABLE)
+    except (ValueError, RecursionError):
+        raise RoadmapError(f"{path.name} is damaged (no valid JSON)", ROADMAP_UNUSABLE)
+
+
+def roadmap_problem(data):
+    """Why this content must not be used, or None."""
+    def whole(value):
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def texts(value):
+        return isinstance(value, list) and all(isinstance(x, str) for x in value)
+
+    if not isinstance(data, dict) or not whole(data.get("format")):
+        return "no format number"
+    if data["format"] > ROADMAP_FORMAT:
+        return "written by a newer version (format %d)" % data["format"]
+    versions, tasks = data.get("versions"), data.get("tasks")
+    if (data["format"] != ROADMAP_FORMAT or not isinstance(data.get("uid"), str) or not data["uid"]
+            or not whole(data.get("next_id")) or not isinstance(versions, list) or not isinstance(tasks, list)):
+        return "wrong types"
+    names, ids = [], []
+    for version in versions:
+        if not (isinstance(version, dict) and isinstance(version.get("name"), str)
+                and version.get("status") in ("open", "closed")
+                and (version.get("closed_at") is None or whole(version["closed_at"]))):
+            return "wrong types in a version"
+        names.append(version["name"])
+    for task in tasks:
+        plan = task.get("plan") if isinstance(task, dict) else None
+        if not (isinstance(plan, dict) and whole(task.get("id")) and whole(task.get("created"))
+                and whole(task.get("updated")) and task.get("status") in ROADMAP_STATES
+                and all(isinstance(task.get(k), str) for k in ("title", "text", "version", "result"))
+                and isinstance(plan.get("goal"), str) and all(texts(plan.get(k)) for k in PLAN_LISTS)
+                and isinstance(task.get("history"), list)
+                and all(isinstance(h, dict) and whole(h.get("at")) and isinstance(h.get("what"), str)
+                        for h in task["history"])):
+            return "wrong types in a task"
+        if task["version"] not in names:
+            return f"task {task['id']} has an unknown version"
+        ids.append(task["id"])
+    if len(set(names)) != len(names) or len(set(ids)) != len(ids) or ids and data["next_id"] <= max(ids):
+        return "duplicate versions or task numbers"
+    return None
+
+
+def roadmap_load(project):
+    """The roadmap of a project, or None if it has none yet."""
+    if roadmap_foreign(project):
+        raise RoadmapError("this project has its own tracker, use .claude/issues.py", ROADMAP_FOREIGN)
+    path = roadmap_path(project)
+    roadmap_safe(path)
+    if not os.path.lexists(path):
+        return None
+    data = roadmap_read_json(path)
+    problem = roadmap_problem(data)
+    if problem:
+        raise RoadmapError(f"ROADMAP.json: {problem}", ROADMAP_UNUSABLE)
+    return data
+
+
+def roadmap_locked(lock_path, action):
+    """Runs action() while holding the file lock."""
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except OSError as e:
+        raise RoadmapError(f"cannot lock: {e.strerror}", ROADMAP_UNUSABLE)
+    try:
+        end = time.monotonic() + ROADMAP_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > end:
+                    raise RoadmapError("the roadmap is locked by someone else, try again", ROADMAP_LOCKED)
+                time.sleep(0.05)
+        return action()
+    finally:
+        os.close(fd)
+
+
+def roadmap_store(path, data, mode):
+    """Durable atomic write through a temporary file of its own."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.stem + ".", suffix=".tmp")
+    try:
+        with open(fd, "w", encoding="utf-8") as f:
+            os.fchmod(f.fileno(), mode)
+            json.dump(data, f, indent=1, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+    folder = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def roadmap_update(project, change, create=False):
+    """Read, change(data) and write under the lock. Returns what change returned."""
+    path = roadmap_path(project)
+    if roadmap_load(project) is None and not create:    # also refuses before anything is created
+        raise RoadmapError("this project has no roadmap yet", ROADMAP_NOT_FOUND)
+
+    def run():
+        data = roadmap_load(project)
+        if data is None:
+            data = {"format": ROADMAP_FORMAT, "uid": uuid.uuid4().hex, "next_id": 1,
+                    "versions": [], "tasks": []}
+        before = json.dumps(data, sort_keys=True)
+        result = change(data)
+        if json.dumps(data, sort_keys=True) != before:
+            mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
+            roadmap_store(path, data, mode)
+        return result
+
+    try:
+        path.parent.mkdir(exist_ok=True)
+        return roadmap_locked(path.with_name("ROADMAP.lock"), run)
+    except OSError as e:
+        raise RoadmapError(f"cannot write the roadmap: {e.strerror}", ROADMAP_UNUSABLE)
+
+
+def roadmap_text(value, what, limit, empty=True, lines=False):
+    """A checked piece of text."""
+    if not isinstance(value, str):
+        raise RoadmapError(f"{what} must be text", ROADMAP_USAGE)
+    value = value.strip()
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise RoadmapError(f"{what} is not valid text", ROADMAP_USAGE)
+    if not value and not empty:
+        raise RoadmapError(f"{what} must not be empty")
+    if len(value) > limit:
+        raise RoadmapError(f"{what} is longer than {limit} characters")
+    if not lines and len(value.splitlines()) > 1:
+        raise RoadmapError(f"{what} must be one line")
+    return value
+
+
+def roadmap_clean_plan(found):
+    """A plan as given by Claude, checked and complete in its fields."""
+    if not isinstance(found, dict) or set(found) - {"goal", *PLAN_LISTS}:
+        raise RoadmapError("a plan has only: goal, " + ", ".join(PLAN_LISTS), ROADMAP_USAGE)
+    plan = {"goal": roadmap_text(found.get("goal", ""), "goal", ENTRY_LIMIT, lines=True)}
+    for name in PLAN_LISTS:
+        entries = found.get(name, [])
+        if not isinstance(entries, list):
+            raise RoadmapError(f"{name} must be a list", ROADMAP_USAGE)
+        entries = [roadmap_text(x, f"an entry of {name}", ENTRY_LIMIT, lines=True) for x in entries]
+        entries = [x for x in entries if x]
+        if len(entries) > LIST_LIMIT:
+            raise RoadmapError(f"{name} has more than {LIST_LIMIT} entries")
+        plan[name] = entries
+    return plan
+
+
+def roadmap_missing(plan):
+    """What keeps a plan from being complete."""
+    missing = [what for what, there in (("a goal", plan["goal"].strip()), ("acceptance criteria", plan["acceptance"]),
+                                        ("steps", plan["steps"])) if not there]
+    if plan["open_questions"]:
+        missing.append("answers to the open questions")
+    return missing
+
+
+def roadmap_complete(task):
+    return not roadmap_missing(task["plan"])
+
+
+def roadmap_digest(task):
+    """What an approval covers: title, text and plan."""
+    plan = {name: task["plan"][name] for name in ("goal", *PLAN_LISTS)}
+    return hashlib.sha256(json.dumps([task["title"], task["text"], plan], sort_keys=True).encode()).hexdigest()
+
+
+def roadmap_find(data, task_id):
+    for task in data["tasks"] if data else []:
+        if str(task["id"]) == str(task_id).lstrip("#"):
+            return task
+    raise RoadmapError(f"there is no task {task_id}", ROADMAP_NOT_FOUND)
+
+
+def roadmap_version(data, name):
+    return next((v for v in data["versions"] if v["name"] == name), None) if data else None
+
+
+def roadmap_current(data):
+    """The name of the version worked on now, or None."""
+    return next((v["name"] for v in data["versions"] if v["status"] == "open"), None) if data else None
+
+
+def roadmap_tasks(data, version, states=ROADMAP_OPEN):
+    return [t for t in data["tasks"] if t["version"] == version and t["status"] in states]
+
+
+def roadmap_open_digest(data, version):
+    """Changes when the open tasks of a version change, for the close confirmation."""
+    found = [[t["id"], t["status"], t["title"]] for t in roadmap_tasks(data, version)]
+    return hashlib.sha256(json.dumps(found).encode()).hexdigest()
+
+
+def roadmap_raised(name):
+    """The version name with a raised minor number, or None."""
+    m = re.fullmatch(r"(v?\d+\.)(\d+)((?:\.\d+)?)", name)
+    return f"{m[1]}{int(m[2]) + 1}{'.0' if m[3] else ''}" if m else None
+
+
+def roadmap_next_version(data, name):
+    """Where the tasks of a version go next: an open version, else a suggested new name (or None)."""
+    names = [v["name"] for v in data["versions"]]
+    start = names.index(name) if name in names else -1
+    opened = [v["name"] for v in data["versions"] if v["status"] == "open" and v["name"] != name]
+    later = [n for n in opened if names.index(n) > start]
+    if opened:
+        return (later or opened)[0]
+    found = roadmap_raised(name)
+    while found in names:
+        found = roadmap_raised(found)
+    return found
+
+
+def roadmap_ensure_version(data, name):
+    """The open version of this name, added at the end if it is new."""
+    name = roadmap_text(name, "the version name", NAME_LIMIT, empty=False)
+    if not name.isprintable() or name.startswith("-"):
+        raise RoadmapError("this version name is not possible")
+    version = roadmap_version(data, name)
+    if not version:
+        data["versions"].append({"name": name, "status": "open", "closed_at": None})
+    elif version["status"] == "closed":
+        raise RoadmapError(f"version {name} is closed")
+    return name
+
+
+def roadmap_touch(task, what=None):
+    task["updated"] = int(time.time())
+    if what:
+        task["history"] = (task["history"] + [{"at": task["updated"], "what": what}])[-LIST_LIMIT:]
+
+
+def roadmap_to(task, status, allowed):
+    """The one place where the state of a task changes."""
+    if task["status"] not in allowed:
+        raise RoadmapError(f"task {task['id']} is {task['status']}, this needs: {', '.join(allowed)}")
+    if task["status"] != status:
+        roadmap_touch(task, f"{task['status']} -> {status}")
+        task["status"] = status
+
+
+def roadmap_change(project, task_id, change):
+    """change(data, task) under the lock; returns the task."""
+    def run(data):
+        task = roadmap_find(data, task_id)
+        change(data, task)
+        return task
+    return roadmap_update(project, run)
+
+
+def roadmap_add_version(project, name):
+    def change(data):
+        if roadmap_version(data, str(name).strip()):
+            raise RoadmapError(f"version {name} already exists")
+        return roadmap_ensure_version(data, name)
+    return roadmap_update(project, change, create=True)
+
+
+def roadmap_add(project, title, text="", version=None):
+    """A new idea, by default in the current version."""
+    title = roadmap_text(title, "the title", TITLE_LIMIT, empty=False)
+    text = roadmap_text(text, "the text", TEXT_LIMIT, lines=True)
+
+    def change(data):
+        name = version if version is not None else roadmap_current(data)
+        if name is None:
+            raise RoadmapError("there is no open version, name one")
+        name = roadmap_ensure_version(data, name)
+        now = int(time.time())
+        task = {"id": data["next_id"], "title": title, "text": text, "version": name, "status": "idea",
+                "created": now, "updated": now, "result": "",
+                "plan": {"goal": "", **{k: [] for k in PLAN_LISTS}}, "history": []}
+        data["next_id"] += 1
+        data["tasks"].append(task)
+        return task
+    return roadmap_update(project, change, create=True)
+
+
+def roadmap_set(project, task_id, fields):
+    """Changes title, text or status (planning only) of a task that is not being worked on."""
+    if not fields or set(fields) - {"title", "text", "status"}:
+        raise RoadmapError("only title, text and status can be set", ROADMAP_USAGE)
+    if fields.get("status", "planning") != "planning":
+        raise RoadmapError("status can only be set to planning")
+    limits = {"title": (TITLE_LIMIT, False, False), "text": (TEXT_LIMIT, True, True)}
+    given = {k: roadmap_text(fields[k], f"the {k}", *limits[k]) for k in limits if k in fields}
+
+    def change(data, task):
+        if task["status"] not in ("idea", "planning", "planned"):
+            raise RoadmapError(f"task {task['id']} is {task['status']} and cannot be changed")
+        if any(task[k] != v for k, v in given.items()):
+            task.update(given)
+            roadmap_touch(task, "edited")
+        if "status" in fields:
+            roadmap_to(task, "planning", ("idea", "planning", "planned"))
+    return roadmap_change(project, task_id, change)
+
+
+def roadmap_planning(project, task_id):
+    return roadmap_set(project, task_id, {"status": "planning"})
+
+
+def roadmap_plan(project, task_id, found):
+    """Stores a complete plan; an incomplete one changes nothing."""
+    plan = roadmap_clean_plan(found)
+
+    def change(data, task):
+        missing = roadmap_missing(plan)
+        if missing:
+            raise RoadmapError("the plan is incomplete, it needs " + ", ".join(missing))
+        roadmap_to(task, "planned", ("idea", "planning", "planned"))
+        task["plan"] = plan
+        roadmap_touch(task)
+    return roadmap_change(project, task_id, change)
+
+
+def approvals_load(approvals):
+    """{uid: {task id: digest}}; nothing is approved without a readable file."""
+    try:
+        data = roadmap_read_json(Path(approvals)) if approvals else None
+    except RoadmapError:
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
+
+
+def roadmap_approved(data, task, approvals):
+    """Did the user approve this task exactly as it is now?"""
+    return approvals_load(approvals).get(data["uid"], {}).get(str(task["id"])) == roadmap_digest(task)
+
+
+def approvals_set(approvals, uid, task_id, digest):
+    """Writes or (digest None) removes one approval. Only for the bot."""
+    path = Path(approvals)
+
+    def run():
+        found = approvals_load(path)
+        tasks = found.setdefault(uid, {})
+        if digest is None:
+            tasks.pop(str(task_id), None)
+        else:
+            tasks[str(task_id)] = digest
+        roadmap_store(path, found, 0o600)
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        roadmap_locked(path.with_name(path.name + ".lock"), run)
+    except OSError as e:
+        raise RoadmapError(f"cannot save the approval: {e.strerror}", ROADMAP_UNUSABLE)
+
+
+def roadmap_approve(project, approvals, task_id, digest):
+    """The user's approval of the plan they saw: digest is its digest or at least 8 characters of it."""
+    def change(data, task):
+        if task["status"] != "planned" or not roadmap_complete(task):
+            raise RoadmapError(f"task {task['id']} has no plan waiting for approval")
+        full = roadmap_digest(task)
+        if len(str(digest)) < 8 or not full.startswith(str(digest)):
+            raise RoadmapError("the plan has changed in the meantime")
+        approvals_set(approvals, data["uid"], task["id"], full)
+    return roadmap_change(project, task_id, change)
+
+
+def roadmap_start(project, task_id, approvals):
+    """planned -> in_progress, only as approved. Of two calls only one succeeds."""
+    def change(data, task):
+        if task["status"] == "planned" and not (roadmap_complete(task) and roadmap_approved(data, task, approvals)):
+            raise RoadmapError(f"task {task['id']} is not approved; the user approves plans in the bot")
+        roadmap_to(task, "in_progress", ("planned",))
+    return roadmap_change(project, task_id, change)
+
+
+def roadmap_done(project, task_id, result=""):
+    result = roadmap_text(result, "the result", ENTRY_LIMIT, lines=True)
+
+    def change(data, task):
+        roadmap_to(task, "done", ("in_progress",))
+        task["result"] = result
+    return roadmap_change(project, task_id, change)
+
+
+def roadmap_pause(project, task_id):
+    return roadmap_change(project, task_id, lambda data, task: roadmap_to(task, "planned", ("in_progress",)))
+
+
+def roadmap_drop(project, task_id):
+    return roadmap_change(project, task_id, lambda data, task: roadmap_to(task, "dropped", ROADMAP_OPEN))
+
+
+def roadmap_reopen(project, task_id, approvals):
+    """done/dropped -> planned or idea; an earlier approval no longer counts."""
+    def change(data, task):
+        if task["status"] not in ("done", "dropped"):
+            raise RoadmapError(f"task {task['id']} is not done or dropped")
+        if roadmap_version(data, task["version"])["status"] == "closed":
+            name = roadmap_current(data)
+            if not name:
+                raise RoadmapError("its version is closed and no other one is open")
+            roadmap_touch(task, f"moved {task['version']} -> {name}")
+            task["version"] = name
+        approvals_set(approvals, data["uid"], task["id"], None)
+        roadmap_to(task, "planned" if roadmap_complete(task) else "idea", ("done", "dropped"))
+        task["result"] = ""
+    return roadmap_change(project, task_id, change)
+
+
+def roadmap_shift(data, task, name):
+    """Moves an open task; work on it pauses. The approval stays."""
+    if task["status"] not in ROADMAP_OPEN:
+        raise RoadmapError(f"task {task['id']} is {task['status']} and cannot be moved")
+    name = roadmap_ensure_version(data, name)
+    if name != task["version"]:
+        if task["status"] == "in_progress":
+            roadmap_to(task, "planned", ("in_progress",))
+        roadmap_touch(task, f"moved {task['version']} -> {name}")
+        task["version"] = name
+
+
+def roadmap_move(project, task_id, version):
+    return roadmap_change(project, task_id, lambda data, task: roadmap_shift(data, task, version))
+
+
+def roadmap_close(project, version, move=False, digest=None):
+    """Closes a version, for the user only. Returns (moved task numbers, their new version or None)."""
+    def change(data):
+        found = roadmap_version(data, version)
+        if not found:
+            raise RoadmapError(f"there is no version {version}", ROADMAP_NOT_FOUND)
+        if found["status"] == "closed":
+            raise RoadmapError(f"version {version} is already closed")
+        if digest is not None and (len(digest) < 8 or not roadmap_open_digest(data, version).startswith(digest)):
+            raise RoadmapError("the open tasks have changed in the meantime")
+        if roadmap_tasks(data, version, ("in_progress",)):
+            raise RoadmapError("finish or pause the tasks in progress first")
+        tasks, target = roadmap_tasks(data, version), None
+        if tasks:
+            target = roadmap_next_version(data, version) if move else None
+            if not target:
+                raise RoadmapError(f"version {version} still has {len(tasks)} open tasks")
+            for task in tasks:
+                roadmap_shift(data, task, target)
+        found["status"], found["closed_at"] = "closed", int(time.time())
+        return [t["id"] for t in tasks], target
+    return roadmap_update(project, change)
+
+
+def foreign_load(project):
+    """A project's own tracker, read only, in the terms of the roadmap."""
+    folder = Path(project) / ".claude"
+    for name in ("issues.json", "issues.py"):
+        roadmap_safe(folder / name)
+        if not (folder / name).is_file():
+            raise RoadmapError(f"its tracker is incomplete: {name} is missing", ROADMAP_UNUSABLE)
+    data = roadmap_read_json(folder / "issues.json")
+    if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
+        raise RoadmapError("issues.json has no list of issues", ROADMAP_UNUSABLE)
+    states = {"open": "idea", "in_progress": "in_progress", "done": "done", "wontfix": "dropped"}
+    tasks = []
+    for issue in data["issues"]:
+        if not isinstance(issue, dict):
+            continue
+        field = {k: str(issue.get(k) or "") for k in ("title", "milestone", "status", "priority", "type", "area",
+                                                        "summary", "wish", "note", "fixed_in")}
+        number_ = issue.get("id")
+        tasks.append({"id": number_ if isinstance(number_, int) else 0, "title": field["title"],
+                      "text": "\n".join(x for x in (field["summary"], field["wish"]) if x),
+                      "version": field["milestone"], "status": states.get(field["status"], "idea"),
+                      "result": field["fixed_in"], **{k: field[k] for k in ("priority", "type", "area", "note")}})
+    tasks.sort(key=lambda t: (t["priority"] or "~", t["id"]))
+    names = sorted({t["version"] for t in tasks}, key=lambda n: ([int(x) for x in re.findall(r"\d+", n)], n))
+    versions = [{"name": n, "status": "open" if any(t["version"] == n and t["status"] in ROADMAP_OPEN
+                                                    for t in tasks) else "closed"} for n in names]
+    checklist = data.get("checklist_1_0")
+    checklist = ([sum(bool(isinstance(c, dict) and c.get("done")) for c in checklist), len(checklist)]
+                 if isinstance(checklist, list) else None)
+    return {"versions": versions, "tasks": tasks, "checklist": checklist}
+
+
+def foreign_release_check(project, version, env):
+    """(exit code, output unchanged) of the tracker's release check. Exit 0 does not mean ready."""
+    script = Path(project) / ".claude" / "issues.py"
+    roadmap_safe(script)
+    if not script.is_file() or str(version).startswith("-"):
+        raise RoadmapError("no release check possible", ROADMAP_UNUSABLE)
+    try:
+        done = subprocess.run([sys.executable, "-I", "-B", ".claude/issues.py", "release-check", str(version)],
+                              cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RoadmapError(f"the release check failed: {type(e).__name__}", ROADMAP_UNUSABLE)
+    return done.returncode, done.stdout.decode("utf-8", "replace")
+
+
+def roadmap_command():
+    """How Claude calls the tool. abspath, not realpath: it stays valid after an update."""
+    return f"/usr/bin/python3 -I {shlex.quote(os.path.abspath(__file__))} --roadmap"
+
+
+def roadmap_folder(environ):
+    """ROADMAP_DIR, else the nearest folder upwards with .git or .claude."""
+    if environ.get("ROADMAP_DIR"):
+        folder = Path(environ["ROADMAP_DIR"])
+        if folder.is_dir():
+            return folder
+    else:
+        here = Path.cwd()
+        for folder in (here, *here.parents):
+            # ~/.claude belongs to the user, it does not make the home folder a project.
+            if (folder / ".git").exists() or (folder / ".claude").is_dir() and folder != Path.home():
+                return folder
+    raise RoadmapError("no project folder found", ROADMAP_NOT_FOUND)
+
+
+def roadmap_line(task):
+    return f"#{task['id']} [{task['status']}] {task['version']} {task['title']}"
+
+
+def roadmap_stdin():
+    try:
+        found = json.loads(sys.stdin.buffer.read(100_000).decode("utf-8"))
+    except (ValueError, RecursionError):
+        found = None
+    if not isinstance(found, dict):
+        raise RoadmapError("expected a JSON object on stdin", ROADMAP_USAGE)
+    return found
+
+
+def roadmap_run(args, environ):
+    """One command of the tool; returns the exit code."""
+    command, rest = (args[0], args[1:]) if args else ("", [])
+    fits = {"list": lambda n: n <= 3, "show": lambda n: n == 1, "close-check": lambda n: n == 1,
+            "add": lambda n: n == 0, "plan": lambda n: n == 1, "set": lambda n: n >= 2, "start": lambda n: n == 1,
+            "done": lambda n: n == 3 and rest[1] == "--result", "move": lambda n: n == 2, "close": lambda n: True}
+    if command not in fits or not fits[command](len(rest)):
+        raise RoadmapError(ROADMAP_HELP, ROADMAP_USAGE)
+    if command == "close":
+        raise RoadmapError("closing a version: only the user, in the bot")
+    version, everything, options = None, False, list(rest) if command == "list" else []
+    while options:
+        option = options.pop(0)
+        if option == "--all":
+            everything = True
+        elif option == "-v" and options:
+            version = options.pop(0)
+        else:
+            raise RoadmapError(ROADMAP_HELP, ROADMAP_USAGE)
+    project = roadmap_folder(environ)
+    approvals = environ.get("ROADMAP_APPROVALS") or None
+    data = roadmap_load(project)    # also refuses a foreign tracker and an unusable file
+    if command == "list":
+        if version is not None and not roadmap_version(data, version):
+            raise RoadmapError(f"there is no version {version}", ROADMAP_NOT_FOUND)
+        for found in data["versions"] if data else []:
+            if found["name"] == version or version is None and (everything or found["status"] == "open"):
+                print(f"Version {found['name']} ({found['status']})")
+                for task in roadmap_tasks(data, found["name"], ROADMAP_STATES if everything else ROADMAP_OPEN):
+                    print(" ", roadmap_line(task))
+        if not data or not data["versions"]:
+            print("No roadmap yet.")
+    elif command == "show":
+        task = roadmap_find(data, rest[0])
+        print(roadmap_line(task))
+        approved = roadmap_approved(data, task, approvals)
+        print(json.dumps({**{k: task[k] for k in ("text", "plan", "result", "history")}, "approved": approved},
+                         indent=1, ensure_ascii=False))
+    elif command == "close-check":
+        if not roadmap_version(data, rest[0]):
+            raise RoadmapError(f"there is no version {rest[0]}", ROADMAP_NOT_FOUND)
+        tasks = roadmap_tasks(data, rest[0])
+        for task in tasks:
+            print(roadmap_line(task))
+        print(f"{len(tasks)} open task(s).")
+        return ROADMAP_REFUSED if tasks else ROADMAP_OK
+    else:
+        if command == "add":
+            given = roadmap_stdin()
+            if set(given) - {"title", "text", "version"}:
+                raise RoadmapError("a task has only: title, text, version", ROADMAP_USAGE)
+            task = roadmap_add(project, given.get("title"), given.get("text", ""), given.get("version"))
+        elif command == "plan":
+            roadmap_find(data, rest[0])
+            task = roadmap_plan(project, rest[0], roadmap_stdin())
+        elif command == "set":
+            if any("=" not in pair for pair in rest[1:]):
+                raise RoadmapError(ROADMAP_HELP, ROADMAP_USAGE)
+            task = roadmap_set(project, rest[0], dict(pair.split("=", 1) for pair in rest[1:]))
+        elif command == "start":
+            roadmap_find(data, rest[0])
+            task = roadmap_start(project, rest[0], approvals)
+        elif command == "done":
+            roadmap_find(data, rest[0])
+            if not rest[2].strip():
+                raise RoadmapError("say what the result is", ROADMAP_USAGE)
+            task = roadmap_done(project, rest[0], rest[2])
+        else:
+            roadmap_find(data, rest[0])
+            task = roadmap_move(project, rest[0], rest[1])
+        print(roadmap_line(task))
+    return ROADMAP_OK
+
+
+def roadmap_main(args):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    try:
+        return roadmap_run(args, os.environ)
+    except RoadmapError as e:
+        print(e, file=sys.stderr)
+        return e.code
+    except OSError as e:
+        print(f"cannot access the roadmap: {e.strerror}", file=sys.stderr)
+        return ROADMAP_UNUSABLE
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--roadmap"]:
+    sys.exit(roadmap_main(sys.argv[2:]))
+
 # realpath: the running release must not change when the "current" symlink moves.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -264,6 +955,7 @@ STATE_DIR = Path(os.environ.get("STATE_DIRECTORY") or HOME / ".claudebot")
 STATE_FILE = STATE_DIR / "state.json"
 BACKUP_FILE = STATE_DIR / "state.json.bak"
 OUTBOX_FILE = STATE_DIR / "outbox.json"
+APPROVALS_FILE = STATE_DIR / "roadmap.json"    # the plans the user approved
 TRANSCRIPTS = HOME / ".claude" / "projects"
 CLAUDE = os.environ.get("CLAUDE_BIN") or "claude"
 API = os.environ.get("TELEGRAM_API") or "https://api.telegram.org"
@@ -311,6 +1003,7 @@ COMMANDS = {
     "settings": "Settings",
     "style": "Choose the prompt style",
     "usage": "Usage limits",
+    "roadmap": "Roadmap of the active project",
     "help": "Short guide",
 }
 MAIN_KEYS = (("💬 Sessions", "📁 Projects", "➕ New"),
@@ -485,6 +1178,9 @@ GIT_SENTENCES = {
 }
 RULES_BLOCK = re.compile(r'\n*<git-rules>\n.*?\n</git-rules>\s*$', re.S)
 WORK_BLOCK = re.compile(r'\n*<work-rules>\n.*?\n</work-rules>\s*$', re.S)
+ROADMAP_RULES_BLOCK = re.compile(r'\n*<roadmap-rules>\n.*?\n</roadmap-rules>\s*$', re.S)
+ROADMAP_TASK_BLOCK = re.compile(r'\n*<roadmap-task>\n.*?\n</roadmap-task>\s*$', re.S)
+GATED_TOOLS = ("Edit", "Write", "NotebookEdit", "ExitPlanMode")    # denied while a task is planned
 HELP = """**How it works**
 Just write: your message goes to Claude in the current session.
 The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings them back.
@@ -492,14 +1188,14 @@ The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings t
 ➕ New: fresh session. 🎛 Settings: model, subagents, habits, Git, permissions.
 🔐 Claude asks for permission and shows questions with buttons.
 ⛔ Stop: end the running task. ⋯ More: send later, clone, updates, status.
+🗺 Roadmap (/roadmap): tasks by version; Claude plans them, you approve, then it works.
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.8.0**
-📱 Screens and answers are built from short tiles that fit a phone.
-📂 Long answers show their start; tap the rest to open it. Settings → Chat & sessions → Long answers.
-✂️ Tables and lists from Claude are shown as readable lines.
-🎯 Claude is asked to answer on one screen."""
+WHATS_NEW = """**What's new in 0.9.0**
+🗺 Roadmap per project: versions and tasks, under 📁 Projects or /roadmap.
+📝 Plan a task with Claude; it cannot edit files until you approve the plan.
+✅ Approve and start from the plan message; close a version when it is done."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1437,8 +2133,21 @@ def effective_rules(project):
         + [(r, True) for r in config["rules"]]
 
 
-def compile_rules(project):
-    """The --settings for a run, or None if there is nothing to enforce."""
+def roadmap_settings(project, binding):
+    """(allow, deny, hook rules) the roadmap adds to a run; all empty without roadmap and task."""
+    path = PROJECTS / project if project else None
+    if not path or not binding and (roadmap_foreign(path) or not os.path.lexists(roadmap_path(path))):
+        return [], [], []
+    deny_ = [f"Edit(//{str(f).lstrip('/')})" for f in (roadmap_path(path), STATE_DIR / "**")]
+    allow = [f"Bash({roadmap_command()} *)"]
+    if not binding or binding["phase"] != "plan":
+        return allow, deny_, []
+    # Deny rules and the hook hold in every permission mode.
+    return allow, deny_ + list(GATED_TOOLS), [{"pattern": t, "action": "deny", "hours": None} for t in GATED_TOOLS]
+
+
+def compile_rules(project, binding=None):
+    """The --settings for a run, or None if there is nothing to enforce. binding: the task of the session."""
     repository = git_rules(project)    # runs git: before taking the lock
     with lock:
         rules = [dict(r) for r, _ in effective_rules(project)]
@@ -1456,6 +2165,13 @@ def compile_rules(project):
             item = {"pattern": pattern, "action": action, "hours": hours}
             if item not in hook:
                 hook.append(item)
+    allow, denied, gate = roadmap_settings(project, binding)
+    for action, patterns in (("allow", allow), ("deny", denied)):
+        for pattern in patterns:
+            if pattern not in permissions.setdefault(action, []):
+                permissions[action].append(pattern)
+    permissions = {k: v for k, v in permissions.items() if v}
+    hook += [item for item in gate if item not in hook]
     settings = {"permissions": permissions} if permissions else {}
     if hook or agents:
         tools = {r["pattern"].partition("(")[0] for r in hook} | ({"Agent"} if agents else set())
@@ -1596,7 +2312,8 @@ def installing():
 # ---------------------------------------------------------------- Prompt styles
 
 def visible(prompt):
-    """A prompt as the user wrote it, without the style, Git and work blocks."""
+    """A prompt as the user wrote it, without the style, Git, work and roadmap blocks."""
+    prompt = ROADMAP_RULES_BLOCK.sub("", ROADMAP_TASK_BLOCK.sub("", prompt))
     return BLOCK.sub("", RULES_BLOCK.sub("", WORK_BLOCK.sub("", prompt)))
 
 
@@ -1945,6 +2662,8 @@ def open_request(sid, channel, progress, event):
     if not isinstance(given, dict):
         return channel.answer(ident, deny("The request could not be shown."))
     project = state["sessions"][sid]["project"]
+    if tool in GATED_TOOLS and (task_binding(sid) or {}).get("phase") == "plan":
+        return channel.answer(ident, deny("Edits are locked while this task is being planned."))
     kind, patterns, rules = "permission", [], []
     if tool == "AskUserQuestion":
         kind = "question"
@@ -2786,6 +3505,10 @@ def worker(sid, prompt):
                 log("send failed:", repr(e2))
         if closing:
             return
+        try:
+            offer_plans(sid)
+        except Exception as e:
+            log("roadmap offer failed:", repr(e))
         with lock:
             stopped.discard(sid)    # a stop never reaches messages sent after it
             stop_notes.pop(sid, None)
@@ -2889,17 +3612,19 @@ def follow(sid, prompt, s, progress):
     progress.note = "Claude is working …"
 
     project = s["project"]
+    binding = task_binding(sid)    # read for every run: queued and typed prompts stay gated
+    planning = bool(binding) and binding["phase"] == "plan"
     args = [CLAUDE, "-p", "--output-format", "stream-json", "--verbose",
-            "--permission-mode", effective(project, "mode"),
+            "--permission-mode", "default" if planning else effective(project, "mode"),
             "--input-format", "stream-json", "--permission-prompt-tool", "stdio",
             "--resume" if transcript(sid) else "--session-id", sid]
     for name in ("model", "effort"):
         args += [f"--{name}", effective(project, name)]
-    settings = compile_rules(project)
+    settings = compile_rules(project, binding)
     if settings:
         args += ["--settings", json.dumps(settings)]
     # Git and work rules are part of a message, and only sent when this session has not got them yet.
-    block = "" if prompt.startswith("/") else git_text(project) + work_text(project)
+    block = "" if prompt.startswith("/") else git_text(project) + work_text(project) + roadmap_blocks(project, binding)
     digest = hashlib.sha1(block.encode()).hexdigest()[:12] if block else None
     if not block or s.get("rules") == digest:
         block = digest = None
@@ -2907,7 +3632,10 @@ def follow(sid, prompt, s, progress):
     with lock:
         proc = None
         if sid not in stopped:
-            proc = subprocess.Popen(args, cwd=PROJECTS / s["project"], env=child_env(),
+            env = child_env()
+            if not roadmap_foreign(PROJECTS / project):
+                env.update(ROADMAP_DIR=str(PROJECTS / project), ROADMAP_APPROVALS=str(APPROVALS_FILE))
+            proc = subprocess.Popen(args, cwd=PROJECTS / s["project"], env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, start_new_session=True)
             running[sid] = proc
@@ -3574,7 +4302,7 @@ def project_level(project, note="", extra=()):
         rows.append([(f"📋 All {len(items)} sessions", f"pp:{scope}:0")])
     rows.append([("➕ New here", f"np:{scope}"), ("🌿 Git", f"gg:{scope}"), ("📄 .gitignore", f"gi:{scope}")])
     found = len(tips(project))
-    rows.append([("⚙️ Project settings", f"lv:psettings:{scope}")]
+    rows.append([("⚙️ Project settings", f"lv:psettings:{scope}"), ("🗺 Roadmap", f"rm:{scope}")]
                 + ([(f"💡 Tips ({found})", f"tp:{scope}")] if found else []))
     rows += [list(row) for row in extra]
     rows += fixed((("⬅️ Projects", "🏠 Main menu"),))
@@ -3606,7 +4334,10 @@ def session_level(sid, text):
     rows.append([("🗑 Delete", None), ("➕ New here", f"np:{key(project)}"), ("⛔ Stop", None)])
     if cut:
         rows.append([("▶️ Continue", f"cont:{sid}")])
-    rows += fixed((("⬅️ Sessions", "🏠 Main menu"),))
+    binding = task_binding(sid)
+    if binding and binding["phase"] == "plan":
+        rows.append([("🔓 End planning", f"rmq:{key(project)}:{binding['id']}")])
+    rows.append([("⬅️ Sessions", None), ("🗺 Roadmap", f"rm:{key(project)}"), ("🏠 Main menu", None)])
     return open_level(f"session:{sid}", text, rows)
 
 
@@ -3643,7 +4374,7 @@ def gone(name, arg):
         pid = rest if name == "np" else first
         if pid and pid not in state["waiting"]:
             return "Already sent or cancelled."
-    if name in ("np", "gg", "gi", "tp", "pp", "sg", "sr") and first != "-" and not find_project(first):
+    if name in ("np", "gg", "gi", "tp", "pp", "sg", "sr", "rm") and first != "-" and not find_project(first):
         return "This project no longer exists."
     if name == "use" and arg not in state["sessions"]:
         return "This session no longer exists."
@@ -4466,6 +5197,9 @@ def session_status(sid, last):
         out = [f"💤 Idle, last used {when(last).replace('today ', '')}"]
     if queued:
         out.append(f"📨 {queued} queued")
+    binding = task_binding(sid)
+    if binding and binding["phase"] == "plan":
+        out.append(f"📝 Planning #{binding['id']}, edits locked")
     return "\n".join(out)
 
 
@@ -4572,7 +5306,8 @@ def show_project(project, page=0, note="", extra=()):
     shown, nav, count = paginate(items, page, f"pp:{key(project)}")
     rows = [session_row(sid, s) for sid, s in shown] + nav
     rows.append([("➕ New session here", f"np:{key(project)}")])
-    rows.append([("🌿 Git", f"gg:{key(project)}"), ("⚙️ Project settings", f"sg:{key(project)}")])
+    rows.append([("🌿 Git", f"gg:{key(project)}"), ("⚙️ Project settings", f"sg:{key(project)}"),
+                 ("🗺 Roadmap", f"rm:{key(project)}")])
     found = len(tips(project))
     if found:
         rows.append([(f"💡 {found} tip{'' if found == 1 else 's'}", f"tp:{key(project)}")])
@@ -5785,6 +6520,711 @@ def project_action(name, arg):
 INPUT_HANDLERS.update(project=input_project, clone=input_clone, commit=input_commit, remote=input_remote)
 
 
+# ---------------------------------------------------------------- Roadmap screens
+# Looking changes nothing. A project with its own tracker is only read.
+
+ROADMAP_MARKS = {"idea": "💡", "planning": "📝", "planned": "📋", "in_progress": "⏳", "done": "✅", "dropped": "✖"}
+ROADMAP_WORDS = {"idea": "idea", "planning": "being planned", "planned": "planned",
+                 "in_progress": "in progress", "done": "done", "dropped": "dropped"}
+ROADMAP_WRITES = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq")
+ROADMAP_ACTIONS = ("rm", "rml", "rmt", "rmr", "rmw", *ROADMAP_WRITES)
+PLAN_TITLES = {"acceptance": "Done when", "steps": "Steps", "out_of_scope": "Not part of it",
+               "assumptions": "Assumptions", "open_questions": "Open questions"}
+DISCUSS = "follow this project's CLAUDE.md, use its issues.py, clarify first; no bump, tag or release"
+LONG_PART = 600    # longer task text is folded
+OWN_TRACKER = "This project has its own tracker; the bot only reads it."
+
+
+def version_ref(position, name):
+    """A version in callback data: its place and a short hash of its name."""
+    return f"{position}.{hashlib.sha1(name.encode()).hexdigest()[:6]}"
+
+
+def version_named(names, ref):
+    found = ref.partition(".")[2]
+    return next((n for n in names if version_ref(0, n).partition(".")[2] == found), None)
+
+
+def version_label(name):
+    return name or "no version"
+
+
+def plain_line(value):
+    """Task text must not turn into a hidden link."""
+    return str(value).replace(FOLD, "").replace("](", "] (")
+
+
+def part_lines(project, heading, lines_):
+    """One titled quote of a task, folded if it is long."""
+    lines_ = [plain_line(x) for x in lines_]
+    long_ = sum(map(len, lines_)) > LONG_PART and effective(project, "fold") == "folded"
+    return "\n".join([f"**{heading}**", *quote_lines(lines_, FOLD if long_ else "> ")])
+
+
+def roadmap_tile(project, *lines_, title_="🗺 Roadmap"):
+    return tile(f"**{title_}** · {bare(project)}", *lines_)
+
+
+def roadmap_warning(project, data):
+    """(text, rows) while Git would see the roadmap."""
+    if data is None or not is_repo(project) or run_git(project, "check-ignore", "-q", ".claude/ROADMAP.json")[0] != 1:
+        return "", []
+    return ("\n⚠️ Git does not ignore .claude/ROADMAP.json, so it can get committed.",
+            [[("📄 Fix in .gitignore", f"gi:{key(project)}")]])
+
+
+def roadmap_plan_buttons(project, data, task, saved=False):
+    """Rows for planning, approving and starting a task; saved: right after adding it."""
+    ident = f"{key(project)}:{task['id']}"
+    status, rows = task["status"], []
+    if saved:
+        return [[("📝 Plan now", f"rmp:{ident}")]]
+    if status == "planned" and roadmap_complete(task):
+        shown = f"{ident}:{roadmap_digest(task)[:8]}"
+        if roadmap_approved(data, task, APPROVALS_FILE):
+            rows.append([("▶️ Start", f"rms:{shown}")])
+        else:
+            rows.append([("✅ Approve and start", f"rmu:{shown}")])
+            rows.append([("✅ Approve only", f"rmy:{shown}")])
+        rows.append([("✏️ Change plan", f"rme:{ident}")])
+    elif status in ("idea", "planning", "planned"):
+        rows.append([("📝 Plan now", f"rmp:{ident}")])
+    if planning_sessions(project, task["id"]):
+        rows.append([("🔓 End planning", f"rmq:{ident}")])
+    return rows
+
+
+def roadmap_show(project, page=0, note=""):
+    scope, path = key(project), PROJECTS / project
+    foreign = roadmap_foreign(path)
+    data = foreign_load(path) if foreign else roadmap_load(path)
+    versions = data["versions"] if data else []
+    opened = [(i, v) for i, v in enumerate(versions) if v["status"] == "open"]
+    closed = [(i, v) for i, v in enumerate(versions) if v["status"] != "open"][::-1]
+    lines_ = []
+    if foreign:
+        lines_.append("Its own tracker, shown read-only.")
+        if data["checklist"]:
+            lines_.append(fact("1.0 checklist", "%d of %d done" % tuple(data["checklist"])))
+    elif not data:
+        lines_.append("No roadmap yet. Add a task to start one.")
+    for n, (_, v) in enumerate(opened[:PAGE]):
+        count = len(roadmap_tasks(data, v["name"]))
+        word = {0: "Current", 1: "Next"}.get(n, "Later")
+        lines_.append(fact(word, f"{bare(version_label(v['name']))} · {count} open"))
+    if closed:
+        lines_.append(fact("Closed", len(closed)))
+    shown, nav, _ = paginate(opened + closed, page, f"rm:{scope}", ("‹ Back", "More ›"))
+    rows = []
+    for i, v in shown:
+        count = len(roadmap_tasks(data, v["name"]))
+        state_ = f"{count} open" if v["status"] == "open" else "closed"
+        rows.append([(f"{version_label(v['name'])} ({state_})", f"rml:{scope}:{version_ref(i, v['name'])}:0")])
+    rows += nav
+    warning, fix = ("", []) if foreign else roadmap_warning(project, data)
+    if not foreign:
+        rows.append([("➕ Add", f"rma:{scope}"), ("🆕 New version", f"rmn:{scope}")])
+    rows += fix + [[("⬅️ Project", f"pp:{scope}:0")]]
+    show((f"{note}\n\n" if note else "") + roadmap_tile(project, *lines_) + warning, rows, name="page")
+
+
+def roadmap_task_row(scope, task):
+    return [(f"{ROADMAP_MARKS[task['status']]} #{task['id']} {task['title']}", f"rmt:{scope}:{task['id']}")]
+
+
+def roadmap_list(project, ref, page=0, note=""):
+    scope, path = key(project), PROJECTS / project
+    foreign = roadmap_foreign(path)
+    data = foreign_load(path) if foreign else roadmap_load(path)
+    names = [v["name"] for v in data["versions"]] if data else []
+    name = version_named(names, ref)
+    if name is None:
+        return roadmap_show(project, note="That version no longer exists.")
+    version = data["versions"][names.index(name)]
+    ref = version_ref(names.index(name), name)
+    tasks = sorted(roadmap_tasks(data, name, ROADMAP_STATES), key=lambda t: t["status"] not in ROADMAP_OPEN)
+    shown, nav, count = paginate(tasks, page, f"rml:{scope}:{ref}", ("‹ Back", "More ›"))
+    head = [fact("Version", f"{bare(version_label(name))} · {version['status']}"),
+            fact("Tasks", f"{sum(t['status'] in ROADMAP_OPEN for t in tasks)} open of {len(tasks)}{count}")]
+    head += [f"{ROADMAP_MARKS[t['status']]} #{t['id']} {plain_line(t['title'])}"
+             + (" ⚠️ started without your approval" if not foreign and unapproved(data, t) else "") for t in shown]
+    rows = [roadmap_task_row(scope, t) for t in shown] + nav
+    warning, fix = ("", []) if foreign else roadmap_warning(project, data)
+    if foreign:
+        if name:
+            rows.append([("🔍 Release check", f"rmr:{scope}:{ref}")])
+    elif version["status"] == "open":
+        rows.append([("➕ Add", f"rma:{scope}:{ref}"), (f"🔒 Close {name}", f"rmc:{scope}:{ref}")])
+    rows += fix + [[("⬅️ Roadmap", f"rm:{scope}")]]
+    show((f"{note}\n\n" if note else "") + roadmap_tile(project, *head) + warning, rows, name="page")
+
+
+def roadmap_page(project, task_id, note=""):
+    """One task with everything known about it."""
+    scope, path = key(project), PROJECTS / project
+    foreign = roadmap_foreign(path)
+    data = foreign_load(path) if foreign else roadmap_load(path)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task:
+        return roadmap_show(project, note="That task no longer exists.")
+    status = task["status"]
+    names = [v["name"] for v in data["versions"]]
+    facts = [fact("Status", ROADMAP_WORDS[status]), fact("Version", bare(version_label(task["version"])))]
+    if foreign:
+        facts += [fact(label_, plain_line(task[k])) for k, label_ in
+                  (("priority", "Priority"), ("type", "Type"), ("area", "Area")) if task[k]]
+    elif status == "planned" and roadmap_approved(data, task, APPROVALS_FILE):
+        facts.append(fact("Approved", "yes"))
+    elif unapproved(data, task):
+        facts.append("⚠️ Started without your approval")
+    out = [tile(f"{ROADMAP_MARKS[status]} **#{task['id']} {bare(plain_line(task['title']))}**", *facts)]
+    if task["text"]:
+        out.append(part_lines(project, "Description", [task["text"]]))
+    if foreign and task["note"]:
+        out.append(part_lines(project, "Note", [task["note"]]))
+    plan = task.get("plan")
+    if plan and plan["goal"]:
+        out.append(part_lines(project, "Goal", [plan["goal"]]))
+    for part, heading in PLAN_TITLES.items():
+        if plan and plan[part]:
+            out.append(part_lines(project, heading, [f"• {x}" for x in plan[part]]))
+    if task["result"]:
+        out.append(part_lines(project, "Fixed in" if foreign else "Result", [task["result"]]))
+    ident = f"{scope}:{task['id']}"
+    rows, warning = [], ""
+    if foreign:
+        rows.append([("💬 Discuss with Claude", f"rmw:{ident}")])
+    else:
+        rows += roadmap_plan_buttons(project, data, task)
+        if status == "in_progress":
+            rows.append([("✔️ Mark done", f"rmx:{ident}"), ("⏸ Pause", f"rmh:{ident}")])
+        if status in ROADMAP_OPEN:
+            rows.append([("🔀 Move", f"rmv:{ident}"), ("✖ Drop", f"rmd:{ident}")])
+        else:
+            rows.append([("↩️ Reopen", f"rmo:{ident}")])
+        warning, fix = roadmap_warning(project, data)
+        rows += fix
+    ref = version_ref(names.index(task["version"]), task["version"])
+    rows.append([(f"⬅️ {version_label(task['version'])}", f"rml:{scope}:{ref}:0"), ("🗺 Roadmap", f"rm:{scope}")])
+    if note:
+        out.insert(0, note)
+    show("\n\n".join(out) + warning, [[b for b in row if len(b[1].encode()) <= 64] for row in rows], name="page")
+
+
+def roadmap_targets(data, task):
+    """Versions a task can move to: the other open ones and new names to suggest."""
+    names = [v["name"] for v in data["versions"]]
+    found = [v["name"] for v in data["versions"] if v["status"] == "open" and v["name"] != task["version"]]
+    raised = roadmap_raised(names[-1])
+    while raised in names:
+        raised = roadmap_raised(raised)
+    for name in (roadmap_next_version(data, task["version"]), raised):
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
+def roadmap_choose(project, task_id, page=0):
+    scope = key(project)
+    data = roadmap_load(PROJECTS / project)
+    task = roadmap_find(data, task_id)
+    names = [v["name"] for v in data["versions"]]
+    shown, nav, count = paginate(roadmap_targets(data, task), page, f"rmv:{scope}:{task['id']}",
+                                 ("‹ Back", "More ›"))
+    rows = [[(name if name in names else f"➕ New {name}",
+              f"rmm:{scope}:{task['id']}:{version_ref(names.index(name) if name in names else len(names), name)}")]
+            for name in shown]
+    rows += nav + [[("⬅️ Task", f"rmt:{scope}:{task['id']}")]]
+    show(roadmap_tile(project, fact("Task", f"#{task['id']} {plain_line(task['title'])}"),
+                      fact("Now in", bare(task["version"])), f"Move it to which version?{count}"), rows, name="page")
+
+
+def roadmap_close_page(project, ref, page=0, note="", post=False):
+    """The warning before a version is closed. post: a message of its own, not the menu."""
+    scope = key(project)
+    data = roadmap_load(PROJECTS / project)
+    names = [v["name"] for v in data["versions"]] if data else []
+    name = version_named(names, ref)
+    if name is None or roadmap_version(data, name)["status"] == "closed":
+        return roadmap_show(project, note=note or "That version is not open.")
+    ref = version_ref(names.index(name), name)
+    tasks = roadmap_tasks(data, name)
+    busy_ = [t for t in tasks if t["status"] == "in_progress"]
+    shown, nav, count = paginate(tasks, page, f"rmc:{scope}:{ref}", ("‹ Back", "More ›"))
+    lines_ = [fact("Version", bare(name)), fact("Still open", f"{len(tasks) or 'nothing'}{count}")]
+    lines_ += [f"{ROADMAP_MARKS[t['status']]} #{t['id']} {plain_line(t['title'])}" for t in shown]
+    text = [roadmap_tile(project, *lines_, title_="🔒 Close version")]
+    rows = [roadmap_task_row(scope, t) for t in shown] + nav
+    add = ("➕ Add", f"rma:{scope}:{ref}")
+    digest = roadmap_open_digest(data, name)[:8]
+    if busy_:
+        text.append("⚠️ Finish or pause the tasks in progress first.")
+        rows.append([add])
+    elif tasks:
+        target = roadmap_next_version(data, name)
+        text.append("⚠️ Closing now would leave these behind. Add something else?")
+        rows.append([add])
+        if target:
+            rows.append([(f"➡️ Move {len(tasks)} to {target} and close", f"rmcm:{scope}:{ref}:{digest}")])
+        else:
+            text.append("Move them to another version first.")
+    else:
+        text.append("Add something else?")
+        rows.append([add, (f"🔒 Close {name}", f"rmcy:{scope}:{ref}:{digest}")])
+    text.append("Closing makes no tag, release or version bump.")
+    rows.append([("⬅️ Roadmap", f"rm:{scope}")])
+    found = "\n\n".join(([note] if note else []) + text)
+    if post:
+        send(found, rows)
+    else:
+        show(found, rows, name="page")
+
+
+def roadmap_close_now(project, ref, digest, move):
+    data = roadmap_load(PROJECTS / project)
+    name = version_named([v["name"] for v in data["versions"]] if data else [], ref)
+    if name is None:
+        return roadmap_show(project, note="That version no longer exists.")
+    try:
+        moved, target = roadmap_close(PROJECTS / project, name, move, digest)
+    except RoadmapError as e:
+        return roadmap_close_page(project, ref, note=f"⚠️ {e}.")
+    note = f"🔒 Version {bare(name)} is closed."
+    if moved:
+        note += f" {plural(len(moved), 'task')} moved to {bare(target)}."
+    roadmap_show(project, note=note)
+
+
+def roadmap_ask_task(project, name=None):
+    scope = key(project)
+    ask_input("rmtask", cancel=f"rm:{scope}", scope=scope, version=name)
+
+
+def roadmap_ask_version(project, then=None):
+    scope = key(project)
+    ask_input("rmversion", cancel=f"rm:{scope}", scope=scope, then=then)
+
+
+def roadmap_adding(project, ref):
+    data = roadmap_load(PROJECTS / project)
+    name = version_named([v["name"] for v in data["versions"]] if data else [], ref)
+    if name and roadmap_version(data, name)["status"] != "open":
+        name = None
+    if name or roadmap_current(data):
+        roadmap_ask_task(project, name)
+    else:
+        roadmap_ask_version(project, "add")
+
+
+def roadmap_saved(project, task):
+    """After adding: take it into work now?"""
+    scope, data = key(project), roadmap_load(PROJECTS / project)
+    ident = f"{scope}:{task['id']}"
+    rows = roadmap_plan_buttons(project, data, task, saved=True)
+    row = [(f"📌 Keep in {task['version']}", f"rmt:{ident}")]
+    target = roadmap_next_version(data, task["version"])
+    if target:
+        names = [v["name"] for v in data["versions"]]
+        position = names.index(target) if target in names else len(names)
+        row.append((f"➡️ Move to {target}", f"rmm:{ident}:{version_ref(position, target)}"))
+    warning, fix = roadmap_warning(project, data)
+    show(roadmap_tile(project, f"✅ Saved as #{task['id']}: {plain_line(task['title'])}",
+                      fact("Version", bare(task["version"])), "Take it into work?") + warning,
+         rows + [row] + fix, name="page")
+
+
+def input_task(pending, text):
+    found, project = resolve_scope(pending["scope"])
+    if not found or not project:
+        notice("This project no longer exists.", failed=True)
+        return True
+    heading, _, body = text.partition("\n")
+    try:
+        if roadmap_foreign(PROJECTS / project):
+            notice(OWN_TRACKER, failed=True)
+            return True
+        task = roadmap_add(PROJECTS / project, heading, body, pending.get("version"))
+    except RoadmapError as e:
+        ask_input("rmtask", f"⚠️ {e}. ", pending["cancel"], scope=pending["scope"], version=pending.get("version"))
+        return True
+    roadmap_saved(project, task)
+    return True
+
+
+def input_version(pending, text):
+    found, project = resolve_scope(pending["scope"])
+    if not found or not project:
+        notice("This project no longer exists.", failed=True)
+        return True
+    try:
+        if roadmap_foreign(PROJECTS / project):
+            notice(OWN_TRACKER, failed=True)
+            return True
+        name = roadmap_add_version(PROJECTS / project, text)
+        if pending.get("then") == "add":
+            roadmap_ask_task(project, name)
+        else:
+            roadmap_show(project, note=f"✅ Version {bare(name)} added.")
+    except RoadmapError as e:
+        ask_input("rmversion", f"⚠️ {e}. ", pending["cancel"], scope=pending["scope"], then=pending.get("then"))
+    return True
+
+
+INPUTS["rmtask"] = ("the task: the first line is its title, more lines describe it", TITLE_LIMIT + TEXT_LIMIT + 1)
+INPUTS["rmversion"] = ("the name of the version, for example 0.9", NAME_LIMIT)
+INPUT_HANDLERS.update(rmtask=input_task, rmversion=input_version)
+
+
+def roadmap_check(project, ref):
+    """The release check of a project's own tracker, its output as it is."""
+    data = foreign_load(PROJECTS / project)
+    name = version_named([v["name"] for v in data["versions"]], ref)
+    if not name:
+        return roadmap_show(project, note="That version no longer exists.")
+    code, out = foreign_release_check(PROJECTS / project, name, child_env())
+    text = roadmap_tile(project, fact("Version", bare(name)), fact("Exit code", code),
+                        "The tracker's own output; it does not say the version is ready.", title_="🔍 Release check")
+    if units(out) > 2500:
+        send_file("release-check.txt", out, "text/plain")
+        text += "\nThe output is in the file."
+    else:
+        fenced = out.strip().replace("```", "'''")
+        text += f"\n```\n{fenced or '(no output)'}\n```"
+    show(text, [[("⬅️ Version", f"rml:{key(project)}:{ref}:0"), ("🗺 Roadmap", f"rm:{key(project)}")]], name="page")
+
+
+def roadmap_check_later(project, ref):
+    """The check is slow, the bot goes on meanwhile."""
+    message_id, view.edit = view.edit, None
+
+    def work():
+        view.edit = message_id
+        try:
+            roadmap_check(project, ref)
+        except RoadmapError as e:
+            show(roadmap_tile(project, f"⚠️ {plain_line(e)}"), [[("⬅️ Project", f"pp:{key(project)}:0")]],
+                 name="page")
+    in_lane(f"check:{project}", work)
+
+
+def roadmap_discuss(project, task_id):
+    data = foreign_load(PROJECTS / project)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None)
+    if not task:
+        return roadmap_show(project, note="That task no longer exists.")
+    sid = new_session(project)
+    session_level(sid, f"💬 New session in **{bare(project)}** to discuss #{task['id']}.")
+    submit(sid, styled(sid, f"Discuss issue #{task['id']} of this project: {task['title']}\n{DISCUSS}."))
+
+
+# The work with Claude. A session is bound to a task by s["task"] = {"id", "phase": "plan" or "work"}.
+# While the phase is "plan" it cannot edit; only approve-and-start or "end planning" change that.
+
+ROADMAP_RULES = """This project keeps its roadmap in .claude/ROADMAP.json. Read and change it only with this command,
+never by editing the file: {command} list | show ID | add | plan ID | set ID field=value | start ID |
+done ID --result TEXT | move ID VERSION | close-check VERSION (add and plan read JSON on stdin).
+- A new feature or a larger change is added as a task and planned first; the user approves plans in the bot.
+  Small fixes and questions go straight through.
+- Ideas for later: ask the user, then add them to the next version.
+- Only the user approves plans and closes versions."""
+PLANNING = """Planning task #{id}. Editing is locked: do not develop and change no files.
+1. Read the code and the project rules first.
+2. Ask with AskUserQuestion only what the code cannot answer and what changes the result, at most 4 questions per
+   round, each with a recommendation. The main session asks, not a subagent. A skipped question becomes an
+   assumption; a question without an answer in time stays in open_questions.
+3. Save the plan: {command} plan {id}, JSON on stdin with goal, acceptance, steps, out_of_scope, assumptions,
+   open_questions.
+4. Say briefly what you planned. The user approves it in the bot."""
+
+
+def task_binding(sid):
+    """The task a session is bound to, or None."""
+    with lock:
+        found = (state["sessions"].get(sid) or {}).get("task")
+        if isinstance(found, dict) and isinstance(found.get("id"), int) and found.get("phase") in ("plan", "work"):
+            return dict(found)
+    return None
+
+
+def bound_sessions(project, task_id):
+    """Sessions of a task, the most recently used first."""
+    with lock:
+        return [sid for sid, _ in project_sessions(project) if (task_binding(sid) or {}).get("id") == task_id]
+
+
+def planning_sessions(project, task_id):
+    return [sid for sid in bound_sessions(project, task_id) if task_binding(sid)["phase"] == "plan"]
+
+
+def unapproved(data, task):
+    return task["status"] in ("in_progress", "done") and not roadmap_approved(data, task, APPROVALS_FILE)
+
+
+def roadmap_blocks(project, binding):
+    """The <roadmap-rules> and <roadmap-task> blocks for a message; empty for a foreign tracker."""
+    path = PROJECTS / project
+    if roadmap_foreign(path):
+        return ""
+    command, out = roadmap_command(), ""
+    if os.path.lexists(roadmap_path(path)):
+        out += f"\n\n<roadmap-rules>\n{ROADMAP_RULES.format(command=command)}\n</roadmap-rules>"
+    if not binding:
+        return out
+    try:
+        data = roadmap_load(path)
+        task = roadmap_find(data, binding["id"])
+    except (RoadmapError, OSError):
+        task = None
+    if binding["phase"] == "plan":
+        text = [PLANNING.format(id=binding["id"], command=command)]
+    elif task and task["status"] == "in_progress":
+        text = [f"You work on task #{task['id']}. Stay within its plan. When it is finished and checked, run: "
+                f"{command} done {task['id']} --result \"what was done\""]
+    else:
+        text = [f"Task #{binding['id']} is not in progress. Editing is not locked; earlier planning "
+                "instructions no longer apply."]
+    if task:
+        given = {"title": task["title"], "text": task["text"], "plan": task["plan"]}
+        text.append(re.sub(r"<(/?roadmap-)", r"<\\\1", json.dumps(given, ensure_ascii=False, indent=1)))
+    return out + "\n\n<roadmap-task>\n" + "\n".join(text) + "\n</roadmap-task>"
+
+
+def bind_session(project, task_id, phase):
+    """The session of a task (a new one if there is none), bound, current and marked as in use."""
+    found = bound_sessions(project, task_id)
+    sid = found[0] if found else new_session(project)
+    with lock:
+        state["sessions"][sid]["task"] = {"id": task_id, "phase": phase}
+        state["current"], state["project"] = sid, project
+        touch(sid)    # saves
+    return sid
+
+
+def still_working(project, task_id):
+    """A run that started without the gate cannot be locked any more."""
+    with lock:
+        return any(sid in running and task_binding(sid)["phase"] != "plan"
+                   for sid in bound_sessions(project, task_id))
+
+
+def roadmap_survey(project, task_id, change=""):
+    """Plan a task with Claude, or change its plan as the user says."""
+    path = PROJECTS / project
+    data = roadmap_load(path)
+    task = roadmap_find(data, task_id)
+    if task["status"] not in ("idea", "planning", "planned"):
+        return roadmap_page(project, str(task["id"]), "⚠️ This task cannot be planned now.")
+    if still_working(project, task["id"]):
+        return roadmap_page(project, str(task["id"]), "⚠️ Claude still works on it. Wait or stop it first.")
+    if change:
+        approvals_set(APPROVALS_FILE, data["uid"], task["id"], None)
+        with lock:
+            state.setdefault("roadmap_offered", {}).pop(f"{data['uid']}:{task['id']}", None)
+    sid = bind_session(project, task["id"], "plan")    # locked before anything can run
+    roadmap_planning(path, task["id"])
+    session_level(sid, f"📝 Planning #{task['id']} in **{bare(project)}**. Edits are locked.")
+    prompt = f"Change the plan of task #{task['id']}: {change}" if change \
+        else f"Plan task #{task['id']}: {task['title']}"
+    submit(sid, styled(sid, prompt))
+
+
+def roadmap_go(project, task_id, digest, approve, start):
+    """Approve and/or start the plan the user saw (digest: its first 8 characters)."""
+    path = PROJECTS / project
+    data = roadmap_load(path)
+    task = roadmap_find(data, task_id)
+    ident = str(task["id"])
+    if len(digest) != 8 or not roadmap_digest(task).startswith(digest):
+        return roadmap_page(project, ident, "⚠️ The plan has changed. This is the new one.")
+    try:
+        if approve:
+            roadmap_approve(path, APPROVALS_FILE, ident, digest)
+        if start:
+            roadmap_start(path, ident, APPROVALS_FILE)    # of two taps only one gets through
+    except RoadmapError as e:
+        return roadmap_page(project, ident, f"⚠️ {e}.")
+    if not start:
+        return roadmap_page(project, ident, "✅ Approved. Start it whenever you like.")
+    for other in planning_sessions(project, task["id"]):
+        with lock:
+            state["sessions"][other]["task"]["phase"] = "work"
+    sid = bind_session(project, task["id"], "work")
+    session_level(sid, f"▶️ Started #{task['id']} in **{bare(project)}**.")
+    submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"))
+
+
+def roadmap_end_planning(project, task_id):
+    found = [sid for sid in bound_sessions(project, int(task_id))
+             if task_binding(sid)["phase"] == "plan"] if task_id.isdecimal() else []
+    with lock:
+        for sid in found:
+            state["sessions"][sid]["task"]["phase"] = "work"
+        save()
+    note = "🔓 Planning ended, edits are unlocked from the next message." if found else "Planning had already ended."
+    if state["level"] in [f"session:{sid}" for sid in found]:
+        show_session(state["level"].partition(":")[2])
+        return notice(note)
+    if roadmap_foreign(PROJECTS / project):
+        return notice(note)
+    roadmap_page(project, task_id, note)
+
+
+def input_change(pending, text):
+    found, project = resolve_scope(pending["scope"])
+    if not found or not project:
+        notice("This project no longer exists.", failed=True)
+        return True
+    try:
+        if roadmap_foreign(PROJECTS / project):
+            notice(OWN_TRACKER, failed=True)
+        else:
+            roadmap_survey(project, pending["task"], text)
+    except RoadmapError as e:
+        notice(f"⚠️ {plain_line(e)}", failed=True)
+    return True
+
+
+INPUTS["rmchange"] = ("what should change in the plan", TEXT_LIMIT)
+INPUT_HANDLERS["rmchange"] = input_change
+
+
+def close_offered(data, name):
+    """True the first time for this state of a finished version."""
+    found = ",".join(str(t["id"]) for t in roadmap_tasks(data, name, ("done",)))
+    with lock:
+        offered = state.setdefault("roadmap_offered", {})
+        if offered.get(f"{data['uid']}/{name}") == found:
+            return False
+        offered[f"{data['uid']}/{name}"] = found
+        save()
+    return True
+
+
+def offer_plans(sid):
+    """After a run: ask about new plans, and about a version whose last task is done."""
+    with lock:
+        s = state["sessions"].get(sid)
+        project = s and s["project"]
+    if not project or roadmap_foreign(PROJECTS / project):
+        return
+    data = roadmap_load(PROJECTS / project)
+    if not data:
+        return
+    scope = key(project)
+    for task in data["tasks"]:
+        if task["status"] != "planned" or not roadmap_complete(task) \
+                or roadmap_approved(data, task, APPROVALS_FILE):
+            continue
+        digest, ident = roadmap_digest(task), f"{scope}:{task['id']}"
+        with lock:
+            offered = state.setdefault("roadmap_offered", {})
+            if offered.get(f"{data['uid']}:{task['id']}") == digest:
+                continue
+            offered[f"{data['uid']}:{task['id']}"] = digest
+            save()
+        plan = task["plan"]
+        out = [tile(f"📋 **Plan for #{task['id']}** · {bare(project)}", bare(plain_line(task['title']))),
+               part_lines(project, "Goal", [plan["goal"]])]
+        out += [part_lines(project, heading, [f"• {x}" for x in plan[part]])
+                for part, heading in PLAN_TITLES.items() if plan[part]]
+        send("\n\n".join(out), [[("✅ Approve and start", f"rmu:{ident}:{digest[:8]}")],
+                                 [("✅ Approve only", f"rmy:{ident}:{digest[:8]}")],
+                                 [("✏️ Change", f"rme:{ident}"), ("➡️ Later version", f"rmv:{ident}")]])
+    for position, version in enumerate(data["versions"]):
+        name = version["name"]
+        if version["status"] == "open" and roadmap_tasks(data, name, ("done",)) and not roadmap_tasks(data, name) \
+                and close_offered(data, name):
+            roadmap_close_page(project, version_ref(position, name),
+                               note=f"✅ All tasks of {bare(name)} are done.", post=True)
+
+
+def roadmap_status(project, task_id, name):
+    """Done, drop, reopen and pause, from a button."""
+    path = PROJECTS / project
+    if name == "rmx":
+        task = roadmap_done(path, task_id)
+    elif name == "rmd":
+        task = roadmap_drop(path, task_id)
+    elif name == "rmo":
+        task = roadmap_reopen(path, task_id, APPROVALS_FILE)
+    else:
+        task = roadmap_pause(path, task_id)
+    if name in ("rmx", "rmd"):
+        data = roadmap_load(path)
+        names = [v["name"] for v in data["versions"]]
+        if roadmap_version(data, task["version"])["status"] == "open" and not roadmap_tasks(data, task["version"]):
+            close_offered(data, task["version"])
+            return roadmap_close_page(project, version_ref(names.index(task["version"]), task["version"]),
+                                      note=f"{ROADMAP_MARKS[task['status']]} #{task['id']} was the last open task.")
+    roadmap_page(project, str(task["id"]))
+
+
+def roadmap_action(name, arg):
+    if name == "roadmap":
+        project = active_project()
+        if not project:
+            return notice("No active session. Choose a project under 📁 Projects.", failed=True)
+        name, arg = "rm", key(project)
+    scope, _, rest = arg.partition(":")
+    project = find_project(scope)
+    if not project:
+        return notice("This project no longer exists.")
+    first, _, second = rest.partition(":")
+
+    def number_(text):
+        return int(text) if text.isdecimal() and len(text) < 9 else 0
+    path = PROJECTS / project
+    try:
+        if name == "rmq":    # only the bot's own lock, so also with a tracker that appeared later
+            roadmap_end_planning(project, first)
+        elif name in ROADMAP_WRITES and roadmap_foreign(path):
+            roadmap_show(project, note=f"⚠️ {OWN_TRACKER}")
+        elif name == "rm":
+            roadmap_show(project, number_(rest))
+        elif name == "rml":
+            roadmap_list(project, first, number_(second))
+        elif name == "rmt":
+            roadmap_page(project, first)
+        elif name == "rma":
+            roadmap_adding(project, first)
+        elif name == "rmn":
+            roadmap_ask_version(project)
+        elif name == "rmv":
+            roadmap_choose(project, first, number_(second))
+        elif name == "rmm":
+            data = roadmap_load(path)
+            task = roadmap_find(data, first)
+            names = [v["name"] for v in data["versions"]]
+            target = version_named(names + roadmap_targets(data, task), second)
+            if target is None:
+                return roadmap_page(project, first, "⚠️ That version no longer exists.")
+            roadmap_move(path, first, target)
+            roadmap_page(project, first, f"➡️ Now in version {bare(target)}.")
+        elif name in ("rmx", "rmd", "rmo", "rmh"):
+            try:
+                roadmap_status(project, first, name)
+            except RoadmapError as e:
+                roadmap_page(project, first, f"⚠️ {e}.")
+        elif name == "rmc":
+            roadmap_close_page(project, first, number_(second))
+        elif name in ("rmcy", "rmcm"):
+            roadmap_close_now(project, first, second, name == "rmcm")
+        elif name == "rmr":
+            roadmap_check_later(project, first)
+        elif name == "rmp":
+            roadmap_survey(project, first)
+        elif name == "rme":
+            task = roadmap_find(roadmap_load(path), first)
+            ask_input("rmchange", cancel=f"rmt:{scope}:{task['id']}", scope=scope, task=task["id"])
+        elif name in ("rmy", "rmu", "rms"):
+            roadmap_go(project, first, second, name != "rms", name != "rmy")
+        elif name == "rmw":
+            roadmap_discuss(project, first)
+    except RoadmapError as e:
+        show(roadmap_tile(project, f"⚠️ {plain_line(e)}"), [[("⬅️ Project", f"pp:{scope}:0")]], name="page")
+
+
 # ---------------------------------------------------------------- Updates
 
 BOTS = {"claudebot": ("Claude bot", "/root/claude"), "termbot": ("Terminal bot", "/root/term")}
@@ -6118,6 +7558,8 @@ def action(name, arg=""):
     elif name == "jobdel":
         removed = drop_jobs(lambda j: j["id"] == arg)
         show("🗑 Removed." if removed else "Already started or removed.", [[("🕒 Scheduled", "jobs")]])
+    elif name == "roadmap" or name in ROADMAP_ACTIONS:
+        roadmap_action(name, arg)
     elif name.startswith("upd"):
         update_action(name, arg)
     else:

@@ -17,7 +17,8 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `styles`, `style`, `progress`, `input`, `whatsnew`,
+  `usage`, `warned`, `roadmap_offered` (plans and finished versions already
+  announced), `styles`, `style`, `progress`, `input`, `whatsnew`,
   `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level`, `keys` (the
   keyboard menu), `menu` and `notice` (message ids of the only
   menu and remark), `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
@@ -28,7 +29,10 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   common rule ids, `tips`; `mode`,
   `style` and `cleanup` keep their common value in the top-level keys). A session
   may have `seen`, its last use, which does not affect the order, and `rules`,
-  the hash of the Git and work rules Claude last received.
+  the hash of the Git, work and roadmap blocks Claude last received, and `task`
+  (`id`, `phase` `plan` or `work`), the roadmap task it is bound to.
+- `roadmap.json` (mode 0600): the plans the user approved,
+  `{uid: {task id: digest}}`.
 - `outbox.json`: messages that could not be delivered, sent again later.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
@@ -92,6 +96,18 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   (`<work-rules>`, all projects) are appended to the user message only when the
   session has not got them yet (one hash for both; again after compaction);
   `visible()` removes them.
+- `bot.py --roadmap CMD` is a tool without settings and state (exit codes: 0 ok,
+  1 refused or open tasks, 2 usage, 3 not found, 4 file unusable, 5 locked,
+  6 own tracker). `follow()` sets `ROADMAP_DIR` and `ROADMAP_APPROVALS`, not for
+  a project with its own tracker.
+- With a roadmap or a bound session, `compile_rules` allows that command and
+  denies editing `ROADMAP.json` and the state folder. In phase `plan` every run
+  of the session (also queued and typed messages) has
+  `--permission-mode default`, and `Edit`, `Write`, `NotebookEdit` and
+  `ExitPlanMode` are denied by permission rules and by the hook. Only
+  approve-and-start or "End planning" end the phase.
+- `<roadmap-rules>` and `<roadmap-task>` are appended like the Git rules.
+  `offer_plans` announces new plans and finished versions after a run.
 - Claude is run with stream-json input and `--permission-prompt-tool stdio`.
   Its `control_request` lines (permissions, `AskUserQuestion`, `ExitPlanMode`)
   become messages; a thread per process writes to stdin. Open requests live in

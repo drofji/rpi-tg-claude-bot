@@ -10,7 +10,9 @@ python3 -m unittest discover -s tests
   and the clock are passed to the constructor. Also the client side in `bot/updates.py`.
 - `test_repo.py`: syntax, `systemd-analyze verify`, and a search for private data
   and non-English text.
-- `fake_*.py` and the other tests: the bot itself, against local stand-ins.
+- `fake_*.py` and the other tests: the bot itself, against local stand-ins. In a
+  prompt, `roadmapplan:ID` and `roadmapdone:ID` make `fake_claude.py` call the
+  real `bot.py --roadmap`.
 
 Only a real installation can show: the socket, the service restart from inside the
 sandbox, and the automatic rollback.
