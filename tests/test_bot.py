@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import importlib.util
+import html
 import json
 import os
 import re
@@ -3096,6 +3097,7 @@ class AnswerTests(SettingsCase):
         found = self.last("Version:")
         self.assertEqual(found["parse_mode"], "HTML")
         self.assertNotIn("<blockquote", found["text"])
+        self.sync()    # later messages of the first command must not use up the faults
         self.tg.faults["sendMessage"] = ["400", "400"]
         self.tg.calls.clear()
         self.message("/status")
@@ -3381,6 +3383,119 @@ class RoadmapFlowTests(RoadmapCase):
         self.assertIn("only reads it", self.page(f"rmp:{DEMO}:1")[0])
 
 
+class RoadmapDeleteTests(RoadmapCase):
+    def ready(self, *titles):
+        self.begin()
+        self.page(f"rmn:{DEMO}")
+        self.typed("0.9")
+        for title in titles:
+            self.page(f"rma:{DEMO}")
+            self.typed(title)
+
+    def confirm(self, number):
+        text, buttons = self.page(f"rmk:{DEMO}:{number}")
+        self.assertIn("cannot be undone", text)
+        self.assertIn(f"rmt:{DEMO}:{number}", buttons)
+        return self.one(buttons, f"rmky:{DEMO}:{number}:")
+
+    def set_status(self, number, status):
+        data = self.data_()
+        next(t for t in data["tasks"] if t["id"] == number)["status"] = status
+        self.file.write_text(json.dumps(data))
+
+    def bind(self, number, phase="plan"):
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        state["sessions"][SID]["task"] = {"id": number, "phase": phase}
+        self.tg.calls.clear()
+        self.start(state)
+
+    def test_delete_in_every_state(self):
+        states = ("idea", "planning", "planned", "done")
+        self.ready(*states)
+        approvals = self.tmp / "state" / "roadmap.json"
+        uid = self.data_()["uid"]
+        approvals.write_text(json.dumps({uid: {"3": "x", "9": "y"}}))
+        for number, status in enumerate(states, 1):
+            self.set_status(number, status)
+            self.assertIn(f"rmk:{DEMO}:{number}", self.page(f"rmt:{DEMO}:{number}")[1])
+            data = self.confirm(number)
+            self.assertEqual("use Drop" in self.page(f"rmk:{DEMO}:{number}")[0], status != "done")
+            self.assertIn(f"#{number} deleted", self.page(data)[0])
+            self.assertIn("no longer exists", self.page(data)[0])    # a double tap
+        self.assertEqual(self.data_()["tasks"], [])
+        self.assertEqual(json.loads(approvals.read_text()), {uid: {"9": "y"}})
+        self.page(f"rma:{DEMO}")
+        self.typed("Next")
+        self.assertEqual(self.data_()["tasks"][0]["id"], 5)
+        for old in ("rmt", "rms", "rmu", "rmy", "rmv", "rmp", "rme", "rmx", "rmd", "rmo", "rmh", "rmk"):
+            self.assertIn("no longer exists", self.page(f"{old}:{DEMO}:1:00000000")[0]
+                          if old in ("rms", "rmu", "rmy") else self.page(f"{old}:{DEMO}:1")[0], old)
+        self.assert_short_buttons()
+
+    def test_outdated_confirmation(self):
+        self.ready("Feature")
+        data = self.confirm(1)
+        self.set_status(1, "done")
+        text, buttons = self.page(data)
+        self.assertIn("has changed", text)
+        self.assertIn(f"rmk:{DEMO}:1", buttons)
+        self.assertEqual(len(self.data_()["tasks"]), 1)
+
+    def test_bound_session_is_released(self):
+        self.ready("Feature")
+        self.bind(1)
+        self.assertIn("#1 deleted", self.page(self.confirm(1))[0])
+        self.assertNotIn("task", self.state()["sessions"][SID])
+        call = self.run_prompt("free")
+        self.assertEqual(self.option(call, "--permission-mode"), "auto")
+        self.assertNotIn("<roadmap-task>", call["prompt"])
+
+    def test_busy_session_refuses(self):
+        self.ready("Feature")
+        self.bind(1)
+        digest = self.confirm(1).rsplit(":", 1)[1]
+        self.message("slow one")
+        self.wait(self.claude_calls, "claude")
+        before = self.file.read_bytes()
+        self.tap(f"rmky:{DEMO}:1:{digest}")    # the progress message comes in between, so no page()
+        self.said("Stop it first")
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertIn("task", self.state()["sessions"][SID])
+
+    def test_end_planning_for_a_vanished_task(self):
+        self.ready("Feature")
+        self.bind(7)
+        self.assertIn("Planning ended", self.page(f"rmq:{DEMO}:7")[0])
+        self.assertEqual(self.state()["sessions"][SID]["task"]["phase"], "work")
+
+    def test_long_task_is_complete_and_sendable(self):
+        self.ready("Feature")
+        data = self.data_()
+        task = data["tasks"][0]
+        entries = lambda name: [f"{name}{n} " + "<&> " * 120 + f"end-{name}{n}" for n in range(20)]
+        task["text"] = "word " * 590 + "end-text"
+        task["result"] = "r " * 240 + "end-result"
+        task["plan"] = {"goal": "g " * 240 + "end-goal", **{name: entries(name) for name in (
+            "acceptance", "steps", "out_of_scope", "assumptions", "open_questions")}}
+        task["history"] = [{"at": 0, "what": f"change{n}"} for n in range(20)]
+        self.file.write_text(json.dumps(data))
+        self.tg.calls.clear()
+        self.tap(f"rmt:{DEMO}:1")
+        with self.tg.cond:
+            sent = [p for m, p in self.tg.calls if m in ("sendMessage", "editMessageText")]
+        self.assertGreater(len(sent), 1)
+        plain = [html.unescape(re.sub(r"<[^>]*>", "", p["text"])) for p in sent]
+        self.assertLessEqual(max(len(t.encode("utf-16-le")) // 2 for t in plain), 4096)
+        whole = "\n".join(plain)
+        for part in ["end-text", "end-result", "end-goal", "change0", "change19"] + [
+                f"end-{name}19" for name in task["plan"] if name != "goal"]:
+            self.assertIn(part, whole)
+        self.assertIn(f"rmk:{DEMO}:1", self.buttons(sent[-1]))
+
+
 class ForeignTests(RoadmapCase):
     def test_read_only(self):
         folder = self.demo / ".claude"
@@ -3391,7 +3506,7 @@ class ForeignTests(RoadmapCase):
         before = {p.name: p.read_bytes() for p in folder.iterdir()}
         self.begin()
         writes = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
-                  "rmp", "rmy", "rmu", "rme", "rms", "rmq")
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky")
 
         def read_only(found):
             self.assertFalse([d for d in found[1] if d.split(":")[0] in writes], found)
@@ -3407,6 +3522,8 @@ class ForeignTests(RoadmapCase):
         for data in ("rma", "rmn"):
             self.assertIn("only reads it", self.page(f"{data}:{DEMO}")[0])
         self.assertIn("only reads it", self.page(f"rmd:{DEMO}:5")[0])
+        for data in (f"rmk:{DEMO}:5", f"rmky:{DEMO}:5:00000000"):
+            self.assertIn("only reads it", self.page(data)[0])
         self.assertNotIn("input", self.state())
         self.tap(f"rmw:{DEMO}:5")
         self.wait(self.claude_calls, "claude")
@@ -3498,6 +3615,9 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         for args in (("show", 9), ("list", "-v", "7"), ("close-check", "7"), ("move", 9, "1.0"), ("start", 9)):
             self.tool(*args, code=3)
         self.assertIn("only the user, in the bot", self.tool("close", "0.9", code=1))
+        before = self.file.read_bytes()
+        self.assertIn("only the user, in the bot", self.tool("delete", 1, code=1))
+        self.assertEqual(self.file.read_bytes(), before)
         self.tool("done", 1, "--result", "no", code=1)    # not in progress
 
     def test_incomplete_plan_changes_nothing(self):

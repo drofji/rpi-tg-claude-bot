@@ -276,12 +276,18 @@ work. If Git does not ignore the file, the screen warns and offers to fix
   `✏️ Change` or `➡️ Later version`. An approval counts for exactly that plan;
   any later change of title, text or plan voids it.
 - `🔓 End planning` unlocks the session without approving anything.
+- A task page shows everything about a task, also of done or dropped tasks and
+  closed versions, including its history.
+- `🗑 Delete` on a task page removes the task and its approval for good, after a
+  confirmation (`✖ Drop` keeps it in the history instead). Its number is not used
+  again. A session bound to the task is released; while it still has work, stop
+  it first.
 - When the last task of a version is done, closing is offered. Closing makes no
   tag, release or version bump; open tasks are moved first.
 
 Claude uses the same data through a command of the bot, for example
 `/usr/bin/python3 -I /path/to/bot.py --roadmap list`. It can add, plan, start an
-approved task and mark it done; approving and closing are only yours.
+approved task and mark it done; approving, closing and deleting are only yours.
 
 A project with `.claude/issues.json` or `.claude/issues.py` has its own tracker:
 the bot only shows it, runs its release check and can start a discussion.

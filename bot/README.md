@@ -100,6 +100,9 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   1 refused or open tasks, 2 usage, 3 not found, 4 file unusable, 5 locked,
   6 own tracker). `follow()` sets `ROADMAP_DIR` and `ROADMAP_APPROVALS`, not for
   a project with its own tracker.
+- `roadmap_delete` (buttons `rmk:`, `rmky:` with a digest of title, text, plan
+  and state) removes a task and its approval; `next_id` stays. The tool refuses
+  `delete`.
 - With a roadmap or a bound session, `compile_rules` allows that command and
   denies editing `ROADMAP.json` and the state folder. In phase `plan` every run
   of the session (also queued and typed messages) has

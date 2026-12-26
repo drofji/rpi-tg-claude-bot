@@ -263,7 +263,8 @@ ROADMAP_HELP = """usage: --roadmap CMD
   plan ID                        JSON on stdin: {"goal", "acceptance", "steps", "out_of_scope",
                                  "assumptions", "open_questions"}
   set ID field=value...          title, text, status=planning
-  start ID      done ID --result TEXT      move ID VERSION"""
+  start ID      done ID --result TEXT      move ID VERSION
+Closing a version and deleting a task: only the user, in the bot."""
 
 
 class RoadmapError(Exception):
@@ -763,6 +764,24 @@ def roadmap_close(project, version, move=False, digest=None):
     return roadmap_update(project, change)
 
 
+def roadmap_delete_digest(task):
+    """For the delete confirmation: changes with title, text, plan and state."""
+    return hashlib.sha256(json.dumps([roadmap_digest(task), task["status"]]).encode()).hexdigest()[:8]
+
+
+def roadmap_delete(project, task_id, approvals, digest=None):
+    """Removes a task and its approval for good, for the user only. next_id stays, so no number
+    is used twice. digest: what the user confirmed. Returns (uid of the roadmap, the removed task)."""
+    def change(data):
+        task = roadmap_find(data, task_id)
+        if digest is not None and roadmap_delete_digest(task) != digest:
+            raise RoadmapError("the task has changed in the meantime")
+        approvals_set(approvals, data["uid"], task["id"], None)
+        data["tasks"].remove(task)
+        return data["uid"], task
+    return roadmap_update(project, change)
+
+
 def foreign_load(project):
     """A project's own tracker, read only, in the terms of the roadmap."""
     folder = Path(project) / ".claude"
@@ -849,11 +868,14 @@ def roadmap_run(args, environ):
     command, rest = (args[0], args[1:]) if args else ("", [])
     fits = {"list": lambda n: n <= 3, "show": lambda n: n == 1, "close-check": lambda n: n == 1,
             "add": lambda n: n == 0, "plan": lambda n: n == 1, "set": lambda n: n >= 2, "start": lambda n: n == 1,
-            "done": lambda n: n == 3 and rest[1] == "--result", "move": lambda n: n == 2, "close": lambda n: True}
+            "done": lambda n: n == 3 and rest[1] == "--result", "move": lambda n: n == 2, "close": lambda n: True,
+            "delete": lambda n: True}
     if command not in fits or not fits[command](len(rest)):
         raise RoadmapError(ROADMAP_HELP, ROADMAP_USAGE)
     if command == "close":
         raise RoadmapError("closing a version: only the user, in the bot")
+    if command == "delete":
+        raise RoadmapError("deleting a task: only the user, in the bot")
     version, everything, options = None, False, list(rest) if command == "list" else []
     while options:
         option = options.pop(0)
@@ -938,7 +960,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--roadmap"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.9.0"
+__version__ = "0.10.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -1192,10 +1214,9 @@ The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings t
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.9.0**
-🗺 Roadmap per project: versions and tasks, under 📁 Projects or /roadmap.
-📝 Plan a task with Claude; it cannot edit files until you approve the plan.
-✅ Approve and start from the plan message; close a version when it is done."""
+WHATS_NEW = """**What's new in 0.10.0**
+🗺 Roadmap: a task page shows everything, now with its history.
+🗑 Delete a task for good from its page, after a confirmation. Only you can, not Claude."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -6527,7 +6548,7 @@ ROADMAP_MARKS = {"idea": "💡", "planning": "📝", "planned": "📋", "in_prog
 ROADMAP_WORDS = {"idea": "idea", "planning": "being planned", "planned": "planned",
                  "in_progress": "in progress", "done": "done", "dropped": "dropped"}
 ROADMAP_WRITES = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
-                  "rmp", "rmy", "rmu", "rme", "rms", "rmq")
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky")
 ROADMAP_ACTIONS = ("rm", "rml", "rmt", "rmr", "rmw", *ROADMAP_WRITES)
 PLAN_TITLES = {"acceptance": "Done when", "steps": "Steps", "out_of_scope": "Not part of it",
                "assumptions": "Assumptions", "open_questions": "Open questions"}
@@ -6667,7 +6688,7 @@ def roadmap_page(project, task_id, note=""):
     data = foreign_load(path) if foreign else roadmap_load(path)
     task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
     if not task:
-        return roadmap_show(project, note="That task no longer exists.")
+        return roadmap_show(project, note="\n".join(x for x in (note, "That task no longer exists.") if x))
     status = task["status"]
     names = [v["name"] for v in data["versions"]]
     facts = [fact("Status", ROADMAP_WORDS[status]), fact("Version", bare(version_label(task["version"])))]
@@ -6691,6 +6712,8 @@ def roadmap_page(project, task_id, note=""):
             out.append(part_lines(project, heading, [f"• {x}" for x in plan[part]]))
     if task["result"]:
         out.append(part_lines(project, "Fixed in" if foreign else "Result", [task["result"]]))
+    if task.get("history"):
+        out.append(part_lines(project, "History", [f"• {history_time(h['at'])} {h['what']}" for h in task["history"]]))
     ident = f"{scope}:{task['id']}"
     rows, warning = [], ""
     if foreign:
@@ -6703,6 +6726,7 @@ def roadmap_page(project, task_id, note=""):
             rows.append([("🔀 Move", f"rmv:{ident}"), ("✖ Drop", f"rmd:{ident}")])
         else:
             rows.append([("↩️ Reopen", f"rmo:{ident}")])
+        rows.append([("🗑 Delete", f"rmk:{ident}")])
         warning, fix = roadmap_warning(project, data)
         rows += fix
     ref = version_ref(names.index(task["version"]), task["version"])
@@ -6710,6 +6734,63 @@ def roadmap_page(project, task_id, note=""):
     if note:
         out.insert(0, note)
     show("\n\n".join(out) + warning, [[b for b in row if len(b[1].encode()) <= 64] for row in rows], name="page")
+
+
+def history_time(at):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
+    except (OverflowError, ValueError, OSError):
+        return "?"
+
+
+def roadmap_delete_page(project, task_id):
+    """The question before a task is deleted."""
+    scope = key(project)
+    data = roadmap_load(PROJECTS / project)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task:
+        return roadmap_show(project, note="That task no longer exists.")
+    text = roadmap_tile(project, fact("Task", f"#{task['id']} {plain_line(task['title'])}"),
+                        fact("Status", ROADMAP_WORDS[task["status"]]), title_="🗑 Delete task")
+    text += "\n\nThis cannot be undone."
+    if task["status"] in ROADMAP_OPEN:
+        text += " To keep it in the history, use Drop."
+    ident = f"{scope}:{task['id']}"
+    show(text, [[("🗑 Delete for good", f"rmky:{ident}:{roadmap_delete_digest(task)}")],
+                [("⬅️ Back", f"rmt:{ident}")]], name="page")
+
+
+def session_busy(sid):
+    """A running or queued prompt, also one that waits for the usage limit or an update.
+    Call with the lock held."""
+    return sid in running or bool(queues.get(sid)) \
+        or any(job["sid"] == sid and job["kind"] in ("limit", "update") for job in state["jobs"])
+
+
+def roadmap_delete_now(project, task_id, digest):
+    path = PROJECTS / project
+    data = roadmap_load(path)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task:
+        return roadmap_show(project, note="That task no longer exists.")
+    if roadmap_delete_digest(task) != digest:
+        return roadmap_page(project, task_id, "⚠️ The task has changed. This is how it is now.")
+    with lock:
+        stuck = any(session_busy(sid) for sid in bound_sessions(project, task["id"]))
+    if stuck:
+        return roadmap_page(project, task_id, "⚠️ Stop it first: a session of this task still has work.")
+    try:
+        uid, task = roadmap_delete(path, task_id, APPROVALS_FILE, digest)
+    except RoadmapError as e:
+        return roadmap_page(project, task_id, f"⚠️ {e}.")
+    with lock:
+        for sid in bound_sessions(project, task["id"]):
+            del state["sessions"][sid]["task"]
+        state.get("roadmap_offered", {}).pop(f"{uid}:{task['id']}", None)
+        save()
+    names = [v["name"] for v in data["versions"]]
+    roadmap_list(project, version_ref(names.index(task["version"]), task["version"]),
+                 note=f"🗑 #{task['id']} deleted.")
 
 
 def roadmap_targets(data, task):
@@ -6927,7 +7008,7 @@ done ID --result TEXT | move ID VERSION | close-check VERSION (add and plan read
 - A new feature or a larger change is added as a task and planned first; the user approves plans in the bot.
   Small fixes and questions go straight through.
 - Ideas for later: ask the user, then add them to the next version.
-- Only the user approves plans and closes versions."""
+- Only the user approves plans, closes versions and deletes tasks."""
 PLANNING = """Planning task #{id}. Editing is locked: do not develop and change no files.
 1. Read the code and the project rules first.
 2. Ask with AskUserQuestion only what the code cannot answer and what changes the result, at most 4 questions per
@@ -7180,12 +7261,19 @@ def roadmap_action(name, arg):
             roadmap_end_planning(project, first)
         elif name in ROADMAP_WRITES and roadmap_foreign(path):
             roadmap_show(project, note=f"⚠️ {OWN_TRACKER}")
+        elif name in ("rmv", "rmm", "rmp", "rme", "rmy", "rmu", "rms") and not any(
+                str(t["id"]) == first for t in (roadmap_load(path) or {"tasks": []})["tasks"]):
+            roadmap_show(project, note="That task no longer exists.")
         elif name == "rm":
             roadmap_show(project, number_(rest))
         elif name == "rml":
             roadmap_list(project, first, number_(second))
         elif name == "rmt":
             roadmap_page(project, first)
+        elif name == "rmk":
+            roadmap_delete_page(project, first)
+        elif name == "rmky":
+            roadmap_delete_now(project, first, second)
         elif name == "rma":
             roadmap_adding(project, first)
         elif name == "rmn":
