@@ -110,6 +110,17 @@ default Opus and medium), 👥 Subagents, 📝 Working habits, 🌿 Git,
 time, Tidy chat, progress detail). Every option page explains the setting; after
 a choice you return to the group with `✅ Saved`.
 
+## Answers and screens
+
+Screens and answers are made of short blocks (quotes) with bold labels, so that
+they fit a phone. An answer starts with its status, the session title and one
+line with project, time and counters. An answer of more than 900 characters or
+22 lines shows its beginning; the rest is in parts that open with a tap, one per
+heading. Code stays outside them, so it can be copied, and a closing question
+stays visible. Errors are never folded. Settings → Chat & sessions → `Long
+answers` → `full` shows everything open. Claude's lists and tables are shown as
+readable lines.
+
 ## Sessions
 
 Opening a session shows its state (working, waiting for your answer, queued,
@@ -198,7 +209,7 @@ one:
 - **Subagent** model and effort (Sonnet, low) and **planner** model and effort
   (Opus, medium); `Like the main session` sets nothing.
 - Subagents at once (2), subagents of subagents (no), plan big tasks first
-  (yes), short answers for the phone (yes), check work before finishing (yes),
+  (yes), short answers for the phone (yes: Claude is asked to answer on one screen), check work before finishing (yes),
   keep READMEs current (no).
 - **Claude inside Claude** (`claude` run in the shell): ask (default), allow or
   deny. An own command rule for `claude *` wins.

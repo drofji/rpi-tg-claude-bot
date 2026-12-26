@@ -227,6 +227,7 @@ import fnmatch  # noqa: E402
 import hashlib  # noqa: E402
 import html  # noqa: E402
 import http.client  # noqa: E402
+import itertools  # noqa: E402
 import os  # noqa: E402
 import queue  # noqa: E402
 import select  # noqa: E402
@@ -246,7 +247,7 @@ from pathlib import Path  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -394,6 +395,7 @@ SETTINGS = {    # name: (title, group, {value: label}, default); every one can d
     "answer": ("Time to answer", "perm", {"15m": "15 min", "1h": "1 h", "6h": "6 h"}, "1h"),
     "cleanup": ("Delete sessions unused for 12 h", "sess", {"on": "on", "off": "off"}, "on"),
     "queue": ("Queued messages", "sess", {"together": "all at once", "single": "one by one"}, "together"),
+    "fold": ("Long answers", "sess", {"folded": "folded", "full": "full"}, "folded"),
     "tasktime": ("Longest task time", "sess",
                  {"off": "no limit", "30m": "30 min", "1h": "1 h", "3h": "3 h", "6h": "6 h"}, "off"),
 }
@@ -417,7 +419,7 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "planfirst": ("Make a plan before a big task.", {}),
     "subsessions": ("What happens if Claude starts another Claude in the shell.",
                     {"ask": "you are asked", "allow": "without asking", "deny": "never"}),
-    "phone": ("Answers that are easy to read on a phone.", {}),
+    "phone": ("Answers that fit one phone screen; details when you ask.", {}),
     "verify": ("Claude tests its work before it says it is done.", {}),
     "readme": ("Claude updates README files with its changes.", {}),
     "commit": ("When Claude may save a version with Git.", {}),
@@ -432,6 +434,8 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "cleanup": ("Sessions unused for 12 hours are deleted with their history.", {}),
     "queue": ("Messages you send while Claude works wait for the end of the task. All at once: Claude then gets "
               "them together, later ones count more. One by one: each gets its own answer.", {}),
+    "fold": ("Long answers show their start; the rest is in parts that open with a tap.",
+             {"folded": "short, tap to read more", "full": "everything is open"}),
     "tasktime": ("A task running longer than this is stopped.", {}),
 }
 SECONDS = {"15m": 900, "30m": 1800, "1h": 3600, "3h": 10800, "6h": 21600}
@@ -491,15 +495,11 @@ The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings t
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.7.0**
-⌨️ The buttons below the chat are now a nested menu: sessions and projects are one tap away.
-💬 Opening a session shows its state, the last messages and open questions.
-🎛 Settings are regrouped and explained. Model: Opus, medium; subagents: Sonnet, low.
-📄 .gitignore shows what is in the file; templates add or remove lines without duplicates.
-On by default: Claude delegates to subagents and asks before running `claude`.
-📜 Command rules → 💡 Suggestions: ready-made sets.
-📨 Queued messages go to Claude together, and you see what is taken when.
-🧹 Tidy chat: fewer messages."""
+WHATS_NEW = """**What's new in 0.8.0**
+📱 Screens and answers are built from short tiles that fit a phone.
+📂 Long answers show their start; tap the rest to open it. Settings → Chat & sessions → Long answers.
+✂️ Tables and lists from Claude are shown as readable lines.
+🎯 Claude is asked to answer on one screen."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -513,6 +513,8 @@ CLEANUP_EVERY = 600
 TAIL = 2_000_000    # bytes of a transcript read for the session view
 MOVE_EVERY = 2.0    # least time between two moves of a progress message
 TIDY_INPUT = 300    # longer typed input stays in a tidy chat
+FOLD = "\ue000"    # starts a line of a folded quote; removed from all incoming text
+ANSWER_CHARS, ANSWER_LINES, HEAD_CHARS, HEAD_LINES = 900, 22, 500, 16    # see fold()
 # Messages starting with these carry results and are never overwritten by a menu.
 NO_EDIT = ("✅", "⚠", "⏸", "⏳", "🔐", "❓", "📋", "✔", "❌")
 
@@ -606,18 +608,248 @@ def quiet(method, **params):
         log("ignored:", e)
 
 
-def to_html(text):
-    """Small Markdown subset to Telegram HTML."""
+def inline(text):
+    """One stretch of text without fenced code to Telegram HTML."""
+    kept = []
+
+    def keep(markup, plain_=None):
+        kept.append((markup, markup if plain_ is None else plain_))
+        return f"\0{len(kept) - 1}\0"
+
+    def restore(found, which=0):
+        return re.sub("\0(\\d+)\0", lambda m: kept[int(m[1])][which], found)
+
+    def link(m):
+        if "\0" in m[2]:
+            return m[0]
+        url = m[2].replace('"', "&quot;")
+        return keep(f'<a href="{url}">{restore(m[1], 1)}</a>')
+
+    def bold(content):
+        """<code> may not be inside <b>: close the bold around it."""
+        parts = re.split("(\0\\d+\0)", content)
+        for i, part in enumerate(parts):
+            code = i % 2 and kept[int(part[1:-1])][0].startswith("<code>")
+            parts[i] = part if code or not part.strip() else f"<b>{part}</b>"
+        return "".join(parts).replace("</b><b>", "")
+
+    text = html.escape(text.replace("\0", ""), quote=False)
+    text = re.sub(r"`([^`\n]+)`", lambda m: keep(f"<code>{m[1]}</code>", m[1]), text)
+    text = re.sub(r"\[([^\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)", link, text)
+    heading = re.match(r"#{1,6} +(.+)$", text)
+    if heading:
+        text = bold(heading[1].replace("**", ""))
+    else:
+        text = re.sub(r"\*\*([^*\n]+)\*\*", lambda m: bold(m[1]), text)
+    return restore(text)
+
+
+def line_kind(line):
+    if line.startswith(FOLD):
+        return "fold"
+    return "quote" if line == ">" or line.startswith("> ") else None
+
+
+def unprefixed(line):
+    return re.sub(r"^(?:> |>$)+", "", line.replace(FOLD, ""))
+
+
+def to_html(text, quotes=True):
+    """Small Markdown subset to Telegram HTML. quotes=False leaves out the blockquote tags."""
     out = []
     for i, part in enumerate(re.split(r"```[^\n`]*\n?(.*?)```", text, flags=re.S)):
-        part = html.escape(part, quote=False)
         if i % 2:
-            out.append(f"<pre>{part}</pre>")
-        else:
-            part = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", part)
-            part = re.sub(r"\*\*([^*\n]+)\*\*", r"<b>\1</b>", part)
-            out.append(re.sub(r"(?m)^#{1,6} +(.+)$", r"<b>\1</b>", part))
+            out.append(f"<pre>{html.escape(part.replace(FOLD, ''), quote=False)}</pre>")
+            continue
+        done = []
+        for kind, group in itertools.groupby(part.split("\n"), line_kind):
+            found = "\n".join(inline(unprefixed(x) if kind else x.replace(FOLD, "")) for x in group)
+            if kind and quotes and found.strip():
+                tag = "<blockquote expandable>" if kind == "fold" else "<blockquote>"
+                found = f"{tag}{found}</blockquote>"
+            done.append(found)
+        out.append("\n".join(done))
     return "".join(out)
+
+
+def cells(line):
+    """The cells of a table line; escaped pipes and pipes in code stay."""
+    found, cell, code = [], "", False
+    for token in re.findall(r"\\\||.", line.strip()):
+        if token == "|" and not code:
+            found.append(cell.strip())
+            cell = ""
+        else:
+            code ^= token == "`"
+            cell += "|" if token == "\\|" else token
+    found.append(cell.strip())
+    if found and not found[0]:
+        found = found[1:]
+    return found[:-1] if found and not found[-1] else found
+
+
+def table_row(head, row):
+    first = row[0].replace("**", "") if row and row[0] else "–"
+    if len(head) == 2:
+        value = row[1] if len(row) > 1 else ""
+        return f"**{first.rstrip(':')}:** {value}".rstrip()
+    rest = [f"{name.replace('**', '')}: {value}" for name, value in zip(head[1:], row[1:]) if value]
+    return " · ".join([f"• **{first}**", *rest, *row[len(head):]])
+
+
+def labelled(item):
+    """"Label: value" of a list item gets a bold label."""
+    m = re.match(r"([^:]{1,30}): +(\S.*)$", item)
+    if not m or "**" in item or any(c in m[1] for c in "`/[*") or len(m[1].split()) > 4:
+        return item
+    return f"**{m[1]}:** {m[2]}"
+
+
+def tidy_line(line):
+    quote = re.match(r"(?:> |>$)*", line)[0]
+    line = line[len(quote):]
+    if re.match(r"\s*([-*_])(?:\s*\1){2,}\s*$", line):
+        return quote.rstrip()
+    heading = re.match(r"#{1,6} +(.+?)(?:\s+#+)?\s*$", line)
+    if heading:
+        name = heading[1].replace("**", "").replace("`", "")
+        return quote + (line if "*" in name else f"**{name}**")
+    item = re.match(r"(\s*)([-*+]|\d+[.)]) +(.*)$", line)
+    if item:
+        mark_ = "•" if item[2] in "-*+" else item[2]
+        return f"{quote}{item[1]}{mark_} {labelled(item[3])}"
+    return quote + line
+
+
+def tidy_text(text):
+    """Lines outside code."""
+    lines_, out, i = text.split("\n"), [], 0
+    while i < len(lines_):
+        line, rule = lines_[i], lines_[i + 1] if i + 1 < len(lines_) else ""
+        if "|" in line and "|" in rule and re.match(r"\s*\|?\s*:?-+:?\s*(\|\s*(:?-+:?)?\s*)*$", rule):
+            head, i, found = cells(line), i + 2, []
+            while i < len(lines_) and "|" in lines_[i] and lines_[i].strip():
+                found.append(table_row(head, cells(lines_[i])))
+                i += 1
+            out += found or [" · ".join(head)]
+            continue
+        out.append(tidy_line(line))
+        i += 1
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(out))
+
+
+def unquote_code(text):
+    """Code inside a quote comes out of it, so that it can be copied."""
+    out, quoted_ = [], False
+    for line in text.split("\n"):
+        if quoted_ or re.match(r"(?:> ?)+```", line):
+            line = re.sub(r"^(?:> ?)+", "", line)
+            quoted_ ^= line.count("```") % 2 == 1
+        out.append(line)
+    return "\n".join(out)
+
+
+def tidy(text):
+    """Claude's Markdown as the lines the bot shows. Fenced code is never changed."""
+    parts = re.split(r"(```.*?(?:```|\Z))", unquote_code(text.replace(FOLD, "").replace("\r\n", "\n")),
+                     flags=re.S)
+    return "".join(part if i % 2 else tidy_text(part) for i, part in enumerate(parts)).strip("\n").rstrip()
+
+
+def is_heading(line):
+    return bool(re.match(r"(\*\*[^*\n]+\*\*:?|#{1,6} +.+)\s*$", line))
+
+
+def text_blocks(text):
+    """(kind, text) of a tidied text; kind is "code", "heading" or "text"."""
+    found, current = [], []
+
+    def close():
+        if current:
+            found.append(("text", "\n".join(current)))
+            current.clear()
+    for i, part in enumerate(re.split(r"(```.*?(?:```|\Z))", text, flags=re.S)):
+        if i % 2:
+            close()
+            found.append(("code", part))
+            continue
+        for line in part.split("\n"):
+            if is_heading(line):
+                close()
+                found.append(("heading", line.strip()))
+            elif line.strip():
+                if not current and line[0].isspace() and found and found[-1][0] == "text":
+                    current.append(found.pop()[1])    # a list item goes on
+                current.append(line)
+            else:
+                close()
+    close()
+    return found
+
+
+def fold(text):
+    """A long answer: its start stays visible, the rest becomes folded sections. Nothing is left out."""
+    if len(text) <= ANSWER_CHARS and text.count("\n") < ANSWER_LINES:
+        return text
+    found = text_blocks(text)
+    head, size, lines_ = [], 0, 0
+    while found:
+        kind, part = found[0]
+        size += len(part) + 2
+        lines_ += part.count("\n") + 2
+        if any(k != "heading" for k, _ in head) and (size > HEAD_CHARS or lines_ > HEAD_LINES):
+            break
+        head.append(found.pop(0))
+    while found and len(head) > 1 and head[-1][0] == "heading":
+        found.insert(0, head.pop())
+    question = []
+    if found and found[-1][0] == "text" and found[-1][1].rstrip(" *_)\"'").endswith("?"):
+        question = [found.pop()[1]]
+    if not found:
+        return text
+    sections = [["**More**", []]] if found[0][0] != "heading" else []
+    for kind, part in found:
+        if kind == "heading":
+            sections.append([part, []])
+        else:
+            sections[-1][1].append((kind, part))
+    folded = []
+    for heading, body in sections:
+        out = [heading]
+        for is_code, group in itertools.groupby(body, lambda b: b[0] == "code"):
+            if is_code:
+                out += [part for _, part in group]
+            else:
+                joined_ = "\n\n".join(part for _, part in group)
+                out += [FOLD + line for line in joined_.split("\n")]
+        folded.append("\n".join(out))
+    return "\n\n".join(["\n\n".join(part for _, part in head), *folded, *question])
+
+
+def fact(label_, value):
+    return f"**{label_}:** {value}"
+
+
+def quote_lines(lines_, prefix="> "):
+    """Lines of one quote; what they contain cannot leave it."""
+    out = []
+    for line in lines_:
+        if line is None or line == "":
+            continue
+        for part in str(line).replace(FOLD, "").replace("```", "'''").split("\n"):
+            out.append(prefix + part if part or prefix == FOLD else ">")
+    return out
+
+
+def tile(title_, *lines_):
+    """A bold title and the lines below it as one quote."""
+    title_ = title_ if "**" in title_ else f"**{title_}**"
+    return "\n".join([title_, *quote_lines(lines_)])
+
+
+def bare(text):
+    """For bold text: without the characters that would end it."""
+    return str(text).replace(FOLD, "").replace("*", "").replace("```", "'''")
 
 
 def units(text):
@@ -625,16 +857,19 @@ def units(text):
     return len(text.encode("utf-16-le", "replace")) // 2
 
 
-def pieces(line, size):
+def pieces(line, size, quoting=True):
+    """Cut a long line; every piece of a quoted line stays quoted."""
+    prefix = next((p for p in ("\ue000", "> ") if quoting and line.startswith(p)), "")    # "\ue000" is FOLD
+    line, size = line[len(prefix):], size - len(prefix)
     while units(line) > size:
         cut = size
         while units(line[:cut]) > size:
             cut -= (units(line[:cut]) - size + 1) // 2
         space = line.rfind(" ", cut // 2, cut)
         cut = space + 1 if space > 0 else cut
-        yield line[:cut]
+        yield prefix + line[:cut]
         line = line[cut:]
-    yield line
+    yield prefix + line
 
 
 def chunks(text, size=3500):
@@ -645,7 +880,7 @@ def chunks(text, size=3500):
     def body():
         return "\n".join(current + (["```"] if fence else [])).strip("\n")
     for line in text.split("\n"):
-        for piece in pieces(line, size - 100):
+        for piece in pieces(line, size - 100, not fence):
             if current and length + units(piece) + 5 > size and current != [fence]:
                 yield body()
                 current = [fence] if fence else []
@@ -673,12 +908,24 @@ def remove_message(message_id):
               reply_markup={"inline_keyboard": []})
 
 
+def post_html(method, part, plain_too=True, **params):
+    """Send or edit formatted text. If Telegram refuses it: without quotes, then as plain text."""
+    shown = to_html(part)
+    forms = [shown] + ([to_html(part, quotes=False)] if "<blockquote" in shown else [])
+    for n, form in enumerate(forms):
+        try:
+            return api(method, text=form, parse_mode="HTML", **params)
+        except TelegramError as e:
+            if e.network or e.code == 429 or "not modified" in str(e) or n == len(forms) - 1 and not plain_too:
+                raise
+    return api(method, text=part.replace(FOLD, ""), **params)
+
+
 def replace(message_id, text, rows=None):
     """Edit a message; False if that failed."""
-    params = dict(chat_id=ALLOWED, message_id=message_id, link_preview_options={"is_disabled": True},
-                  reply_markup=keyboard(rows or []))
     try:
-        api("editMessageText", _attempts=2, text=to_html(text), parse_mode="HTML", **params)
+        post_html("editMessageText", text, False, _attempts=2, chat_id=ALLOWED, message_id=message_id,
+                  link_preview_options={"is_disabled": True}, reply_markup=keyboard(rows or []))
     except TelegramError as e:
         if "not modified" not in str(e):
             log("edit failed:", e)
@@ -689,13 +936,8 @@ def replace(message_id, text, rows=None):
 def send_part(part, markup, attempts=4):
     global chat_count
     chat_count += 1
-    try:
-        return api("sendMessage", _attempts=attempts, chat_id=ALLOWED, text=to_html(part),
-                   parse_mode="HTML", link_preview_options={"is_disabled": True}, **markup)
-    except TelegramError as e:
-        if e.network:
-            raise
-        return api("sendMessage", _attempts=attempts, chat_id=ALLOWED, text=part, **markup)
+    return post_html("sendMessage", part, _attempts=attempts, chat_id=ALLOWED,
+                     link_preview_options={"is_disabled": True}, **markup)
 
 
 def queue_parts(found):
@@ -1126,7 +1368,8 @@ def work_text(project):
         text.append(f"- At most {value['parallel']} subagents at once.")
         if value["nested"] == "no":
             text.append("- Subagents start no subagents.")
-    for name, line in (("phone", "- The user reads this on a phone in Telegram: keep it short, no tables."),
+    for name, line in (("phone", "- Phone reader (Telegram): at most about 900 characters; result first, short "
+                        'headed blocks, "**Label:** value" lines; no tables, no unasked long code; offer details.'),
                        ("verify", "- Run tests or checks before saying something is done; report failures honestly."),
                        ("readme", "- Update the README of what you changed.")):
         if value[name] == "yes":
@@ -1315,7 +1558,7 @@ def history(sid, tail=None):
         content = e.get("message", {}).get("content", "")
         if isinstance(content, list):
             content = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
-        content = (visible(content) if e["type"] == "user" else content).strip()
+        content = (visible(content) if e["type"] == "user" else content).replace(FOLD, "").strip()
         if content and not content.startswith(("<command-", "<local-command")):
             out.append((e["type"], content))
     return out
@@ -1524,14 +1767,12 @@ def show_usage(note=""):
     text = ["📊 **Usage**"]
     for name, percent, reset in usage_windows():
         filled = min(10, round(percent / 10))
-        block = f"\n**{WINDOWS[name][1]}**\n{mark(percent)} {'▓' * filled}{'░' * (10 - filled)} {percent}%"
-        if reset:
-            block += f"\nResets {when(reset)} ({duration(reset - time.time())} left)"
-        text.append(block)
+        text.append(tile(WINDOWS[name][1], f"{mark(percent)} {'▓' * filled}{'░' * (10 - filled)} {percent}%",
+                         fact("Resets", f"{when(reset)} ({duration(reset - time.time())} left)") if reset else None))
     if len(text) == 1:
         text.append("No data yet.")
     elif state["usage"].get("at"):
-        text.append(f"\nData from {duration(time.time() - state['usage']['at'])} ago.")
+        text.append(f"Data from {duration(time.time() - state['usage']['at'])} ago.")
     if note:
         text.append(note)
     show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("⬅️ Main menu", "lv:main")]], "usage")
@@ -1776,6 +2017,8 @@ def compose(item):
         if units(body) > 2500:
             file = ("plan.md", body)
             body = f"{len(body)} characters, complete in the file above."
+        else:
+            body = tidy(body)
         rows = [[("✅ Approve, continue in Auto", f"rq:{rid}:y")],
                 [("✏️ Approve, ask before commands", f"rq:{rid}:e")],
                 [("🔁 Keep planning", f"rq:{rid}:w")]]
@@ -2240,7 +2483,7 @@ class Progress:
                 out.append(f"🔐 {counts}")
             shrunk, self.shrunk, self.choices = self.shrunk, [], []
             self.verdicts.clear()
-            return "\n".join(out), shrunk
+            return tile("Decisions", *out) if out else "", shrunk
 
     def working(self):
         now = time.time()
@@ -2321,39 +2564,42 @@ class Progress:
 
     def body(self, sid, detail):
         with self.lock:
-            out = [self.doing()]
-            if self.open:
-                out.insert(0, "🔐 Waiting for your answer")
+            now_ = ["🔐 Waiting for your answer"] if self.open else []
+            out = [tile("Now", *now_, self.doing())]
             if detail != "compact":
                 done = [line for s, line in zip(self.steps, self.lines()) if s["ok"] is not None]
-                out += done[-(10 if detail == "detailed" else 4):]
+                if done:
+                    out.append(tile("Done", *done[-(10 if detail == "detailed" else 4):]))
                 if self.tasks:
                     finished = sum(t[1] == "completed" for t in self.tasks.values())
                     active = next((t[0] for t in self.tasks.values() if t[1] == "in_progress"), "")
                     out.append(shorten(f"📋 {finished}/{len(self.tasks)} {active}", 100))
                 if self.counters():
                     out.append(self.counters())
-                for description, step in list(self.agents_now.values())[:5]:
-                    out.append(shorten(f"🤖 {description}: {step or 'starting'}", 100))
+                agents = [shorten(f"🤖 {d}: {step or 'starting'}", 100)
+                          for d, step in list(self.agents_now.values())[:5]]
+                if agents:
+                    out.append(tile("Subagents", *agents))
             if queues.get(sid) and (detail != "compact" or state["tidy"]):
                 waiting = list(queues.get(sid, []))
-                out.append(f"📨 {len(waiting)} queued")
-                if detail != "compact":
-                    out += previews(waiting, 3)
-            if detail != "compact":
-                if detail == "detailed" and self.text:
-                    out.append("\n" + shorten(hide_secrets(self.text), 500))
+                count = f"📨 {len(waiting)} queued"
+                out.append(tile(count, *previews(waiting, 3)) if detail != "compact" else count)
+            if detail == "detailed" and self.text:
+                out.append(tile("Claude", shorten(hide_secrets(self.text), 500)))
         text = "\n".join(out)
         limits = usage_line()
         while units(text) > 3200:
             text = text[:len(text) - 100] + "…"
-        return text + (f"\n\n{limits}" if limits else "")
+        return text + (f"\n{limits}" if limits else "")
 
 
-def progress_params(sid, progress, body):
-    head = f"⏳ {label(sid)} · {elapsed(time.time() - progress.start)}"
+def progress_params(sid, progress):
     rows = [[("⛔ Stop", f"stop:{sid}"), (f"🔎 {DETAILS[state['progress']]}", f"progress:{sid}")]]
-    return dict(chat_id=ALLOWED, text=f"{head}\n{body}", reply_markup=keyboard(rows))
+    return dict(chat_id=ALLOWED, reply_markup=keyboard(rows))
+
+
+def progress_text(sid, progress, body):
+    return f"⏳ **{bare(label(sid))}** · {elapsed(time.time() - progress.start)}\n{body}"
 
 
 def elapsed(seconds):
@@ -2365,7 +2611,8 @@ def elapsed(seconds):
 
 def move_progress(sid, progress, body):
     """Send the progress message anew at the bottom. Only its reporter thread calls this."""
-    new = api("sendMessage", _timeout=10, _attempts=1, **progress_params(sid, progress, body))["message_id"]
+    new = post_html("sendMessage", progress_text(sid, progress, body), _timeout=10, _attempts=1,
+                    **progress_params(sid, progress))["message_id"]
     with progress.lock:
         if progress.over:    # the run has ended meanwhile and deletes the old one
             old = new
@@ -2398,8 +2645,8 @@ def report_progress(sid, progress, done, body):
                 progress.move, moved = False, time.monotonic()
                 move_progress(sid, progress, new)
             else:
-                api("editMessageText", _timeout=10, _attempts=1, message_id=progress.message_id,
-                    **progress_params(sid, progress, new))
+                post_html("editMessageText", progress_text(sid, progress, new), _timeout=10, _attempts=1,
+                          message_id=progress.message_id, **progress_params(sid, progress))
         except TelegramError as e:
             if e.code == 429:
                 gap = min(60, gap * 2)
@@ -2506,12 +2753,11 @@ def announce_batch(sid, batch, progress, full):
     """Tell the user which queued messages are taken now."""
     count = f"{len(batch)} queued message" + ("s" if len(batch) > 1 else "")
     left = len(queues.get(sid, []))
-    text = [f"📨 {time.strftime('%H:%M')} · **{label(sid)}**",
-            f"{count} " + ("next, as soon as a slot is free:" if full else "taken into work:"), *previews(batch, 10)]
-    if left:
-        text.append(f"{left} still queued")
+    text = tile(f"📨 {time.strftime('%H:%M')} · **{bare(label(sid))}**",
+                f"{count} " + ("next, as soon as a slot is free:" if full else "taken into work:"),
+                *previews(batch, 10), f"{left} still queued" if left else None)
     try:
-        msg = send("\n".join(text))
+        msg = send(text)
     except Exception as e:    # never stops the task
         log("batch not announced:", e)
         return
@@ -2613,7 +2859,12 @@ def run(sid, prompt, batch=()):
         announce_batch(sid, batch, progress, full)
     body = progress.body(sid, state["progress"])
     # A failure here never stops the task.
-    sent = quiet("sendMessage", **progress_params(sid, progress, body))
+    try:
+        sent = post_html("sendMessage", progress_text(sid, progress, body), _attempts=2,
+                         **progress_params(sid, progress))
+    except TelegramError as e:
+        log("ignored:", e)
+        sent = None
     progress.message_id = sent and sent["message_id"]
     done = threading.Event()
     reporter = None
@@ -2823,27 +3074,30 @@ def step_rows(sid, progress):
 def deliver(sid, prompt, result, compacted, progress, start, note=""):
     """Send one answer of a run."""
     rows = step_rows(sid, progress)
-    limits = usage_line()
-    limits = f"\n\n{limits}" if limits else ""
     text = result.get("result") or "\n".join(map(str, result.get("errors") or []))
     if compacted is not None and prompt.startswith("/compact"):    # not when Claude did it by itself
         before = compacted.get("pre_tokens")
         text = "🗜 Session compacted." + (f" Before: {before} tokens." if before else "")
     denied = {str(d.get("tool_name")) for d in result.get("permission_denials") or []}
     denied -= {"AskUserQuestion", "ExitPlanMode"}    # the user saw these
-    if denied:
-        text += "\n\n🚫 Not allowed: " + ", ".join(sorted(denied))
     icon = "✅"
     if result.get("is_error"):
         icon = "⚠️"
         rows.insert(0, offer_retry(sid, prompt))
     if sid != state["current"]:
         rows.append([("↪️ Open this session", f"use:{sid}")])
-    counters = f"\n{progress.counters()}" if progress.counters() else ""
+    s = state["sessions"].get(sid)
+    project = s["project"] if s else None
+    small = " · ".join(filter(None, [project, elapsed(time.time() - start), progress.counters()]))
+    text = tidy(str(text))
+    if not result.get("is_error") and effective(project, "fold") == "folded":
+        text = fold(text)
     summary, shrunk = progress.take_decisions()
     progress.move = False
-    msg = send(f"{icon} **{label(sid)}** ({int(time.time() - start)} s){counters}\n\n{text or 'Done.'}"
-               + (f"\n\n{note}" if note else "") + (f"\n\n{summary}" if summary else "") + limits, rows or None)
+    footer = "\n".join(filter(None, [
+        note, "🚫 Not allowed: " + ", ".join(sorted(denied)) if denied else "", summary, usage_line()]))
+    msg = send(f"{icon} **{bare(title(sid) if s else label(sid))}**\n{small}\n\n{text or 'Done.'}"
+               + (f"\n\n{footer}" if footer else ""), rows or None)
     if msg:
         clear_notice()
         if not result.get("is_error"):
@@ -3265,17 +3519,19 @@ def main_level(note="", first=False):
     project = active_project()
     with lock:
         tasks = [(sid, time.time() - started_at.get(sid, time.time())) for sid in running]
-    lines_ = "".join(f"\n⏳ {label(sid)} ({elapsed(t)})" for sid, t in tasks)
+    running_ = [f"⏳ {label(sid)} ({elapsed(t)})" for sid, t in tasks]
     limits = usage_line()
     if not first:    # not along with something else: it asks Claude and would replace the values just shown
         refresh_usage()
-    return open_level("main", (f"{note}\n\n" if note else "") +
-                      f"**Claude Code** {__version__}\nProject: {project or 'none'}\n"
-                      f"Session: {title(cur)}\nWork mode: {marked(project, 'mode')}\n"
-                      f"Prompt style: {marked(project, 'style')}\n"
-                      f"Running: {len(tasks) or 'nothing'}{lines_}\n"
-                      + (f"{limits}\n" if limits else "") + "\nJust write, your message goes to Claude.",
-                      fixed(MAIN_KEYS), first)
+    text = [f"{note}\n"] if note else []
+    text.append(tile(f"**Claude Code** {__version__}", fact("Project", project or "none"),
+                     fact("Session", title(cur)), fact("Work mode", marked(project, "mode")),
+                     fact("Prompt style", marked(project, "style")),
+                     fact("Running", len(tasks) or "nothing"), *running_))
+    if limits:
+        text.append(limits)
+    text.append("Just write, your message goes to Claude.")
+    return open_level("main", "\n".join(text), fixed(MAIN_KEYS), first)
 
 
 def session_button(sid, tail):
@@ -3294,7 +3550,7 @@ def sessions_level():
     rows += fixed((("📋 All sessions", "➕ New"), ("⬅️ Main menu",)))
     text = "💬 **Sessions** · " + ("choose one" if items else "none yet")
     if state["current"] in state["sessions"]:
-        text += f"\nActive: {label(state['current'])}"
+        text += "\n> " + fact("Active", label(state["current"]).replace("```", "'''").replace("\n", " "))
     return open_level("sessions", text + icon_legend(sid for sid, _ in items), rows)
 
 
@@ -3467,8 +3723,8 @@ def summary(group):
 
 
 def settings_text():
-    text = ["🎛 **Settings**", "For all projects. One project can differ: 📁 project → ⚙️ Project settings.", ""]
-    return "\n".join(text + [f"{title_.split(' ', 1)[0]} {summary(group)}" for group, title_ in GROUPS.items()])
+    found = [fact(title_, summary(group)) for group, title_ in GROUPS.items()]
+    return tile("🎛 **Settings**", *found) + "\nFor all projects. One project can differ: 📁 project → ⚙️ Project settings."
 
 
 def show_settings():
@@ -3508,7 +3764,7 @@ def project_settings_text(project):
     found = differences(project)
     text = ["Different from the common settings:"] + found if found \
         else ["Nothing, this project uses the common settings."]
-    return "\n".join([f"⚙️ **{project}** settings"] + text)
+    return tile(f"⚙️ **{project}** settings", *text)
 
 
 def show_group(project, group, note=""):
@@ -3543,8 +3799,8 @@ def show_group(project, group, note=""):
     else:
         rows.append([("⬅️ Settings", "lv:settings")])
     heading = GROUPS[parent] + " · more" if parent else GROUPS[group]
-    text = [f"{note}\n"] if note else []
-    text.append(f"⚙️ **{project}** · {heading}" if project else f"**{heading}**")
+    head = f"⚙️ **{project}** · {heading}" if project else f"**{heading}**"
+    text = []
     if project:
         text.append("📌 = only this project")
     if group in ("work", "more", "habits"):
@@ -3554,8 +3810,8 @@ def show_group(project, group, note=""):
     if group == "perm":
         text.append("What Claude may do without asking you.")
     if group == "sess" and not project:
-        text.append("Tidy chat keeps one menu and short results. Progress detail: how much a running task shows.")
-    show("\n".join(text), rows, name="page")
+        text += ["Tidy chat: one menu and short results.", "Progress detail: how much a running task shows."]
+    show((f"{note}\n\n" if note else "") + tile(head, *text), rows, name="page")
 
 
 def saved(name, value):
@@ -4213,6 +4469,14 @@ def session_status(sid, last):
     return "\n".join(out)
 
 
+def message_tile(title_, text, size):
+    """A tile with a message; a long one is folded."""
+    lines_ = clip(text, size).replace("```", "'''").split("\n")
+    if len(lines_) <= 8 and len("\n".join(lines_)) <= HEAD_CHARS:
+        return tile(title_, *lines_)
+    return "\n".join([f"**{title_}**", *quote_lines(lines_, FOLD)])
+
+
 def last_exchange(sid):
     """The last message of the user and the last text of Claude, in their order."""
     try:
@@ -4231,12 +4495,11 @@ def last_exchange(sid):
             "No messages yet. Write what Claude should do."
     user = next((t for r, t in reversed(items) if r == "user"), None)
     answer = next((t for r, t in reversed(items) if r == "assistant"), None)
-    asked = None if user is None else "👤 " + clip(user, 300)
-    if items[-1][0] == "user":    # the answer is older than the message
-        parts = [None if answer is None else "🤖 (earlier) " + clip(answer, 1200), asked]
-    else:
-        parts = [asked, None if answer is None else "🤖 " + clip(answer, 1200)]
-    return "\n\n".join(p for p in parts if p)
+    asked = None if user is None else message_tile("👤 You", user, 300)
+    earlier = items[-1][0] == "user"    # the answer is older than the message
+    said = None if answer is None else message_tile("🤖 Claude" + (" (earlier)" if earlier else ""),
+                                                    tidy(answer), 1200)
+    return "\n".join(p for p in ((said, asked) if earlier else (asked, said)) if p)
 
 
 def bring_below(sid):
@@ -4266,7 +4529,7 @@ def show_session(sid, last=None):
             return notice("This session no longer exists.")
         last = last or used_at(s)
         working = sid in running
-    text = f"💬 **{label(sid)}**".replace("```", "'''") + f"\n{session_status(sid, last)}\n\n{last_exchange(sid)}"
+    text = "\n".join([tile(f"💬 **{bare(label(sid))}**", session_status(sid, last)), last_exchange(sid)])
     if session_level(sid, text) and working:
         bring_below(sid)
 
@@ -4316,11 +4579,11 @@ def show_project(project, page=0, note="", extra=()):
     rows += [*extra, [("⬅️ All sessions", "sessions"), ("📁 Projects", "projects")]]
     hint = "Tap a session to continue it." if items else "No sessions yet."
     hint += icon_legend(sid for sid, _ in shown)
-    show((f"{note}\n" if note else "") + f"{project_head(project, len(items))}{count}\n{hint}", rows)
+    show((f"{note}\n" if note else "") + f"{project_head(project, len(items), count)}\n{hint}", rows)
 
 
-def project_head(project, count):
-    return f"📁 **{project}**\n{project_kind(project)} · {count} session{'' if count == 1 else 's'}"
+def project_head(project, count, page=""):
+    return tile(f"📁 **{project}**", f"{project_kind(project)} · {count} session{'' if count == 1 else 's'}{page}")
 
 
 # ---------------------------------------------------------------- New sessions
@@ -4565,7 +4828,7 @@ def commit_line():
     except (OSError, subprocess.SubprocessError) as e:
         log("commit check failed:", repr(e))
         return ""
-    return f"Commit/push: {'🔒 blocked' if code else '🔓 allowed'}\n"
+    return "🔒 blocked" if code else "🔓 allowed"
 
 
 def show_status():
@@ -4576,16 +4839,22 @@ def show_status():
         try:
             r = subprocess.run(["git", "-C", str(PROJECTS / project), "status", "-sb"],
                                capture_output=True, text=True, errors="replace", timeout=20, env=child_env())
-            branch = "\n".join(r.stdout.splitlines()[:15]) or "not a git repository"
+            found = r.stdout.splitlines()
+            if len(found) > 10:
+                found[9:] = [f"… {len(found) - 9} more"]
+            branch = "\n".join(found) or "not a git repository"
         except (OSError, subprocess.SubprocessError) as e:
             log("git status failed:", repr(e))
-    show(f"Version: {__version__}\nProject: {project or 'none'}\n"
-         f"Session: {label(state['current']) if state['current'] else 'none'}\n"
-         f"Mode: {marked(project, 'mode')}\n"
-         f"Prompt style: {marked(project, 'style')}\n"
-         f"Running: {', '.join(tasks) or 'nothing'}\n"
-         f"{commit_line()}```\n{branch}\n```" + (f"\n{usage_line()}" if usage_line() else ""),
-         [[("⬅️ More", "lv:more")]])
+    commit, limits = commit_line(), usage_line()
+    text = [tile("ℹ️ **Status**", fact("Version", __version__), fact("Project", project or "none"),
+                 fact("Session", label(state["current"]) if state["current"] else "none"),
+                 fact("Running", ", ".join(tasks) or "nothing"),
+                 fact("Commit/push", commit) if commit else None),
+            tile("Setup", fact("Mode", marked(project, "mode")), fact("Prompt style", marked(project, "style"))),
+            f"```\n{branch}\n```"]
+    if limits:
+        text.append(limits)
+    show("\n".join(text), [[("⬅️ More", "lv:more")]])
 
 
 def show_modes():
@@ -4729,7 +4998,7 @@ def show_git(project):
     def count(n, one):
         return f"{n} {one}{'' if n == 1 else 's'}"
     files, ahead, behind = len(info["files"]), info["ahead"], info["behind"]
-    text = [f"🌿 **{project}**", f"Branch: {info['branch']}",
+    text = [fact("Branch", info["branch"]),
             f"{count(files, 'changed file')}, not committed yet" if files else "No uncommitted changes"]
     if ahead:
         text.append(f"{count(ahead, 'commit')} not pushed yet")
@@ -4737,8 +5006,7 @@ def show_git(project):
         text.append(f"{count(behind, 'new commit')} on the server")
     if info["upstream"] and not ahead and not behind:
         text.append("Same as the server")
-    text.append(f"Remote (server): {info['remote'] or 'none'}")
-    text.append("Commit saves a version here, Push sends it to the server.")
+    text.append(fact("Remote (server)", info["remote"] or "none"))
     blocked = git_blocked(project, "push")
     if blocked:
         text.append(blocked)
@@ -4753,7 +5021,8 @@ def show_git(project):
     if (info["remote"] or info["upstream"]) and info["commits"]:
         buttons.append(("⬆️ Push", f"gu:{scope}"))
     rows = [buttons] if buttons else []
-    show("\n".join(text), rows + [[("🔗 Set remote", f"gr:{scope}")]] + end)
+    show(tile(f"🌿 **{project}**", *text) + "\nCommit saves a version here, Push sends it to the server.",
+         rows + [[("🔗 Set remote", f"gr:{scope}")]] + end)
 
 
 def git_job(project, heading, *commands):
@@ -5942,6 +6211,9 @@ def dispatch(update):
         name, _, arg = cb.get("data", "").partition(":")
         action(name, arg)
         return True
+    for field in ("text", "caption"):
+        if field in msg:
+            msg[field] = str(msg[field]).replace(FOLD, "")
     welcome()
     if is_media(msg):
         if state.pop("input", None):

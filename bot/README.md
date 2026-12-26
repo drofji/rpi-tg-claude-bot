@@ -47,6 +47,12 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
+- Formatting: `tidy` turns Claude's Markdown into lines before `chunks`; fenced
+  code is not touched. Lines starting with `> ` become a quote, lines starting
+  with `FOLD` (a private-use character, removed from all incoming text) an
+  expandable one; `pieces` keeps the prefix. `fold` shortens long answers
+  (setting `fold`), `tile` and `fact` build the screens. If Telegram refuses the
+  HTML, `post_html` tries without quotes, then as plain text.
 - The active session determines the active project. Looking at a project changes
   nothing. A new session is always created in a chosen project; with only one
   project folder it is chosen without asking.
