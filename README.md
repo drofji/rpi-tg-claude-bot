@@ -13,6 +13,7 @@ Telegram chat. The bot serves exactly one Telegram user.
   clone) and several
   sessions per project; history, export, rename, compact, delete.
 - Sessions of all projects in one list, grouped by project.
+- Reply to a message of the bot to write to its session ([Replies](#replies)).
 - Sessions unused for 12 hours are deleted automatically (can be switched off).
 - Messages are queued per session and go to Claude together when it is free; a
   limited number of sessions run in parallel.
@@ -147,6 +148,22 @@ gets a new message or answer or is deleted, and none are shown while messages
 are still waiting. Switch: Settings → Working habits → `Answer buttons` (on by
 default, can differ per project).
 
+## Replies
+
+A Telegram reply to a message of the bot, or to one of your own that went to a
+session, is delivered to that session: text, files, voice messages and albums.
+The active session stays as it is; `→ project · title` shows where the reply
+went. A reply to an open question answers it. Claude also gets the passage you
+replied to (the part you selected, or the message unless it is the session's
+latest answer; at most 500 characters), marked as a quotation. A reply to a
+session that was deleted automatically starts a new one with short notes of the
+old one; after a deletion by you there are no notes. A reply to a message the
+bot does not know (it keeps the newest 500) counts as a normal message. A
+pending input of the bot is not cancelled by a reply.
+
+If the bot stops while it handles a message, it does not repeat it by itself:
+after the start it offers `🔁 Send again` or `✖️ Dismiss`.
+
 ## Sessions
 
 Opening a session shows its state (working, waiting for your answer, queued,
@@ -233,7 +250,9 @@ one:
 
 - **Subagents**: Delegate the work (default), Claude decides or None.
 - **Subagent** model and effort (Sonnet, low) and **planner** model and effort
-  (Opus, medium); `Like the main session` sets nothing.
+  (Opus, high). The planner values also apply to sessions that plan a roadmap
+  task; there `Like the main session` means the main model and effort.
+  For subagents `Like the main session` sets nothing.
 - Subagents at once (2), subagents of subagents (no), plan big tasks first
   (yes), short answers for the phone (yes: Claude is asked to answer on one screen), check work before finishing (yes),
   keep READMEs current (no), [answer buttons](#answer-buttons) (yes).
@@ -505,6 +524,8 @@ Remaining risks:
   in progress without one as "started without your approval".
 - In Auto mode, instructions hidden in files or web pages may mislead Claude.
 - Messages and files pass through Telegram's servers.
+- The state folder keeps short notes of sessions (first and last request, last
+  answer, with recognised secrets hidden) and unhandled messages as received.
 
 Details of the units and the updater: [`system/README.md`](system/README.md).
 

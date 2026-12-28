@@ -22,7 +22,8 @@ if args[:2] == ["-p", "/usage"]:
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
 for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",
-              "project-rules", "termbot-rules"):
+              "project-rules", "termbot-rules",
+              "quoted-message", "session-context"):
     words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
@@ -215,7 +216,9 @@ if words.startswith("/compact") or "autocompact" in words:
 # "scripted …" answers with the text a test put into answer.txt.
 script = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answer.txt")
 emit(type="result", is_error=False,
-     result=script.read_text() if words.startswith("scripted") else f"answer to {words}")
+     result=script.read_text() if words.startswith("scripted") else f"answer to {words}",
+     **({"num_turns": 2, "total_cost_usd": 0.25, "usage": {"input_tokens": 3, "output_tokens": 7}}
+        if "cost" in words.split() else {}))
 if "hang" in words:
     # a background process that keeps stdout open
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])

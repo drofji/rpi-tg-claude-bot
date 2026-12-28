@@ -1817,7 +1817,7 @@ class WorkTests(SettingsCase):
         self.start(old_state())
         first = self.raw("one")
         self.assertTrue(first.startswith("one\n\n<work-rules>\n"), first)
-        for part in ("subagents (Agent tool)", "model sonnet, effort low", "model opus, effort medium",
+        for part in ("subagents (Agent tool)", "model sonnet, effort low", "model opus, effort high",
                      "first let a planner", "At most 2 subagents", "start no subagents", "no tables",
                      "report failures honestly"):
             self.assertIn(part, first)
@@ -1904,7 +1904,7 @@ class WorkTests(SettingsCase):
         self.assertEqual(sorted(settings["permissions"]), ["allow", "ask"])    # allow: the --projects tool
         self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent")
         self.assertEqual(hook_snapshot(settings), {"rules": [], "agents": {
-            "worker": {"model": "sonnet", "effort": "low"}, "planner": {"model": "opus", "effort": "medium"},
+            "worker": {"model": "sonnet", "effort": "low"}, "planner": {"model": "opus", "effort": "high"},
             "nested": False}})
         self.tap("sv:-:subsessions:deny")
         settings = json.loads(self.option(self.run_prompt("two"), "--settings"))
@@ -2323,7 +2323,7 @@ class SettingsPageTests(SettingsCase):
         self.start(old_state())
         self.tap("settings")
         text = self.last("Settings</b>")["text"]
-        for line in ("Model &amp; style:</b> Opus, medium, Auto", "Subagents:</b> Sonnet low, planner Opus medium",
+        for line in ("Model &amp; style:</b> Opus, medium, Auto", "Subagents:</b> Sonnet low, planner Opus high",
                      "Working habits:</b> short answers, checks work", "Git:</b> commit and push: when I ask",
                      "Permissions:</b> asks me, 0 rules", "sessions:</b> auto-delete on"):
             self.assertIn(line, text)
@@ -3093,8 +3093,8 @@ class RenderTests(InProcess, unittest.TestCase):
         deliver = bot.deliver
         scope = vars(bot)
         progress = bot.Progress()
-        with mock.patch.dict(scope, {"send": lambda text, rows=None: sent.append(text),
-                                     "offer_retry": lambda sid, prompt: [("Retry", "retry:x")]}):
+        with mock.patch.dict(scope, {"send": lambda text, rows=None, **_: sent.append(text),
+                                     "offer_retry": lambda sid, prompt, **_: [("Retry", "retry:x")]}):
             for error in (True, False):
                 deliver("none", "p", {"is_error": error, "result": "a.\n\n" + "word\n" * 400}, None, progress, 0)
         self.assertNotIn(bot.FOLD, sent[0])
@@ -3321,6 +3321,8 @@ class RoadmapFlowTests(RoadmapCase):
         self.tap(f"rmp:{DEMO}:1")
         call = self.runs(1)
         self.assert_locked(call)    # "auto" is the user's mode, the most permissive one
+        self.assertEqual((self.option(call, "--model"), self.option(call, "--effort")), ("opus", "high"))
+        self.assertNotIn("planning to one", call["prompt"])
         self.assertIn("<roadmap-rules>", call["prompt"])
         self.assertIn("Planning task #1", call["prompt"])
         self.assertEqual(call["roadmap"], [str(self.demo), str(self.tmp / "state" / "roadmap.json")])
@@ -4549,6 +4551,371 @@ class TermbotProtectionTests(InProcess, unittest.TestCase):
             self.assertFalse(bot.expired(sid))
             bot.state["handoffs"] = {}
             self.assertTrue(bot.expired(sid))
+
+
+class ReplyCase(SettingsCase):
+    def context(self):
+        return json.loads((self.tmp / "state" / "context.json").read_text())
+
+    def idle(self):
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+    def ids(self, part):
+        """The message ids of everything the bot sent with this text."""
+        return [p["message_id_sent"] for p in self.tg.of("sendMessage") if part in p["text"]]
+
+    def mapped(self, ident):
+        found = [e[1] for e in self.context()["sent"] if e[0] == ident]
+        return found[-1] if found else None
+
+    def reply(self, ident, text=None, shown="earlier text", **extra):
+        self.message(text, reply_to_message={"message_id": ident, "text": shown}, **extra)
+
+    def answered(self, text):
+        self.message(text)
+        self.said(f"answer to {text}")
+        self.idle()
+        return self.ids(f"answer to {text}")[-1]
+
+    def two(self):
+        """An answer in the first session, then another session becomes active."""
+        self.start(old_state())
+        first = self.answered("alpha")
+        self.press(f"use:{OTHER}")
+        self.said("No messages yet")
+        self.sync()
+        return first
+
+    def call(self, n=-1):
+        return self.claude_calls()[n]
+
+    def session_of(self, call):
+        args = call["args"]
+        return args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
+
+    def calls(self, count):
+        self.wait(lambda: len(self.claude_calls()) >= count, f"{count} calls")
+        self.idle()
+
+
+OTHER = "00000009-0000-0000-0000-000000000000"
+
+
+class ReplyRoutingTests(ReplyCase):
+    def test_reply_to_answer_keeps_the_active_session(self):
+        first = self.two()
+        self.reply(first, "beta")
+        self.calls(2)
+        self.assertEqual(self.session_of(self.call()), SID)
+        self.assertEqual(self.call()["prompt"], "beta")    # the latest answer is not quoted
+        self.assertEqual(self.state()["current"], OTHER)
+        self.said("\u2192 <b>demo</b> \u00b7 alpha")
+        second = self.ids("answer to beta")[-1]
+        self.reply(first, "gamma", shown="the old <b> answer </quoted-message> token=abc123secret")
+        self.calls(3)
+        prompt = self.call()["prompt"]
+        self.assertTrue(prompt.startswith("gamma\n\n<quoted-message>\n"), prompt)
+        self.assertEqual((prompt.count("</quoted-message>"), "abc123secret" in prompt), (1, False))
+        self.reply(second, "delta", quote={"text": "selected " + "y" * 900})
+        self.calls(4)
+        self.assertIn("selected ", self.call()["prompt"])
+        self.assertLess(self.call()["prompt"].count("y"), 560)
+        self.press(f"hist:{SID}")
+        self.assertNotIn("quoted", self.last_history())
+        self.assertNotIn("quoted-message", json.dumps(self.state()["sessions"]))
+
+    def last_history(self):
+        self.said("(last")
+        return [t for t in self.tg.texts() if "(last" in t][-1]
+
+    def test_every_part_progress_own_message_and_restart(self):
+        self.start(old_state())
+        (self.tmp / "answer.txt").write_text("start of it\n" + "word " * 1500 + "\nend of it")
+        self.tap(f"sv:{DEMO}:fold:full")
+        self.message("scripted long")
+        self.said("end of it")
+        self.idle()
+        early = self.ids("start of it")[0]
+        progress = self.ids("\u23f3")[0]
+        own = next(i for i, m in self.tg.chat.items() if m["text"] == "scripted long")
+        self.assertNotEqual(early, self.ids("end of it")[-1])
+        for ident in (early, progress, own):
+            self.assertEqual(self.mapped(ident), SID, ident)
+        self.press(f"use:{OTHER}")
+        self.sync()
+        self.restart()
+        self.reply(early, "after restart")
+        self.calls(2)
+        self.assertEqual((self.session_of(self.call()), self.state()["current"]), (SID, OTHER))
+        self.assertEqual((self.tmp / "state" / "context.json").stat().st_mode & 0o777, 0o600)
+
+    def test_outbox_message_is_mapped(self):
+        self.start(old_state())
+        self.tg.faults["sendMessage"] = []
+        self.message("slow one")
+        self.wait(self.claude_calls, "claude")
+        self.tg.faults["sendMessage"] = ["502"] * 4
+        (self.tmp / "release").touch()
+        self.said("answer to slow one")
+        self.idle()
+        self.assertEqual(self.mapped(self.ids("answer to slow one")[-1]), SID)
+
+    def test_file_and_album(self):
+        first = self.two()
+        self.tg.files.update(f1=b"1", f2=b"2")
+        for n, extra in enumerate(({"reply_to_message": {"message_id": first, "text": "x"}}, {}), 1):
+            self.message(document={"file_id": f"f{n}", "file_name": f"{n}.txt", "file_size": 1},
+                         media_group_id="g", **extra)
+        self.wait(lambda: len(self.state()["uploads"].get(SID, [])) == 2, "both saved")
+        self.assertNotIn(OTHER, self.state()["uploads"])
+        self.tg.files["f3"] = b"3"
+        self.reply(first, document={"file_id": "f3", "file_name": "3.txt", "file_size": 1}, caption="read these")
+        self.calls(2)
+        self.assertEqual(self.session_of(self.call()), SID)
+        self.assertIn("Uploaded files: uploads/1.txt, uploads/2.txt, uploads/3.txt", self.call()["prompt"])
+
+    def test_open_question_elsewhere_and_reply_to_the_question(self):
+        first = self.two()
+        self.press(f"use:{SID}")
+        self.sync()
+        self.press(f"use:{OTHER}")
+        self.sync()
+        self.message("askone")
+        question = self.wait(lambda: self.ids("Which colour?"), "question")[0]
+        self.reply(first, "not an answer")
+        self.wait(lambda: len(self.claude_calls()) == 3, "other session")
+        self.assertEqual(self.session_of(self.call()), SID)
+        self.assertFalse((self.tmp / "replies.log").exists())
+        self.press(f"use:{SID}")
+        self.sync()
+        self.reply(question, "green")
+        self.wait((self.tmp / "replies.log").exists, "answer")
+        self.assertIn("green", (self.tmp / "replies.log").read_text())
+        self.assertEqual(self.state()["current"], SID)
+        self.said("\u2192 <b>demo</b>", 2)
+
+    def test_unknown_message_as_before_and_damaged_context(self):
+        (self.tmp / "state" / "context.json").write_text("{ broken")
+        self.start(old_state())
+        self.reply(5, "hello")
+        self.calls(1)
+        self.assertEqual((self.session_of(self.call()), self.call()["prompt"]), (SID, "hello"))
+        self.assertEqual(self.context()["v"], 1)
+
+    def test_use_button_is_the_fallback(self):
+        self.two()
+        self.message("by button", reply_to_message={"message_id": 3, "reply_markup": {"inline_keyboard": [
+            [{"text": "Open", "callback_data": f"use:{SID}"}]]}})
+        self.calls(2)
+        self.assertEqual(self.session_of(self.call()), SID)
+
+    def test_deleted_session_with_notes(self):
+        first = self.two()
+        context = self.context()
+        context["closed"][SID] = context["sessions"].pop(SID)
+        context["closed"][SID]["closed"] = time.time()
+        state = self.state()
+        del state["sessions"][SID]
+        self.kill()
+        (self.tmp / "state" / "context.json").write_text(json.dumps(context))
+        self.write_state(state)
+        self.tg.calls.clear()
+        self.start()
+        self.reply(first, "go on")
+        self.calls(2)
+        new, prompt = self.session_of(self.call()), self.call()["prompt"]
+        self.assertNotIn(new, (SID, OTHER))
+        self.assertIn("<session-context>", prompt)
+        self.assertIn("Goal: alpha", prompt)
+        self.assertEqual((self.state()["current"], self.state()["sessions"][new]["title"]), (OTHER, "go on"))
+        self.said("\u2192 new session in <b>demo</b>")
+        self.reply(first, "and again")
+        self.calls(3)
+        self.assertEqual(self.session_of(self.call()), new)
+
+    def test_user_deletion_removes_texts_and_quotes_only(self):
+        first = self.two()
+        self.press(f"delyes:{SID}")
+        self.wait(lambda: SID not in self.state()["sessions"], "deleted")
+        self.sync()
+        context = self.context()
+        self.assertNotIn(SID, {**context["sessions"], **context["closed"]})
+        self.assertNotIn("alpha", json.dumps(context))
+        self.assertEqual(self.mapped(first), SID)
+        self.reply(first, "go on", shown="what it said")
+        self.calls(2)
+        self.assertIn("what it said", self.call()["prompt"])
+        self.assertNotIn("session-context", self.call()["prompt"])
+
+    def test_project_gone(self):
+        first = self.two()
+        state = self.state()
+        state.update(sessions={}, current=None)
+        context = self.context()
+        context["sent"] = [[m, s, "gone"] for m, s, _ in context["sent"]]
+        self.kill()
+        (self.tmp / "state" / "context.json").write_text(json.dumps(context))
+        (self.tmp / "home" / "projects" / "second").mkdir()
+        self.write_state(state)
+        self.tg.calls.clear()
+        self.start()
+        self.reply(first, "where")
+        self.said("In which project")
+
+
+class InboxTests(ReplyCase):
+    def entry(self, ident, text, begun):
+        return {"begun": begun, "u": {"update_id": ident, "message": {
+            "message_id": ident, "date": int(time.time()), "text": text, "from": {"id": USER},
+            "chat": {"id": USER, "type": "private"}}}}
+
+    def crash(self):
+        self.proc.kill()
+        self.proc.wait(5)
+        self.output.close()
+        self.proc = None
+        self.tg.delays.clear()
+        self.tg.calls.clear()
+
+    def test_saved_and_not_begun_is_handled_once(self):
+        self.start(old_state(inbox=[self.entry(1, "saved one", False)]))
+        self.calls(1)
+        self.assertEqual(self.call()["prompt"], "saved one")
+        self.restart()
+        self.message("next")
+        self.calls(2)
+        self.assertEqual([c["prompt"] for c in self.claude_calls()], ["saved one", "next"])
+        self.assertEqual(self.state()["inbox"], [])
+
+    def test_crash_while_handling_offers_and_sends_once(self):
+        self.start(old_state(whatsnew=VERSION))
+        self.tg.delays["sendMessage"] = 5
+        self.message("/in 1h remember token=abc123secret")
+        self.wait(lambda: self.tg.of("sendMessage"), "handling")
+        self.assertTrue(self.state()["inbox"][0]["begun"])
+        self.crash()
+        self.start()
+        self.said("may not have been processed")
+        self.sync()
+        offer = [p for p in self.tg.of("sendMessage") if "may not" in p["text"]][-1]
+        self.assertNotIn("abc123secret", offer["text"])
+        again, dismiss = [b["callback_data"] for b in offer["reply_markup"]["inline_keyboard"][0]]
+        self.assertEqual(len(self.state()["jobs"]), 1)
+        self.press(again, text="\u26a0\ufe0f x")
+        self.wait(lambda: len(self.state()["jobs"]) == 2, "sent again")
+        self.press(again, text="\u26a0\ufe0f x")
+        self.said("Already sent or dismissed")
+        self.press(dismiss, text="\u26a0\ufe0f x")
+        self.sync()
+        self.assertEqual((len(self.state()["jobs"]), self.state()["inbox"]), (2, []))
+
+    def test_file_and_voice_in_a_lane(self):
+        self.tg.files["f1"] = b"data"
+        self.tg.delays["f1"] = 5
+        self.start(old_state())
+        self.message(document={"file_id": "f1", "file_name": "a.txt", "file_size": 4})
+        self.message(voice={"file_id": "f1", "file_size": 4})
+        self.message("after them")
+        self.sync()
+        self.assertEqual(len(self.state()["inbox"]), 3)
+        self.crash()
+        self.start()
+        self.said("may not have been processed", 3)
+        self.said("(voice message)")
+        self.sync()
+        self.assertEqual(self.claude_calls(), [])
+        self.restart()
+        self.sync()
+        self.assertEqual([t for t in self.tg.texts() if "may not" in t], [])
+
+    def test_finished_lane_empties_the_inbox(self):
+        self.tg.files["f1"] = b"data"
+        self.start(old_state())
+        self.message(document={"file_id": "f1", "file_name": "a.txt", "file_size": 4})
+        self.said("Saved: uploads/a.txt")
+        self.wait(lambda: not self.state()["inbox"], "released")
+
+    def test_strangers_are_not_stored(self):
+        self.start(old_state())
+        self.message("intruder", sender=5)
+        self.message("group", chat="group")
+        self.sync()
+        self.assertNotIn("intruder", (self.tmp / "state" / "state.json").read_text())
+        self.assertEqual(self.state()["inbox"], [])
+
+
+class ContextTests(ReplyCase):
+    def test_notes_purpose_and_cleanup(self):
+        readme = self.tmp / "home/projects/demo/README.md"
+        readme.write_text("# Title\n\n[![b](https://x/b.svg)](https://x)\n\n<p align=\"center\"></p>\n\n"
+                          "A **small** [tool](https://x) for tests.\n")
+        self.start(old_state())
+        self.answered("first password=hunter2")
+        self.answered("second")
+        context = self.context()
+        entry = context["sessions"][SID]
+        self.assertTrue(entry["goal"].startswith("first"))
+        self.assertEqual((entry["request"], entry["answer"], entry["project"]), ("second", "answer to second", "demo"))
+        self.assertNotIn("hunter2", json.dumps(context))
+        self.assertEqual(context["projects"]["demo"]["purpose"], "A **small** tool for tests.")
+
+    def test_run_log_and_profiles(self):
+        self.start(old_state())
+        self.answered("cost please")
+        self.message("fail secretword")
+        self.said("it failed")
+        self.idle()
+        path = self.tmp / "state" / "runs.jsonl"
+        lines = self.wait(lambda: len(path.read_text().splitlines()) == 2 and path.read_text().splitlines(), "log")
+        first, second = map(json.loads, lines)
+        self.assertEqual((first["role"], first["model"], first["effort"], first["outcome"], first["num_turns"],
+                          first["output_tokens"], first["total_cost_usd"], first["denials"]),
+                         ("work", "opus", "medium", "ok", 2, 7, 0.25, 0))
+        self.assertEqual((second["outcome"], second["output_tokens"]), ("error", None))
+        for text in ("cost please", "secretword", "demo", SID):
+            self.assertNotIn(text, path.read_text())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_stored_planner_effort_stays(self):
+        config = {"common": {"values": {"planeffort": "medium"}, "rules": [], "instructions": ""}, "projects": {}}
+        self.start(old_state(config=config))
+        self.message("one")
+        self.said("answer to one")
+        self.assertIn("planning to one with model opus, effort medium", self.claude_calls(raw=True)[0]["prompt"])
+
+
+class ContextUnitTests(InProcess, unittest.TestCase):
+    def test_profiles_log_limit_and_closed(self):
+        bot = self.bot
+        bot.state["config"] = bot.clean_config(None)
+        self.assertEqual(bot.run_profile("demo", None), ("opus", "medium"))
+        self.assertEqual(bot.run_profile("demo", {"id": 1, "phase": "plan"}), ("opus", "high"))
+        self.assertEqual(bot.run_profile("demo", {"id": 1, "phase": "work"}), ("opus", "medium"))
+        bot.set_value(None, "planeffort", "default")
+        self.assertEqual(bot.run_profile("demo", {"id": 1, "phase": "plan"}), ("opus", "medium"))
+        planning = bot.work_text("demo", True)
+        self.assertNotIn("planner", planning)
+        self.assertNotIn("planning to one", planning)
+        bot.STATE_DIR.mkdir(exist_ok=True)
+        with mock.patch.object(bot, "RUNS_KEPT", 20):
+            for n in range(50):
+                bot.log_run("demo", seconds=n)
+        lines = bot.RUNS_FILE.read_text().splitlines()
+        self.assertLessEqual(len(lines), 20)
+        self.assertEqual(json.loads(lines[-1])["seconds"], 49)
+        bot.context["closed"] = {str(n): {"closed": time.time() - n} for n in range(60)}
+        bot.context["closed"]["old"] = {"closed": time.time() - 15 * 86400}
+        bot.context["sent"] = [[n, "s", "demo"] for n in range(600)]
+        bot.save_context()
+        self.assertEqual((len(bot.context["closed"]), "old" in bot.context["closed"], len(bot.context["sent"])),
+                         (50, False, 500))
+        bot.state["sessions"]["s"] = session("demo", 1)
+        bot.context["sessions"]["s"] = {"project": "demo", "goal": "the goal", "time": 1}
+        bot.forget("s", keep=True)
+        self.assertEqual(bot.context["closed"]["s"]["goal"], "the goal")
+        self.assertIn("the goal", bot.context_text("demo"))
+        bot.forget_project("demo")
+        self.assertNotIn("the goal", bot.context_text("demo"))
 
 
 if __name__ == "__main__":

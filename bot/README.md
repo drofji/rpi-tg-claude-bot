@@ -40,7 +40,18 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   (got its prompt from an offer: it may not offer until your next message).
 - `roadmap.json` (mode 0600): the plans the user approved,
   `{uid: {task id: digest}}`.
+- `inbox` in `state.json`: updates of the user that are not finished (`u`,
+  `begun`, `asked`). Saved together with `offset`; an entry that was begun is
+  only repeated by the user. At most 20 are kept for that.
 - `outbox.json`: messages that could not be delivered, sent again later.
+- `context.json` (mode 0600): `sent` (message id, session, project; the newest
+  500), `sessions` (goal, last request, last answer, task, time), `closed`
+  (automatically deleted sessions, 14 days, newest 50), `projects` (first
+  paragraph of the README). Written without a model, secrets hidden. A missing
+  or damaged file counts as empty. Deleting a session removes its texts.
+- `runs.jsonl` (mode 0600): one line of numbers per run (time, project hash,
+  role, model, effort, duration, turns, tokens, cost, outcome, denials, usage),
+  no texts, names or paths; at most 2000 lines.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 
@@ -58,6 +69,12 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
+- Replies (`take_reply`): every message that belongs to a session is recorded
+  (`send(about=sid)`, `remember`). Quotations and notes go to Claude as
+  `<quoted-message>` and `<session-context>` blocks without angle brackets in
+  their content; `visible()` removes them.
+- `run_profile` picks model and effort: `planmodel`/`planeffort` while a task is
+  planned, else `model`/`effort`.
 - Formatting: `tidy` turns Claude's Markdown into lines before `chunks`; fenced
   code only loses its list indentation. Lines starting with `> ` become a quote, lines starting
   with `FOLD` (a private-use character, removed from all incoming text) an

@@ -14,6 +14,9 @@ python3 -m unittest discover -s tests
   prompt, `roadmapplan:ID` and `roadmapdone:ID` make `fake_claude.py` call the
   real `bot.py --roadmap`, `termsubmit` the real `bot.py --termbot submit`,
   `offerprojects` the real `bot.py --projects offer`.
+- The bot writes `state.json`, `context.json`, `runs.jsonl` and `outbox.json`
+  into the temporary state folder of each test. In a prompt, `cost` makes
+  `fake_claude.py` report turns, tokens and cost.
 - `fake_termbot.py`: a fake approval socket (off, hanging, invalid, refusing or
   dropping). The real term bot and the real Claude CLI are not covered.
 
