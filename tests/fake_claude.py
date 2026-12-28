@@ -238,6 +238,13 @@ if "askmany" in words:
                                       question("Third?", "F", "G")])
 if "askplan" in words:
     ask("ExitPlanMode", plan="# The plan\nDo the thing.")
+# "series" sends every [tool, input, extra] of series.json at once, as r1, r2, ...
+if "series" in words.split():
+    asked = json.loads(Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("series.json").read_text())
+    for n, (tool_name, given, extra) in enumerate(asked, 1):
+        request(tool_name, given, f"r{n}", **extra)
+    for _ in asked:
+        reply()
 if "asktwice" in words:
     request("Bash", {"command": "first one"}, "r1")
     request("Bash", {"command": "second one"}, "r2", agent_id="agent")

@@ -766,6 +766,18 @@ def roadmap_done(project, task_id, result=""):
     return roadmap_change(project, task_id, change)
 
 
+def roadmap_outside(project, task_id, digest):
+    """An open task whose work happened outside the roadmap: done, for the user only.
+    digest: what the user confirmed."""
+    def change(data, task):
+        if roadmap_delete_digest(task) != digest:
+            raise RoadmapError("the task has changed in the meantime")
+        roadmap_to(task, "done", ROADMAP_UNSTARTED)
+        task["result"], task["outside"] = OUTSIDE_RESULT, True
+        roadmap_touch(task, OUTSIDE_RESULT)
+    return roadmap_change(project, task_id, change)
+
+
 def roadmap_pause(project, task_id):
     return roadmap_change(project, task_id, lambda data, task: roadmap_to(task, "planned", ("in_progress",)))
 
@@ -788,6 +800,7 @@ def roadmap_reopen(project, task_id, approvals):
         approvals_set(approvals, data["uid"], task["id"], None)
         roadmap_to(task, "planned" if roadmap_complete(task) else "idea", ("done", "dropped"))
         task["result"] = ""
+        task.pop("outside", None)
     return roadmap_change(project, task_id, change)
 
 
@@ -1154,7 +1167,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -1192,6 +1205,7 @@ PROGRESS_IDLE = number("PROGRESS_IDLE", 15.0)     # edit at least this often (ru
 IDLE_CLOSE = number("IDLE_CLOSE", 0.3)            # quiet time after an answer before stdin is closed
 BACKGROUND_TIME = number("BACKGROUND_TIME", 3600.0)    # longest silence of background work
 TIME_FACTOR = number("TIME_FACTOR", 1.0)          # shortens the answer and task limits in tests
+TAP_GUARD = number("TAP_GUARD", 1.0)              # a new request in the same message ignores taps this long
 ALLOWED = int(os.environ["ALLOWED_USER"])
 TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-sig").strip()
 
@@ -1199,7 +1213,7 @@ TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-s
 PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_DIRECTORY",
                "TELEGRAM_API", "COMMIT_CHECK", "MAX_PARALLEL", "TASK_EVERY", "PUSH_POLL",
                "TERMBOT_SOCKET", "TERMBOT_POLL", "ROUTE_MODEL",
-               "PILOT_EVERY", "PILOT_NIGHT")
+               "PILOT_EVERY", "PILOT_NIGHT", "TAP_GUARD")
 
 MODES = {
     "auto": ("🤖 Auto", "Claude works on its own, risky actions are checked."),
@@ -1449,12 +1463,9 @@ The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings t
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.18.0**
-\u21a9\ufe0f A reply picks the session; messages survive restarts.
-\U0001f9ed A plain message finds its session or asks; \u21a9\ufe0f Wrong place moves it.
-\U0001f5fa New menu with Tasks and \U0001f514 Needs you; finished tasks are checked.
-\U0001f319 Autopilot, off until you switch it on: it never commits without your tap.
-\U0001f4c8 Usage \u2192 Statistics; a weekly self-review (off) may suggest ideas."""
+WHATS_NEW = """**What's new in 0.19.0**
+\u2611\ufe0f Already done on a task closes it when the work happened outside the roadmap.
+\U0001f522 Several requests of a session come one at a time, in one message."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1530,6 +1541,7 @@ progresses = {}   # session id -> Progress
 run_steps = {}    # id -> (title, steps) of the last finished runs
 requests = {}     # id -> open permission request, question or plan of a running task
 answered = collections.deque(maxlen=100)    # ids closed recently: a second tap stays silent
+series = {}       # session id -> requests settled since none of it was open, for the counter
 stop_notes = {}   # session id -> why the bot stopped it
 views = {}        # message id -> name of the view it shows
 usage_refresh = {"running": False, "tried": 0.0}
@@ -3418,15 +3430,66 @@ def open_request(sid, channel, progress, event):
             "description": str(request.get("description") or given.get("description") or ""),
             "deadline": answer_deadline(project), "message_id": None, "text": "", "shown": False,
             "index": 0, "answers": {}, "chosen": [], "patterns": patterns, "rules": rules, "closed": {},
-            "done": [], "files": [], "final": None, "plan_file": None, "sending": threading.Lock()}
+            "done": [], "files": [], "final": None, "plan_file": None, "sending": threading.Lock(),
+            "waiting": False, "dropped": False, "handed": None, "guard": False, "since": None}
     with lock:
         if channel.closed or closing:
             return    # nothing can be answered any more
         if sid in stopped:
             return channel.answer(ident, deny("The task was stopped."))
         progress.wait(1)
+        other = next((i for i in requests.values() if i["sid"] == sid), None)
+        if other:    # one at a time; the lock is shared, as they can share a message
+            item["waiting"], item["sending"] = True, other["sending"]
+        else:
+            series.pop(sid, None)
         requests[rid] = item
-    threading.Thread(target=present, args=(rid,), daemon=True).start()
+    if other:
+        threading.Thread(target=refresh_front, args=(sid,), daemon=True).start()
+    else:
+        threading.Thread(target=present, args=(rid,), daemon=True).start()
+
+
+def front_request(sid):
+    """The request of a session whose turn it is. Call with the lock held."""
+    return next((i for i in requests.values() if i["sid"] == sid and not i["dropped"]), None)
+
+
+def counter(item):
+    """"Request 2 of 3" above a request that is one of several."""
+    with lock:
+        before = series.get(item["sid"], 0)
+        total = before + sum(i["sid"] == item["sid"] for i in requests.values())
+    return f"**Request {before + 1} of {total}**\n" if total > 1 else ""
+
+
+def refresh_front(sid):
+    """The number of requests changed: write it into the message that is shown."""
+    with lock:
+        item = front_request(sid)
+    if not item:
+        return
+    with item["sending"]:
+        with lock:
+            if item["rid"] not in requests or item["waiting"] or item["dropped"] \
+                    or not item["shown"] or item["message_id"] is None:
+                return
+            index, message_id = item["index"], item["message_id"]
+        try:
+            text, rows, _ = compose(item)
+            with lock:
+                if index in item["closed"]:
+                    return
+                item["text"] = text
+            replace(message_id, text, rows)
+        except Exception as e:    # the message stays as it is
+            log("counter not updated:", type(e).__name__, e)
+            return
+        with lock:    # closed while it was being edited, and nothing else uses the message
+            note = None if item["rid"] in requests else item["closed"].get(index)
+            taken = any(i["message_id"] == message_id for i in requests.values())
+        if note is not None and not taken:
+            close_item(item, message_id, note)
 
 
 def question_rows(item):
@@ -3465,7 +3528,7 @@ def compose(item):
         if item["sid"] == state["current"]:
             hint += " A text message counts as your own answer."
         above = "\n".join(item["done"]) + "\n\n" if item["done"] else ""
-        return (f"{above}{head}\n{body}\n\n{hint}\nWithout an answer it is closed at {until}.",
+        return (f"{counter(item)}{above}{head}\n{body}\n\n{hint}\nWithout an answer it is closed at {until}.",
                 question_rows(item), file)
     if kind == "plan":
         body = visible_text(given.get("plan") or json.dumps(given, indent=1, ensure_ascii=False))
@@ -3477,7 +3540,7 @@ def compose(item):
         rows = [[("✅ Approve, continue in Auto", f"rq:{rid}:y")],
                 [("✏️ Approve, ask before commands", f"rq:{rid}:e")],
                 [("🔁 Keep planning", f"rq:{rid}:w")]]
-        return (f"📋 **{name}** has a plan\n{body}\n\nAn approval counts until this task is done.\n"
+        return (f"{counter(item)}📋 **{name}** has a plan\n{body}\n\nAn approval counts until this task is done.\n"
                 f"Without an answer it is not approved at {until}.", rows, file)
     body, extra = request_body(item["tool"], given)
     head = f"🔐 **{name}** wants to use {plain(item['tool'], 60)}" + (" (subagent)" if item["agent"] else "")
@@ -3497,7 +3560,7 @@ def compose(item):
         rows.append([("✅ Always in this project", f"rq:{rid}:a")])
     rows.append([("✏️ Deny and say why", f"rq:{rid}:w")])
     out.append(f"Without an answer it is denied at {until}.")
-    return "\n".join(out), rows, file
+    return counter(item) + "\n".join(out), rows, file
 
 
 def present(rid, again=False):
@@ -3513,7 +3576,7 @@ def present(rid, again=False):
 
 def send_request(rid, item, again):
     with lock:
-        if rid not in requests or again and not item["shown"]:
+        if rid not in requests or item["waiting"] or item["dropped"] or again and not item["shown"]:
             return
         index, old = item["index"], item["message_id"]    # old: a question that is shown already
     try:
@@ -3546,9 +3609,18 @@ def send_request(rid, item, again):
         if again:
             return    # the earlier message is still there
         return settle(rid, "⛔ Denied, the request could not be shown.", deny("The request could not be shown."))
-    if not msg:
-        return    # waits in the outbox
+    if not msg:    # waits in the outbox
+        with lock:
+            handed, item["handed"] = item["handed"], None
+            if handed:
+                item.update(message_id=None, guard=False)
+        if handed:
+            close_item(*handed)
+        return
     with lock:
+        item["handed"] = None
+        if item["guard"] and item["since"] is None:
+            item["since"] = time.monotonic()
         note = item["closed"].get(index)
         # A question that went on meanwhile continues in the new message.
         adopt = again and rid in requests and state["tidy"]
@@ -3589,15 +3661,38 @@ def settle(rid, note, response=None, decision=None):
             return False
         answered.append(rid)
         item["closed"][item["index"]] = note
-        message_id, progress = item["message_id"], item["progress"]
+        sid, message_id, progress = item["sid"], item["message_id"], item["progress"]
         progress.wait(-1)
         if decision and state["tidy"]:
             item["final"] = decision["short"]
             progress.decide(decision)
+        handed, item["handed"] = item["handed"], None
+        if handed:    # its turn came, but it was never displayed: the message still is the earlier one's
+            message_id = None
+        series[sid] = series.get(sid, 0) + 1
+        head, following, handover = front_request(sid), None, False
+        if head and head["waiting"]:
+            following = head["rid"]
+            head.update(waiting=False, deadline=answer_deadline(head["project"]))
+            handover = bool(not item["waiting"] and item["final"] is not None and item["shown"] and message_id)
+            if handover:    # the same message goes on with the next request
+                head.update(message_id=message_id, handed=(item, message_id, note), guard=True)
+        if not any(i["sid"] == sid for i in requests.values()):
+            series.pop(sid, None)
     if response:
         item["channel"].answer(item["ident"], response)
     log("request closed:", item["tool"], response["behavior"] if response else "without reply")
-    close_item(item, message_id, note)
+    if handed:
+        close_item(*handed)
+    if handover:
+        for file_id in item["files"]:
+            remove_message(file_id)
+    else:
+        close_item(item, message_id, note)
+    if following:
+        threading.Thread(target=present, args=(following,), daemon=True).start()
+    elif head:
+        threading.Thread(target=refresh_front, args=(sid,), daemon=True).start()
     return True
 
 
@@ -3623,9 +3718,11 @@ def why(text):
 
 
 def close_requests(sid, note):
-    with lock:
+    with lock:    # dropped: none of them gets a turn any more
         found = [rid for rid, item in requests.items() if item["sid"] == sid]
-    for rid in found:
+        for rid in found:
+            requests[rid]["dropped"] = True
+    for rid in reversed(found):    # the shown one last
         settle(rid, note, deny("The task has ended, this was not allowed."))
 
 
@@ -3703,6 +3800,13 @@ def decide(rid, code):
             if rid not in requests:
                 return
             stored = [p for p in item["patterns"] if add_rule(item["project"], p, "allow")]
+            allowed = {r["pattern"] for r, _ in effective_rules(item["project"])
+                       if r["action"] == "allow" and not r.get("hours")} & set(stored)
+            covered = [i for i in requests.values()
+                       if i["sid"] == item["sid"] and i["waiting"] and i["kind"] == "permission"
+                       and i["patterns"] and set(i["patterns"]) <= allowed]
+            for other in covered:
+                other["dropped"] = True    # it never gets a turn
         allow["updatedPermissions"] = [{"type": "addRules", "rules": item["rules"], "behavior": "allow",
                                         "destination": "session"}]
         note = f"✅ Always allowed in {item['project']}: {', '.join(stored)}"
@@ -3712,6 +3816,9 @@ def decide(rid, code):
             note = "✅ Allowed. Not every rule was stored, the project has too many."
             short = f"✅ Allowed, not every rule was stored: {quoted(item)}"
         settle(rid, note, allow, decided(short, "Always", verdict="allowed"))
+        for other in covered:
+            settle(other["rid"], note, {"behavior": "allow", "updatedInput": other["input"]},
+                   decided(f"✅ Always in {other['project']}: {quoted(other)}", "Always", verdict="allowed"))
     elif kind == "plan" and code in ("y", "e"):
         mode = "auto" if code == "y" else "acceptEdits"
         allow["updatedPermissions"] = [{"type": "setMode", "mode": mode, "destination": "session"}]
@@ -3731,6 +3838,11 @@ def request_action(arg):
     with lock:
         item = requests.get(rid)
         gone = not item and rid in answered
+        early = bool(item) and (item["waiting"] or code in ("y", "a", "e", "n") and item["kind"] != "question"
+                                and item["guard"] and (item["since"] is None
+                                                       or time.monotonic() - item["since"] < TAP_GUARD))
+    if early:    # a double tap must not decide the request that followed
+        return
     if not item:
         if gone:
             return
@@ -3820,7 +3932,8 @@ def answer_by_text(text):
 
 def expire_requests():
     with lock:
-        due = [(rid, item["kind"]) for rid, item in requests.items() if time.time() >= item["deadline"]]
+        due = [(rid, item["kind"]) for rid, item in requests.items()
+               if not item["waiting"] and time.time() >= item["deadline"]]
     for rid, kind in due:
         if kind == "question":
             why = ("The user did not answer in time. Do not ask again; decide yourself if that is safe, "
@@ -8376,8 +8489,11 @@ INPUT_HANDLERS.update(project=input_project, clone=input_clone, commit=input_com
 ROADMAP_MARKS = {"idea": "💡", "planning": "📝", "planned": "📋", "in_progress": "⏳", "done": "✅", "dropped": "✖"}
 ROADMAP_WORDS = {"idea": "idea", "planning": "being planned", "planned": "planned",
                  "in_progress": "in progress", "done": "done", "dropped": "dropped"}
+ROADMAP_UNSTARTED = ("idea", "planning", "planned")    # can still be done outside the roadmap
+OUTSIDE_FACT = "Done outside the roadmap"
+OUTSIDE_RESULT = f"{OUTSIDE_FACT}, marked by the user"
 ROADMAP_WRITES = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
-                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky")
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy")
 ROADMAP_ACTIONS = ("rm", "rml", "rmt", "rmr", "rmw", *ROADMAP_WRITES)
 PLAN_TITLES = {"acceptance": "Done when", "steps": "Steps", "out_of_scope": "Not part of it",
                "assumptions": "Assumptions", "open_questions": "Open questions"}
@@ -8529,7 +8645,9 @@ def roadmap_page(project, task_id, note=""):
         facts.append(fact("Approved", "yes"))
     elif unapproved(data, task):
         facts.append("⚠️ Started without your approval")
-    if not foreign and task.get("origin") == "direct":
+    if not foreign and task.get("outside"):
+        facts.append(OUTSIDE_FACT)
+    elif not foreign and task.get("origin") == "direct":
         facts.append("Direct order" + (", checked by its own session" if status == "done" else ""))
     out = [tile(f"{ROADMAP_MARKS[status]} **#{task['id']} {bare(plain_line(task['title']))}**", *facts)]
     if task["text"]:
@@ -8552,6 +8670,8 @@ def roadmap_page(project, task_id, note=""):
         rows.append([("💬 Discuss with Claude", f"rmw:{ident}")])
     else:
         rows += roadmap_plan_buttons(project, data, task)
+        if status in ROADMAP_UNSTARTED:
+            rows.append([("\u2611\ufe0f Already done", f"rmf:{ident}")])
         if status == "in_progress":
             rows.append([("✔️ Mark done", f"rmx:{ident}"), ("⏸ Pause", f"rmh:{ident}")])
         if status in ROADMAP_OPEN:
@@ -8623,6 +8743,51 @@ def roadmap_delete_now(project, task_id, digest):
     names = [v["name"] for v in data["versions"]]
     roadmap_list(project, version_ref(names.index(task["version"]), task["version"]),
                  note=f"🗑 #{task['id']} deleted.")
+
+
+def roadmap_outside_page(project, task_id):
+    """The question before a task counts as done elsewhere."""
+    scope = key(project)
+    data = roadmap_load(PROJECTS / project)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task:
+        return roadmap_show(project, note="That task no longer exists.")
+    if task["status"] not in ROADMAP_UNSTARTED:
+        return roadmap_page(project, task_id, f"This task is {ROADMAP_WORDS[task['status']]}, "
+                                              "there is nothing to confirm.")
+    text = roadmap_tile(project, fact("Task", f"#{task['id']} {plain_line(task['title'])}"),
+                        fact("Status", ROADMAP_WORDS[task["status"]]), title_="\u2611\ufe0f Already done")
+    text += "\n\nThe bot does not check the work or Git."
+    ident = f"{scope}:{task['id']}"
+    show(text, [[("\u2611\ufe0f Yes, already done", f"rmfy:{ident}:{roadmap_delete_digest(task)}")],
+                [("\u2b05\ufe0f Back", f"rmt:{ident}")]], name="page")
+
+
+def roadmap_outside_now(project, task_id, digest):
+    path = PROJECTS / project
+    data = roadmap_load(path)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task:
+        return roadmap_show(project, note="That task no longer exists.")
+    if task["status"] == "done":    # a double tap
+        return roadmap_page(project, task_id)
+    if roadmap_delete_digest(task) != digest:
+        return roadmap_page(project, task_id, "\u26a0\ufe0f The task has changed. This is how it is now.")
+    with lock:
+        stuck = any(session_busy(sid) for sid in bound_sessions(project, task["id"], True))
+    if stuck:
+        return roadmap_page(project, task_id, "\u26a0\ufe0f Stop it first: a session of this task still has work.")
+    try:
+        task = roadmap_outside(path, task_id, digest)
+    except RoadmapError as e:
+        return roadmap_page(project, task_id, f"\u26a0\ufe0f {e}.")
+    with lock:
+        for sid in bound_sessions(project, task["id"]):
+            if task_binding(sid)["phase"] == "plan":
+                state["sessions"][sid]["task"]["phase"] = "work"
+        save()
+    if not roadmap_offer_close(project, task):
+        roadmap_page(project, task_id)
 
 
 def roadmap_targets(data, task):
@@ -8883,7 +9048,7 @@ def planning_sessions(project, task_id):
 
 def unapproved(data, task):
     return task["status"] in ("in_progress", "done") and task.get("origin") != "direct" \
-        and not roadmap_approved(data, task, APPROVALS_FILE)
+        and not task.get("outside") and not roadmap_approved(data, task, APPROVALS_FILE)
 
 
 def roadmap_blocks(project, binding):
@@ -9087,14 +9252,21 @@ def roadmap_status(project, task_id, name):
     else:
         task = roadmap_pause(path, task_id)
         pilot_hold(project, task["id"])
-    if name in ("rmx", "rmd"):
-        data = roadmap_load(path)
-        names = [v["name"] for v in data["versions"]]
-        if roadmap_version(data, task["version"])["status"] == "open" and not roadmap_tasks(data, task["version"]):
-            close_offered(data, task["version"])
-            return roadmap_close_page(project, version_ref(names.index(task["version"]), task["version"]),
-                                      note=f"{ROADMAP_MARKS[task['status']]} #{task['id']} was the last open task.")
+    if name in ("rmx", "rmd") and roadmap_offer_close(project, task):
+        return
     roadmap_page(project, str(task["id"]))
+
+
+def roadmap_offer_close(project, task):
+    """Asks to close the version if this was its last open task; True if it did."""
+    data = roadmap_load(PROJECTS / project)
+    names = [v["name"] for v in data["versions"]]
+    if roadmap_version(data, task["version"])["status"] != "open" or roadmap_tasks(data, task["version"]):
+        return False
+    close_offered(data, task["version"])
+    roadmap_close_page(project, version_ref(names.index(task["version"]), task["version"]),
+                       note=f"{ROADMAP_MARKS[task['status']]} #{task['id']} was the last open task.")
+    return True
 
 
 def roadmap_action(name, arg):
@@ -9130,6 +9302,10 @@ def roadmap_action(name, arg):
             roadmap_delete_page(project, first)
         elif name == "rmky":
             roadmap_delete_now(project, first, second)
+        elif name == "rmf":
+            roadmap_outside_page(project, first)
+        elif name == "rmfy":
+            roadmap_outside_now(project, first, second)
         elif name == "rma":
             roadmap_adding(project, first)
         elif name == "rmn":
@@ -10021,8 +10197,10 @@ def suggestion_action(arg):
 def needs_items():
     """Everything that waits for the user, as (button text, callback data)."""
     with lock:
-        out = [(("❓ " if i["kind"] == "question" else "\U0001f510 ") + label(i["sid"]), f"nd:q:{rid}")
-               for rid, i in requests.items()]
+        count = collections.Counter(i["sid"] for i in requests.values())
+        out = [(("❓ " if i["kind"] == "question" else "\U0001f510 ")
+                + (f"({count[i['sid']]} requests) " if count[i["sid"]] > 1 else "") + label(i["sid"]),
+                f"nd:q:{rid}") for rid, i in requests.items() if not i["waiting"]]
         out += [(f"\U0001f440 #{c['id']} {c['title']}", f"nd:c:{cid}") for cid, c in state["checks"].items()
                 if c["phase"] in ("user", "commit", "stuck")]
         out += [("\U0001f4cd Where does this belong?", f"nd:r:{k}") for k in state["routes"]]

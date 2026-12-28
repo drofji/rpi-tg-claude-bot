@@ -85,8 +85,13 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   is appended to; removing lines replaces the file atomically, only if it still
   matches the preview (digest), never a symlink or a non-UTF-8 file.
 - The session view reads only the last 2 MB of a transcript. Opening a session
-  moves its progress message (reporter thread) and sends its open requests
+  moves its progress message (reporter thread) and sends its shown request
   again (same request id, the old message is deleted).
+- Requests of one session are shown one at a time (`open_request`, `settle`):
+  the oldest is the front, the others are `waiting` (no message, no time limit).
+  With the tidy chat a decided message is handed over to the next request; its
+  allow and deny buttons count only after `TAP_GUARD`. The counter lives in
+  `series` (memory only). `close_requests` marks all as `dropped` first.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
@@ -162,6 +167,9 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - `roadmap_delete` (buttons `rmk:`, `rmky:` with a digest of title, text, plan
   and state) removes a task and its approval; `next_id` stays. The tool refuses
   `delete`.
+- `roadmap_outside` (buttons `rmf:`, `rmfy:` with the same digest) marks an
+  unstarted task done for work outside the roadmap, without any check. It sets
+  the key `outside` (removed by Reopen); such a task never counts as unapproved.
 - `start`, `done`, `add` with `"now": true`, `suggest` and `verdict` of that tool go
   through `bot.sock` to the bot (`TASK_OPS`); outside a run they are refused.
   A task keeps the extra key `origin: direct`; the file format stays 1.
@@ -220,6 +228,7 @@ Optional:
   checks and at Git while a commit or push is missing
 - `PILOT_EVERY` (default 60 s): steps of the autopilot; `PILOT_NIGHT=off`: its
   summaries also at night (tests)
+- `TAP_GUARD` (default 1 s): see requests under Behaviour; lower only for tests
 - `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
   (default 10 s between status checks; lower only for tests)
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
@@ -230,4 +239,4 @@ Optional:
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
-`ROUTE_MODEL`, `PILOT_EVERY` or `PILOT_NIGHT`.
+`ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT` or `TAP_GUARD`.

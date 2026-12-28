@@ -83,7 +83,7 @@ class BotCase(unittest.TestCase):
                "FAKE_UPDATES": str(self.tmp / "updates"),
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
-               "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", **self.env}
+               "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", "TAP_GUARD": "0.05", **self.env}
         self.output = open(self.tmp / "bot.log", "a")
         self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT)], env=env,
                                      stdout=self.output, stderr=subprocess.STDOUT)
@@ -1399,16 +1399,19 @@ class ApprovalTests(RequestCase):
         self.assertIn("Approvals are switched off", self.reply()["message"])
         self.assertNotIn("wants to use", " ".join(self.tg.texts("sendMessage")))
 
-    def test_two_at_once_answered_in_reverse(self):
+    def test_two_at_once_are_answered_in_turn(self):
         self.start(old_state())
         self.message("asktwice")
-        first, second = self.shown("first one"), self.shown("second one")
-        self.assertIn("(subagent)", second["text"])
-        self.answer(second, "✅ Allow once")
+        first = self.shown("Request 1 of 2")
+        self.assertIn("first one", first["text"])
         self.answer(first, "❌ Deny")
+        second = self.shown("second one")
+        self.assertIn("(subagent)", second["text"])
+        time.sleep(0.2)
+        self.answer(second, "✅ Allow once")
         self.said("answer to asktwice")
         self.assertEqual([(r["request_id"], r["response"]["behavior"]) for r in self.replies(2)],
-                         [("r2", "allow"), ("r1", "deny")])
+                         [("r1", "deny"), ("r2", "allow")])
 
     def test_stop_closes_the_request(self):
         self.start(old_state())
@@ -2386,6 +2389,184 @@ class TidyCase(RequestCase):
 
     def done(self):
         self.until(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+
+def asked(command, *rules):
+    """One entry of series.json; rules: what "Always" would allow."""
+    found = {"permission_suggestions": [{"type": "addRules", "behavior": "allow", "destination": "localSettings",
+                                         "rules": [{"toolName": "Bash", "ruleContent": r} for r in rules]}]}
+    return ["Bash", {"command": command}, found if rules else {}]
+
+
+ASK = ["AskUserQuestion", {"questions": [{"question": "Which colour?", "header": "", "multiSelect": False,
+                                          "options": [{"label": "Red"}, {"label": "Blue"}]}]}, {}]
+
+
+class SeriesCase(TidyCase):
+    def series(self, *asked):
+        (self.tmp / "series.json").write_text(json.dumps(asked))
+        self.message("series")
+
+    def step(self, part, label, icon="🔐"):
+        """Wait for the request, let the tap guard pass, tap."""
+        view = self.shown(part)
+        time.sleep(0.2)
+        self.answer(view, label, icon)
+        return view
+
+    def results(self, count):
+        return [(r["request_id"], r["response"]["behavior"]) for r in self.replies(count)]
+
+    def ident(self, view):
+        return view.get("message_id_sent") or view["message_id"]
+
+    def asking(self):
+        """The messages that carry buttons of a request."""
+        return [i for i, m in self.tg.visible() if any(str(b).startswith("rq:") for b in self.data(m))]
+
+    def data(self, message):
+        return self.buttons({"reply_markup": {"inline_keyboard": message["buttons"]}}) if message["buttons"] else []
+
+
+class SeriesTests(SeriesCase):
+    def test_one_message_steps_through_all(self):
+        self.begin()
+        self.series(asked("one"), ASK, asked("three"))
+        view = self.shown("Request 1 of 3")
+        ident = self.ident(view)
+        self.assertIn("one", view["text"])
+        self.assertEqual(len([t for t in self.tg.texts("sendMessage") if "wants to use" in t or "asks" in t]), 1)
+        time.sleep(0.2)
+        self.answer(view, "✅ Allow once")
+        second = self.step("Request 2 of 3", "Blue", "❓")
+        self.assertEqual(self.ident(second), ident)
+        third = self.step("Request 3 of 3", "❌ Deny")
+        self.assertEqual(self.ident(third), ident)
+        self.said("answer to series")
+        self.assertEqual(self.results(3), [("r1", "allow"), ("r2", "allow"), ("r3", "deny")])
+        self.assertEqual(self.replies(3)[1]["response"]["updatedInput"]["answers"], {"Which colour?": "Blue"})
+        self.until(lambda: self.having("2 allowed") or self.having("1 allowed, 1 denied"), "summary")
+        self.assertIn("➡️ Which colour?: Blue", self.chat()[-1])
+
+    def test_the_counter_grows(self):
+        self.begin()
+        self.series(asked("one"), asked("two"))
+        self.shown("Request 1 of 2")
+        self.assertNotIn("Request 1 of 3", " ".join(self.tg.texts()))
+        self.assertEqual(len(self.asking()), 1)
+
+    def test_stop_denies_all_and_shows_no_next(self):
+        self.begin()
+        self.series(asked("one"), asked("two"), asked("three"))
+        self.shown("Request 1 of 3")
+        self.message("/stop")
+        self.until(lambda: self.having("Stopped."), "stopped")
+        self.closed("Closed, the task was stopped.")
+        self.done()
+        self.assertEqual(self.asking(), [])
+        texts = " ".join(p.get("text", "") for m in ("sendMessage", "editMessageText") for p in self.tg.of(m))
+        self.assertNotIn("two", texts)
+        self.assertNotIn("Request 2 of", texts)
+        path = self.tmp / "replies.log"
+        sent = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        self.assertNotIn("allow", [r["response"]["behavior"] for r in sent])
+
+    def test_always_covers_identical_patterns_only(self):
+        self.begin()
+        self.series(asked("mkdir a", "mkdir *"), asked("mkdir b", "mkdir *"), asked("mkdir c"),
+                    asked("mkdir d && touch e", "mkdir *", "touch e"), asked("touch f", "touch f"))
+        self.step("Request 1 of 5", "✅ Always in this project")
+        self.step("Request 3 of 5", "❌ Deny")
+        self.step("Request 4 of 5", "❌ Deny")
+        self.step("Request 5 of 5", "❌ Deny")
+        self.said("answer to series")
+        self.assertEqual(dict(self.results(5)), {"r1": "allow", "r2": "allow", "r3": "deny", "r4": "deny",
+                                                 "r5": "deny"})
+        second = next(r for r in self.replies(5) if r["request_id"] == "r2")["response"]
+        self.assertEqual(second["updatedInput"], {"command": "mkdir b"})
+
+    def test_requests_with_files(self):
+        self.begin()
+        self.series(asked("echo " + "x" * 5000), asked("echo " + "y" * 5000), asked("last"))
+        self.step("Request 1 of 3", "✅ Allow once")
+        self.step("Request 2 of 3", "✅ Allow once")
+        self.until(lambda: len(self.having("(file)")) <= 1, "first file gone")
+        self.step("Request 3 of 3", "✅ Allow once")
+        self.said("answer to series")
+        self.assertEqual(self.results(3), [("r1", "allow"), ("r2", "allow"), ("r3", "allow")])
+        self.assertEqual(len(self.tg.of("sendDocument")), 2)
+        self.until(lambda: not self.having("(file)"), "files gone")
+
+    def test_without_tidy_every_request_is_a_new_message(self):
+        self.start(old_state(whatsnew=VERSION, tidy=False))
+        self.series(asked("one"), asked("two"))
+        first = self.step("Request 1 of 2", "✅ Allow once")
+        second = self.step("Request 2 of 2", "❌ Deny")
+        self.assertNotEqual(self.ident(first), self.ident(second))
+        self.closed("Allowed once.")
+        self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "deny")])
+
+    def test_sessions_have_their_own_series(self):
+        self.begin()
+        self.series(asked("one"), asked("two"))
+        first = self.shown("Request 1 of 2")
+        self.press("use:00000009-0000-0000-0000-000000000000")
+        self.sync()
+        (self.tmp / "series.json").write_text(json.dumps([asked("other")]))
+        self.message("series")
+        other = self.shown("other")
+        self.assertNotIn("Request", other["text"])
+        self.assertNotEqual(self.ident(first), self.ident(other))
+        time.sleep(0.2)
+        self.answer(other, "❌ Deny")
+        self.assertEqual(self.results(1), [("r1", "deny")])
+        self.step("Request 1 of 2", "✅ Allow once")
+        self.step("Request 2 of 2", "✅ Allow once")
+        self.assertEqual(self.results(3)[1:], [("r1", "allow"), ("r2", "allow")])
+
+
+class SeriesTimeTests(SeriesCase):
+    env = {"TIME_FACTOR": "0.0007"}    # 1 h -> 2.5 s
+
+    def test_waiting_does_not_expire_and_gets_its_full_time(self):
+        self.begin()
+        self.series(asked("one"), asked("two"))
+        view = self.shown("Request 1 of 2")
+        time.sleep(1.6)
+        self.answer(view, "✅ Allow once")
+        second = self.shown("Request 2 of 2")
+        time.sleep(1.6)    # longer than its time, counted from the start
+        self.answer(second, "✅ Allow once")
+        self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "allow")])
+
+    def test_timeout_shows_the_next_in_a_new_message(self):
+        self.begin()
+        self.series(asked("one"), asked("two"))
+        first = self.shown("Request 1 of 2")
+        second = self.shown("Request 2 of 2")
+        self.assertNotEqual(self.ident(first), self.ident(second))
+        self.assertEqual(len(self.replies(1)), 1)
+        began = time.time()
+        self.assertEqual(self.results(2), [("r1", "deny"), ("r2", "deny")])
+        self.assertGreater(time.time() - began, 1.5)
+
+
+class SeriesGuardTests(SeriesCase):
+    env = {"TAP_GUARD": "3"}
+
+    def test_a_double_tap_does_not_decide_the_next(self):
+        self.begin()
+        self.series(asked("one"), asked("two"))
+        self.answer(self.shown("Request 1 of 2"), "✅ Allow once")
+        second = self.shown("Request 2 of 2")
+        self.answer(second, "✅ Allow once")
+        self.answer(second, "❌ Deny")
+        self.sync()
+        time.sleep(0.3)
+        self.assertEqual(len(self.replies(1)), 1)
+        time.sleep(3)
+        self.answer(second, "❌ Deny")
+        self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "deny")])
 
 
 class TidyMenuTests(TidyCase):
@@ -3483,7 +3664,7 @@ class RoadmapDeleteTests(RoadmapCase):
         self.page(f"rma:{DEMO}")
         self.typed("Next")
         self.assertEqual(self.data_()["tasks"][0]["id"], 5)
-        for old in ("rmt", "rms", "rmu", "rmy", "rmv", "rmp", "rme", "rmx", "rmd", "rmo", "rmh", "rmk"):
+        for old in ("rmt", "rms", "rmu", "rmy", "rmv", "rmp", "rme", "rmx", "rmd", "rmo", "rmh", "rmk", "rmf"):
             self.assertIn("no longer exists", self.page(f"{old}:{DEMO}:1:00000000")[0]
                           if old in ("rms", "rmu", "rmy") else self.page(f"{old}:{DEMO}:1")[0], old)
         self.assert_short_buttons()
@@ -3549,6 +3730,84 @@ class RoadmapDeleteTests(RoadmapCase):
         self.assertIn(f"rmk:{DEMO}:1", self.buttons(sent[-1]))
 
 
+class RoadmapOutsideTests(RoadmapCase):
+    ready, set_status, bind = (RoadmapDeleteTests.ready, RoadmapDeleteTests.set_status,
+                               RoadmapDeleteTests.bind)
+    RESULT = "Done outside the roadmap, marked by the user"
+
+    def confirm(self, number):
+        text, buttons = self.page(f"rmf:{DEMO}:{number}")
+        self.assertIn("does not check the work or Git", text)
+        self.assertIn(f"rmt:{DEMO}:{number}", buttons)
+        return self.one(buttons, f"rmfy:{DEMO}:{number}:")
+
+    def task(self, number=1):
+        return next(t for t in self.data_()["tasks"] if t["id"] == number)
+
+    def test_button_only_for_unstarted_tasks(self):
+        self.ready("Feature")
+        for status in ("idea", "planning", "planned", "in_progress", "done", "dropped"):
+            self.set_status(1, status)
+            unstarted = status in ("idea", "planning", "planned")
+            self.assertEqual(f"rmf:{DEMO}:1" in self.page(f"rmt:{DEMO}:1")[1], unstarted, status)
+            before = self.file.read_bytes()
+            buttons = self.page(f"rmf:{DEMO}:1")[1]
+            self.assertEqual(any(d.startswith("rmfy:") for d in buttons), unstarted, status)
+            self.assertEqual(self.file.read_bytes(), before)
+
+    def test_done_and_reopened(self):
+        self.ready("Feature", "Other")
+        for status in ("idea", "planning", "planned"):
+            self.set_status(1, status)
+            data = self.confirm(1)
+            text = self.page(data)[0]
+            task = self.task()
+            self.assertEqual((task["status"], task["result"], task["outside"]), ("done", self.RESULT, True))
+            self.assertIn(self.RESULT, [h["what"] for h in task["history"]])
+            self.assertIn("Done outside the roadmap", text)
+            self.assertNotIn("without your approval", text)
+            listed = self.page(self.one(self.page(f"rm:{DEMO}")[1], "rml:"))[0]
+            self.assertNotIn("without your approval", listed)
+            before = self.file.read_bytes()
+            self.assertNotIn("\u26a0", self.page(data)[0])    # a double tap
+            self.assertEqual(self.file.read_bytes(), before)
+            self.page(f"rmo:{DEMO}:1")
+            self.assertEqual(self.task()["status"], "idea")
+            self.assertNotIn("outside", self.task())
+
+    def test_outdated_confirmation(self):
+        self.ready("Feature")
+        data = self.confirm(1)
+        self.set_status(1, "planning")
+        before = self.file.read_bytes()
+        self.assertIn("has changed", self.page(data)[0])
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_planning_session_is_unlocked(self):
+        self.ready("Feature", "Other")
+        self.bind(1)
+        self.page(self.confirm(1))
+        self.assertEqual(self.state()["sessions"][SID]["task"], {"id": 1, "phase": "work"})
+
+    def test_busy_session_refuses(self):
+        self.ready("Feature")
+        self.bind(1)
+        data = self.confirm(1)
+        self.message("slow one")
+        self.wait(self.claude_calls, "claude")
+        before = self.file.read_bytes()
+        self.tap(data)    # the progress message comes in between, so no page()
+        self.said("Stop it first")
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(self.state()["sessions"][SID]["task"]["phase"], "plan")
+
+    def test_last_task_offers_closing(self):
+        self.ready("Feature")
+        text, buttons = self.page(self.confirm(1))
+        self.assertIn("was the last open task", text)
+        self.assertTrue(any(d.startswith("rmcy:") for d in buttons), buttons)
+
+
 class ForeignTests(RoadmapCase):
     def test_read_only(self):
         folder = self.demo / ".claude"
@@ -3559,7 +3818,7 @@ class ForeignTests(RoadmapCase):
         before = {p.name: p.read_bytes() for p in folder.iterdir()}
         self.begin()
         writes = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
-                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky")
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy")
 
         def read_only(found):
             self.assertFalse([d for d in found[1] if d.split(":")[0] in writes], found)
@@ -3575,7 +3834,8 @@ class ForeignTests(RoadmapCase):
         for data in ("rma", "rmn"):
             self.assertIn("only reads it", self.page(f"{data}:{DEMO}")[0])
         self.assertIn("only reads it", self.page(f"rmd:{DEMO}:5")[0])
-        for data in (f"rmk:{DEMO}:5", f"rmky:{DEMO}:5:00000000"):
+        for data in (f"rmk:{DEMO}:5", f"rmky:{DEMO}:5:00000000",
+                     f"rmf:{DEMO}:5", f"rmfy:{DEMO}:5:00000000"):
             self.assertIn("only reads it", self.page(data)[0])
         self.assertNotIn("input", self.state())
         self.tap(f"rmw:{DEMO}:5")

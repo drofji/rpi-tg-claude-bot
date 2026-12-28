@@ -354,6 +354,9 @@ work. If Git does not ignore the file, the screen warns and offers to fix
 - `🔓 End planning` unlocks the session without approving anything.
 - A task page shows everything about a task, also of done or dropped tasks and
   closed versions, including its history.
+- `☑️ Already done` on a task that is not started yet (idea, being planned or
+  planned) marks it done after a second tap, for work that happened outside the
+  roadmap. The bot checks neither the work nor Git. `↩️ Reopen` takes it back.
 - `🗑 Delete` on a task page removes the task and its approval for good, after a
   confirmation (`✖ Drop` keeps it in the history instead). Its number is not used
   again. A session bound to the task is released; while it still has work, stop
@@ -483,6 +486,12 @@ ones as a file) with `Allow once`, `Deny` and `Deny and say why`. Where Claude
 suggests a rule, `Always in this project` stores exactly the rules shown. Only a
 button gives permission, never a text message. `Permissions` → `Approvals` →
 `deny automatically` turns the questions for permission off.
+
+Several requests of one session come one at a time in one message, marked
+`Request 2 of 3`. The next one's time limit starts when it is shown, and a tap
+right after it appears is ignored. `Always` also allows waiting requests covered
+by the stored rules. Stopping the task denies all of them. Without the tidy chat
+each request gets its own message, still one after the other.
 
 Claude's questions come one at a time with a button per option, `Own answer` and
 `Skip`; a plain text message answers a question of the active session. A plan
