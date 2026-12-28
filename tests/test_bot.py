@@ -28,6 +28,8 @@ USER = 123456789
 TOKEN = "test-token"
 VERSION = re.search(r'__version__ = "([^"]+)"', BOT.read_text())[1]
 WORK_BLOCK = re.compile(r"\n\n<work-rules>\n.*?\n</work-rules>", re.S)
+ROADMAP_EDIT = re.compile(r"Edit\(//.*(/\.claude/ROADMAP\.json|/state/\*\*)\)")    # in every run
+ROADMAP_BLOCK = re.compile(r"\n\n<roadmap-rules>\n.*?\n</roadmap-rules>", re.S)
 PROJECT_BLOCK = re.compile(r"\n\n<project-rules>\n.*?\n</project-rules>", re.S)
 
 # Runs bot.py with an "updates" module controlled by files of the test.
@@ -144,7 +146,8 @@ class BotCase(unittest.TestCase):
             return []
         if not raw:
             for call in calls:
-                call["prompt"] = PROJECT_BLOCK.sub("", WORK_BLOCK.sub("", call["prompt"]))
+                for block in (WORK_BLOCK, ROADMAP_BLOCK, PROJECT_BLOCK):
+                    call["prompt"] = block.sub("", call["prompt"])
         return calls
 
     def updates_log(self):
@@ -1070,7 +1073,9 @@ class SettingsCase(FeatureCase):
         permissions = settings.get("permissions", {})
         if "Bash(claude *)" in permissions.get("ask", []):
             permissions["ask"].remove("Bash(claude *)")
-        permissions["allow"] = [p for p in permissions.get("allow", []) if not p.endswith("bot.py --projects *)")]
+        permissions["allow"] = [p for p in permissions.get("allow", [])
+                                if not p.endswith(("bot.py --projects *)", "bot.py --roadmap *)"))]
+        permissions["deny"] = [p for p in permissions.get("deny", []) if not ROADMAP_EDIT.fullmatch(p)]
         settings["permissions"] = {k: v for k, v in permissions.items() if v}
         hooks = settings.get("hooks")
         if hooks:
@@ -1821,7 +1826,7 @@ class WorkTests(SettingsCase):
                      "report failures honestly"):
             self.assertIn(part, first)
         self.assertNotIn("README", first)
-        self.assertLess(len(first.split()), 160)
+        self.assertLess(len(ROADMAP_BLOCK.sub("", first).split()), 160)
         self.assertIn("one per ```sh block", first)
         self.assertEqual(self.raw("two"), "two")
         self.tap(f"sv:{DEMO}:readme:yes", "sv:-:execmodel:default", "sv:-:execeffort:default")
@@ -1900,14 +1905,15 @@ class WorkTests(SettingsCase):
         call = self.run_prompt("one")
         settings = json.loads(self.option(call, "--settings"))
         self.assertEqual(settings["permissions"]["ask"], ["Bash(claude *)"])
-        self.assertEqual(sorted(settings["permissions"]), ["allow", "ask"])    # allow: the --projects tool
+        self.assertEqual(sorted(settings["permissions"]), ["allow", "ask", "deny"])    # the tools, the roadmap file
         self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Agent")
         self.assertEqual(hook_snapshot(settings), {"rules": [], "agents": {
             "worker": {"model": "sonnet", "effort": "low"}, "planner": {"model": "opus", "effort": "high"},
             "nested": False}})
         self.tap("sv:-:subsessions:deny")
         settings = json.loads(self.option(self.run_prompt("two"), "--settings"))
-        self.assertEqual(settings["permissions"]["deny"], ["Bash(claude *)"])
+        self.assertEqual([p for p in settings["permissions"]["deny"] if not ROADMAP_EDIT.fullmatch(p)],
+                         ["Bash(claude *)"])
         self.assertEqual([r["pattern"] for r in hook_snapshot(settings)["rules"]], ["Bash(claude *)"])
         self.assertEqual(settings["hooks"]["PreToolUse"][0]["matcher"], "Bash|Agent")
         self.tap("rn:-")
@@ -2314,8 +2320,8 @@ class SettingsPageTests(SettingsCase):
 
     def test_every_setting_is_reachable(self):
         self.start(old_state())
-        self.assertEqual(self.crawl("settings"), self.names())
-        self.assertEqual(self.crawl(f"sg:{DEMO}"), self.names() - {"routemodel"})
+        self.assertEqual(self.crawl("settings"), self.names() - {"autopilot"})    # only per project
+        self.assertEqual(self.crawl(f"sg:{DEMO}"), self.names() - {"routemodel", "review"})
         self.assert_short_buttons()
 
     def test_summary_saved_line_and_differences(self):
@@ -2669,7 +2675,8 @@ class TidyMoveTests(InProcess, unittest.TestCase):
             self.assertEqual(there, set(), round_)
 
 
-MAIN = [["🗺 Tasks", "📁 Projects"], ["⛔ Stop", "⋯ More"]]
+MAIN = [["🗺 Tasks", "📁 Projects"], ["\U0001f514 Needs you", "⛔ Stop"],
+        ["\U0001f319 Autopilot", "⋯ More"]]
 MORE = [["💬 Sessions", "➕ New", "🎛 Settings"], ["⏰ Send later", "🕒 Scheduled", "📊 Usage"],
         ["🔄 Updates", "ℹ️ Status", "❓ Help"], ["⬅️ Main menu"]]
 IN_SESSION = [["📜 History", "✏️ Rename", "🗜 Compact"], ["🗑 Delete", "➕ New here", "⛔ Stop"],
@@ -3318,7 +3325,7 @@ class RoadmapFlowTests(RoadmapCase):
         return self.buttons(found)
 
     def test_plan_approve_start_done_close(self):
-        self.ready("roadmapplan:1")
+        self.ready("roadmapplan:1 verdict:1:ok")
         self.tap(f"rmp:{DEMO}:1")
         call = self.runs(1)
         self.assert_locked(call)    # "auto" is the user's mode, the most permissive one
@@ -3346,10 +3353,12 @@ class RoadmapFlowTests(RoadmapCase):
         self.assertEqual(len(self.claude_calls()), 3)
         self.assertEqual(len(self.state()["sessions"]), 11)    # the planning session went on
         self.message("roadmapdone:1")
-        self.runs(4)
+        self.runs(5)    # the fifth checks it
         self.said("All tasks of 0.9 are done")
+        self.said("1 of 1 points")
+        self.assertEqual(self.task()["status"], "done")
         self.message("more")
-        self.runs(5)
+        self.runs(6)
         self.assertEqual(len([t for t in self.tg.texts() if "All tasks of 0.9" in t]), 1)
 
     def test_queued_prompt_stays_locked_and_end_planning(self):
@@ -3405,12 +3414,12 @@ class RoadmapFlowTests(RoadmapCase):
         self.assert_locked(call)
         self.assertIn("Change the plan of task #1: smaller please", call["prompt"])
 
-    def test_without_roadmap_arguments_are_unchanged(self):
+    def test_without_a_roadmap_the_tool_is_offered_too(self):
         self.begin()
         before = self.run_prompt("one")
-        self.assertNotIn("roadmap", before["prompt"])
-        self.assertNotIn("--roadmap", " ".join(before["args"]))
-        self.assertNotIn("ROADMAP", self.option(before, "--settings") or "")
+        self.assertIn("--roadmap", " ".join(before["args"]))
+        self.assertNotIn("Edit", json.loads(self.option(before, "--settings"))["permissions"]["allow"])
+        self.assertFalse(self.file.exists())
         self.assertEqual(self.option(before, "--permission-mode"), "auto")
 
     def test_foreign_project_gets_no_block_and_no_gate(self):
@@ -3628,15 +3637,21 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         self.assertEqual((self.task()["status"], self.task()["title"]), ("planning", "Better"))
         self.plan()
         self.assertIn('"approved": false', self.tool("show", 1))
-        self.assertIn("not approved", self.tool("start", 1, code=1))
+        with self.assertRaisesRegex(self.bot.RoadmapError, "not approved"):
+            self.bot.roadmap_start(self.project, 1, self.approvals)
         self.approve()
         self.assertEqual(self.approvals.stat().st_mode & 0o777, 0o600)
         self.assertIn('"approved": true', self.tool("show", "#1"))
-        self.tool("start", 1)
-        self.tool("start", 1, code=1)
+        self.assertIn("inside a run", self.tool("start", 1, code=1))
+        self.assertEqual(self.task()["status"], "planned")
+        self.bot.roadmap_start(self.project, 1, self.approvals)
         self.assertIn("1 open", self.tool("close-check", "0.9", code=1))
-        self.tool("done", 1, "--result", "shipped")
-        self.assertEqual((self.task()["status"], self.task()["result"]), ("done", "shipped"))
+        self.assertIn("inside a run", self.tool("done", 1, "--result", "shipped", code=1))
+        self.tool("verdict", 1, stdin=json.dumps({"points": []}), code=1)
+        self.tool("suggest", stdin=json.dumps({"title": "x"}), code=1)
+        self.tool("add", stdin=json.dumps({"title": "y", "acceptance": ["z"], "now": True}), code=1)
+        self.assertEqual(self.task()["status"], "in_progress")
+        self.bot.roadmap_done(self.project, 1, "shipped")
         self.assertIn("0 open", self.tool("close-check", "0.9"))
         self.assertNotIn("Better", self.tool("list"))
         self.assertIn("Better", self.tool("list", "--all"))
@@ -3679,15 +3694,15 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         self.approvals.parent.mkdir()
         for forged in ("{", "[]", json.dumps({uid: {"1": "0" * 64}}), json.dumps({"other": {"1": digest}})):
             self.approvals.write_text(forged)
-            self.tool("start", 1, code=1)
+            self.refused(self.bot.roadmap_start, self.project, 1, self.approvals)
         self.approve()
-        self.tool("start", 1, env={k: v for k, v in self.env().items() if k != "ROADMAP_APPROVALS"}, code=1)
+        self.refused(self.bot.roadmap_start, self.project, 1, None)
         self.tool("set", 1, "text=changed afterwards")
-        self.tool("start", 1, code=1)
+        self.refused(self.bot.roadmap_start, self.project, 1, self.approvals)
         self.refused(self.bot.roadmap_approve, self.project, self.approvals, 1, digest)
         self.approve()
         self.plan(steps=["something else"])
-        self.tool("start", 1, code=1)
+        self.refused(self.bot.roadmap_start, self.project, 1, self.approvals)
 
     def test_moving_pausing_closing_and_reopening(self):
         bot, project = self.bot, self.project
@@ -3695,13 +3710,13 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         self.add("Second")
         self.plan()
         self.approve()
-        self.tool("start", 1)
+        bot.roadmap_start(project, 1, self.approvals)
         self.refused(bot.roadmap_close, project, "0.9", True)
         self.tool("move", 1, "0.10")
         task = self.task()
         self.assertEqual((task["status"], task["version"]), ("planned", "0.10"))
         self.assertIn("moved 0.9 -> 0.10", [h["what"] for h in task["history"]])
-        self.tool("start", 1)    # the approval stayed
+        bot.roadmap_start(project, 1, self.approvals)    # the approval stayed
         bot.roadmap_pause(project, 1)
         self.refused(bot.roadmap_close, project, "0.9")
         self.refused(bot.roadmap_close, project, "0.9", True, "0" * 8)
@@ -3711,7 +3726,7 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         bot.roadmap_drop(project, 1)
         self.refused(bot.roadmap_drop, project, 1)
         self.assertEqual(bot.roadmap_reopen(project, 1, self.approvals)["status"], "planned")
-        self.tool("start", 1, code=1)    # a new approval is needed
+        self.refused(self.bot.roadmap_start, self.project, 1, self.approvals)    # a new approval is needed
         bot.roadmap_drop(project, 2)
         self.assertEqual(bot.roadmap_reopen(project, 2, self.approvals)["status"], "idea")
         self.assertEqual(bot.roadmap_next_version(self.data(), "0.10"), "0.11")
@@ -5174,6 +5189,9 @@ class RouterTests(RouterCase):
         self.wait(lambda: not self.state()["queues"], "removed")
         (self.tmp / "release").touch()
         self.assertEqual([sid for sid, _ in self.got(2)], [self.OTHER_SID, self.DEMO_SID])
+        lines = [json.loads(x) for x in (self.tmp / "state" / "runs.jsonl").read_text().splitlines()]
+        self.assertEqual([x["by"] for x in lines if x["role"] == "wrong"], ["model"])
+        self.assertEqual([(x["model"], x["outcome"]) for x in lines if x["role"] == "route"][-1], ("haiku", "sent"))
 
     def test_wrong_place_while_running_and_when_finished(self):
         self.begin({"misplaced": [to("s1")]})
@@ -5206,6 +5224,1041 @@ class RouterTests(RouterCase):
         self.message("\U0001f5fa Tasks")
         self.carrier("No tasks yet")
 
+
+class TaskPureTests(InProcess, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.project = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
+        self.addCleanup(shutil.rmtree, self.project, True)
+        self.approvals = self.project / "approvals.json"
+
+    def test_direct_order_duplicates_and_rework(self):
+        bot = self.bot
+        task = bot.roadmap_now(self.project, "Add a dark mode", ["it is dark"])
+        self.assertEqual((task["status"], task["origin"], task["version"]), ("in_progress", "direct", "Next"))
+        data = bot.roadmap_load(self.project)
+        self.assertIsNone(bot.roadmap_problem(data))    # still format 1
+        self.assertFalse(bot.unapproved(data, task))
+        for call in (lambda: bot.roadmap_now(self.project, "Add a dark Mode", ["x"]),
+                     lambda: bot.roadmap_add(self.project, "add a dark mode", distinct=False)):
+            with self.assertRaisesRegex(bot.RoadmapError, "similar to #1"):
+                call()
+        self.assertEqual(bot.roadmap_add(self.project, "add a dark mode")["id"], 2)    # the user's own
+        with self.assertRaises(bot.RoadmapError):
+            bot.roadmap_now(self.project, "Something else", [])
+        bot.roadmap_done(self.project, 1, "done")
+        bot.approvals_set(self.approvals, data["uid"], 1, "kept")
+        task = bot.roadmap_rework(self.project, 1)
+        self.assertEqual((task["status"], task["result"]), ("in_progress", ""))
+        self.assertEqual(task["history"][-1]["what"], "reported wrong")
+        self.assertEqual(bot.approvals_load(self.approvals)[data["uid"]], {"1": "kept"})
+
+
+class TaskFlowCase(RoadmapCase):
+    env = {"TASK_EVERY": "0.2", "PUSH_POLL": "0.4"}
+
+    def tasknow(self, title="Make it blue", text="tasknow"):
+        (self.tmp / "tasknow.json").write_text(json.dumps({"title": title, "acceptance": ["is blue"], "now": True}))
+        self.message(f"{text} taskdone:1")
+
+    def calls_of_tool(self):
+        try:
+            return [json.loads(x) for x in (self.tmp / "task.log").read_text().splitlines()]
+        except OSError:
+            return []
+
+    def check(self):
+        found = list(self.state().get("checks", {}).items())
+        return found[0] if found else (None, {})
+
+    def phase(self, name):
+        return self.wait(lambda: self.check()[1].get("phase") == name and self.check()[1].get("message_id")
+                         and self.check(), name, timeout=20)
+
+    def tap_check(self, code):
+        cid, c = self.check()
+        self.press(f"tk:{cid}:{code}", text="x", message_id=c["message_id"])
+        self.sync()
+
+    def git(self, *args, where=None):
+        return subprocess.run(["git", "-C", str(where or self.demo), "-c", "user.name=t", "-c", "user.email=t@t",
+                               *args], check=True, capture_output=True, text=True).stdout
+
+    def work(self, change):
+        """A direct order during which change() happens."""
+        self.tasknow(text="tasknow slow")
+        self.wait(lambda: self.file.exists() and self.data_()["tasks"], "recorded")
+        change()
+        (self.tmp / "release").touch()
+
+    def repo(self, remote=False):
+        self.git("init", "-q", "-b", "main")
+        (self.demo / ".gitignore").write_text(".*\n!.gitignore\n")
+        (self.demo / "app.txt").write_text("one\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "start")
+        if remote:
+            self.server = self.tmp / "server.git"
+            subprocess.run(["git", "init", "-q", "--bare", str(self.server)], check=True)
+            self.git("remote", "add", "origin", str(self.server))
+            self.git("push", "-q", "-u", "origin", "main")
+
+
+class DirectTaskTests(TaskFlowCase):
+    def test_recorded_done_closed_and_reopened_by_a_reply(self):
+        self.begin()
+        self.tasknow()
+        self.said("checked by its own session")
+        task = self.data_()["tasks"][0]
+        self.assertEqual((task["status"], task["origin"], task["result"]), ("done", "direct", "shipped"))
+        self.wait(lambda: self.state()["current"] is None, "closed")
+        # The bot stores the message id after sending: a reply before that would find no session.
+        cid, c = self.wait(lambda: self.check()[1].get("message_id") and self.check(), "card stored")
+        sid = c["sid"]
+        self.assertTrue(self.state()["sessions"][sid]["closed"])
+        self.assertEqual(len(self.claude_calls()), 1)    # no extra run
+        done = c["message_id"]
+        self.message("thanks", reply_to_message={"message_id": done, "text": "x"})
+        self.said("answer to thanks")
+        self.assertNotIn("closed", self.state()["sessions"][sid])
+        self.assertEqual(self.data_()["tasks"][0]["status"], "done")    # no work restarted
+        self.press(f"tk:{cid}:n", text="x", message_id=done)
+        self.said("Send what is wrong")
+        self.message("it is still red")
+        self.said("answer to it is still red")
+        self.assertIn("<task-feedback>", self.claude_calls()[-1]["prompt"])
+        self.assertEqual(self.data_()["tasks"][0]["status"], "in_progress")
+
+    def test_a_queued_message_is_answered_before_the_task_is_done(self):
+        self.begin()
+        self.tasknow(text="tasknow slow")
+        self.wait(self.claude_calls, "claude")
+        self.message("and more")
+        self.said("queued")
+        (self.tmp / "release").touch()
+        self.said("checked by its own session")
+        texts = self.tg.texts()
+        self.assertLess(next(i for i, t in enumerate(texts) if "answer to and more" in t),
+                        next(i for i, t in enumerate(texts) if "checked by its own session" in t))
+
+
+class GitTaskTests(TaskFlowCase):
+    def test_commit_and_push_are_asked_after_the_tap(self):
+        self.repo(remote=True)
+        (self.demo / "old.txt").write_text("dirty before the task\n")
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        self.said("commit and push are missing")
+        runs = len(self.claude_calls())
+        time.sleep(1)
+        self.assertEqual(len(self.claude_calls()), runs)    # nothing without a tap
+        self.tap_check("c")
+        self.wait(lambda: len(self.claude_calls()) > runs, "asked")
+        self.assertIn("The user tapped: commit the changes of task #1 and push.", self.claude_calls()[-1]["prompt"])
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+        self.phase("commit")
+        self.wait(lambda: self.check()[1]["why"] == "not pushed", "not pushed")
+        # a forged tracking ref proves nothing
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        time.sleep(1)
+        self.assertEqual(self.check()[1]["phase"], "commit")
+        self.git("push", "-q")
+        self.said("pushed " + self.git("rev-parse", "HEAD")[:7])
+        self.assertEqual(self.data_()["tasks"][0]["status"], "done")
+
+    def test_blocked_hours_wait_and_done_without_it(self):
+        self.repo()
+        self.begin()
+        self.tap("sv:-:commit:never")
+        self.work(lambda: (self.demo / "new.txt").write_text("x\n"))
+        self.phase("commit")
+        self.tap_check("c")    # an old button: "never" binds Claude
+        time.sleep(0.6)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.tap_check("d")
+        self.said("without commit and push")
+        self.assertEqual(self.data_()["tasks"][0]["status"], "done")
+
+    def test_states_of_git(self):
+        self.repo(remote=True)
+        self.begin()
+        self.tap("sv:-:commit:asked")
+        self.tasknow()
+        self.said("pushed ")    # nothing changed, all on the server
+        shutil.rmtree(self.server)
+        (self.tmp / "tasknow.json").write_text(json.dumps({"title": "Another thing", "acceptance": ["y"], "now": True}))
+        self.message("tasknow taskdone:2")
+        self.wait(lambda: any("cannot be reached" in c["why"] for c in self.state()["checks"].values()), "offline")
+
+
+class VerifyTests(TaskFlowCase):
+    def approved(self, kind):
+        self.begin()
+        self.typed_task(f"roadmapplan:1 verdict:1:{kind}")
+        self.tap(f"rmp:{DEMO}:1")
+        buttons = self.wait(lambda: self.task_status() == "planned" and self.plan_buttons(), "plan")
+        (self.tmp / "claude.log").write_text("")
+        self.press(next(d for d in buttons if d.startswith("rmu:")))
+        self.sync()
+
+    def typed_task(self, title):
+        self.tap(f"rma:{DEMO}")
+        self.message("0.9")
+        self.message(title)
+        self.wait(lambda: self.file.exists() and self.data_()["tasks"], "task")
+
+    def task_status(self):
+        return self.data_()["tasks"][0]["status"]
+
+    def plan_buttons(self):
+        with self.tg.cond:
+            found = [self.buttons(p) for m, p in self.tg.calls if m == "sendMessage" and "Plan for #1" in p["text"]]
+        return found[-1] if found else None
+
+    def report(self):
+        self.message("taskdone:1")
+
+    def verdicts(self):
+        return [x for x in self.calls_of_tool() if x[0] == "verdict" and x[1] == 0]
+
+    def test_checked_by_a_second_session_that_cannot_edit(self):
+        self.approved("ok")
+        self.report()
+        self.said("1 of 1 points")
+        check = self.claude_calls()[-1]
+        self.assertIn("Check task #1", check["prompt"])
+        settings = json.loads(check["args"][check["args"].index("--settings") + 1])
+        for rule in ("Edit", "Write", "Bash(git commit *)", "Bash(git push *)", "Bash(git stash *)",
+                     "Bash(git reset *)", "Bash(git checkout *)", "Bash(git cherry-pick *)"):
+            self.assertIn(rule, settings["permissions"]["deny"])
+        self.assertEqual(check["args"][check["args"].index("--permission-mode") + 1], "auto")
+        codes = [x[1] for x in self.calls_of_tool() if x[0] == "verdict"]
+        self.assertEqual((codes[-1], set(codes[:-1])), (0, {1}))    # the other sessions: refused
+        self.assertEqual(self.task_status(), "done")
+
+    def test_failed_twice_then_the_user_decides(self):
+        self.approved("bad")
+        (self.tmp / "tasknow.json").write_text("{}")
+        self.report()
+        self.wait(lambda: self.check()[1].get("phase") in ("back", "stuck"), "back")
+        self.phase("stuck")    # the run that got the reasons did not report
+        self.tap_check("a")
+        self.said("accepted by you")
+        self.assertEqual(self.task_status(), "done")
+
+    def test_two_verifications_at_most(self):
+        self.approved("bad")
+        self.report()
+        self.phase("stuck")
+        self.report()
+        self.wait(lambda: len(self.verdicts()) == 2, "second")
+        self.phase("stuck")
+        self.report()
+        self.wait(lambda: self.check()[1].get("why") == "it was checked twice already", "no third")
+        self.assertEqual(len(self.verdicts()), 2)
+
+    def test_the_user_looks_and_says_correct(self):
+        self.approved("see")
+        self.report()
+        self.phase("user")
+        self.said("Please check")
+        self.restart()
+        _, c = self.check()
+        self.message("\u0412\u0435\u0440\u043d\u043e", reply_to_message={"message_id": c["message_id"], "text": "x"})
+        self.said("accepted by you")
+
+    def test_wrong_by_reply(self):
+        self.approved("see")
+        self.report()
+        cid, c = self.phase("user")
+        self.message("the colour is off", reply_to_message={"message_id": c["message_id"], "text": "x"})
+        self.said("answer to the colour is off")
+        task = self.data_()["tasks"][0]
+        self.assertEqual(task["status"], "in_progress")
+        self.assertIn("reported wrong", [h["what"] for h in task["history"]])
+
+    def test_no_verdict_is_asked_once_more(self):
+        self.approved("none")
+        self.report()
+        self.phase("stuck")
+        self.assertIn("no verdict", self.check()[1]["why"])
+
+
+    def test_bot_prompts_have_no_style(self):
+        self.approved("bad")
+        self.tap("sv:-:style:improve")
+        self.report()
+        self.phase("stuck")
+        prompts = [c["prompt"] for c in self.claude_calls()]
+        own = [p for p in prompts if p.startswith(("Check task #", "The check of task #"))]
+        self.assertEqual({p.split()[1] for p in own}, {"task", "check"})
+        for prompt in own:
+            self.assertNotIn("<prompt-style", prompt)
+
+    def test_changed_after_the_check_is_checked_again(self):
+        self.env = {**self.env, "PUSH_POLL": "60"}    # or the commit below finishes the task before the report
+        self.repo()
+        self.approved("ok")
+        (self.demo / "app.txt").write_text("two\n")
+        self.report()
+        self.phase("commit")
+        polled = self.check()[1]["polled"]
+        self.report()    # nothing changed: the verification holds
+        # Git is looked at after the run: wait, or a late look sees the commits below and finishes the task.
+        self.wait(lambda: self.check()[1]["polled"] > polled, "looked at Git", timeout=20)
+        self.runs_over(len(self.claude_calls()))
+        self.assertEqual(len(self.verdicts()), 1)
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+        (self.demo / "app.txt").write_text("three\n")
+        self.git("commit", "-qam", "more")    # committed, but not what was verified
+        (self.demo / "other.txt").write_text("x\n")
+        self.report()
+        self.wait(lambda: len(self.verdicts()) == 2, "verified again")
+
+    def runs_over(self, before):
+        self.wait(lambda: len(self.claude_calls()) >= before and not self.state()["running"], "idle")
+        time.sleep(0.6)
+
+    def test_a_commit_alone_is_no_change(self):
+        self.repo(remote=True)
+        self.approved("ok")
+        (self.demo / "app.txt").write_text("two\n")
+        (self.demo / "new.txt").write_text("new\n")
+        self.report()
+        self.phase("commit")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+        self.report()
+        self.wait(lambda: len([x for x in self.calls_of_tool() if x[0] == "done"]) == 2, "reported")
+        self.runs_over(len(self.claude_calls()))
+        self.assertEqual((len(self.verdicts()), self.check()[1]["phase"]), (1, "commit"))
+
+    def test_wrong_keeps_the_files_of_the_task(self):
+        self.repo()
+        self.approved("see")
+        (self.demo / "made.txt").write_text("by the task\n")
+        self.report()
+        _, c = self.phase("user")
+        self.message("still off", reply_to_message={"message_id": c["message_id"], "text": "x"})
+        self.said("answer to still off")
+        bound = self.state()["sessions"][c["sid"]]["task"]
+        self.assertEqual(bound["base"]["dirty"], {})
+
+    def test_restart_while_back_and_stuck(self):
+        self.approved("none")
+        self.report()
+        cid, c = self.phase("stuck")
+        runs = len(self.claude_calls())
+        self.restart()
+        time.sleep(0.8)
+        self.assertEqual((self.check()[1]["phase"], self.check()[1]["message_id"]), ("stuck", c["message_id"]))
+        self.assertEqual(len(self.claude_calls()), runs)
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        state["checks"][cid].update(phase="back", why="")
+        self.write_state(state)
+        self.start()
+        self.wait(lambda: self.check()[1]["phase"] == "stuck", "stuck again")
+        self.assertIn("without reporting", self.check()[1]["why"])
+        self.assertEqual(len(self.claude_calls()), runs)
+
+
+class PilotPureTests(InProcess, unittest.TestCase):
+    def test_reserves(self):
+        b, now = self.bot, 1_000_000
+        self.assertEqual(b.five_reserve(now, now + 600, now), 15)
+        self.assertEqual(b.five_reserve(now, now + 9000, now - 100), 50)
+        self.assertEqual(b.five_reserve(now, None, now - 8000), 30)
+        today = "2026-05-20"
+        days = {f"2026-05-{d:02}": d for d in range(6, 20)}
+        self.assertEqual(b.week_median(days, today), 12.5)
+        self.assertEqual(b.week_median({"2026-05-17": 50}, today), 12)    # too little history
+        self.assertEqual(b.week_median({"2026-05-01": 5}, today), 0)    # missing days count as nothing
+        self.assertAlmostEqual(b.week_reserve(12, now, now + 86400), 14.4)
+        self.assertEqual(b.week_reserve(0, now, now + 86400), 10)
+        self.assertEqual(b.week_reserve(40, now, None), 100)
+        self.assertEqual(b.percentile75([1, 2, 3, 4, 5, 6, 7, 8]), 6)
+
+    def test_costs_ignore_resets_and_keep_a_floor(self):
+        def line(role, before, after):
+            return json.dumps({"pilot": 1, "role": role, "usage_before": {"five_hour": before, "seven_day": 0.1},
+                               "usage_after": {"five_hour": after, "seven_day": 0.1}})
+        self.assertEqual(self.bot.run_costs([]), {"work": (10, 2), "check": (4, 1)})
+        lines = [line("work", 0.1, 0.3)] * 5 + [line("work", 0.9, 0.0), line("check", 0.1, 0.1), "broken"]
+        found = self.bot.run_costs(lines)
+        self.assertAlmostEqual(found["work"][0], 20)
+        self.assertEqual((found["work"][1], found["check"]), (0.5, (4, 1)))
+
+    def test_usage_must_be_known_fresh_and_low_enough(self):
+        b, now = self.bot, time.time()
+
+        def set_(five, week, **extra):
+            b.state["usage"] = {n: {"utilization": u, "resetsAt": None, "at": now, **extra}
+                                for n, u in (("five_hour", five), ("seven_day", week)) if u is not None}
+        b.state["week_use"] = {time.strftime("%Y-%m-%d", time.localtime(now - n * 86400)): 1 for n in range(1, 8)}
+        set_(0.2, 0.2)
+        self.assertEqual(b.usage_reason((10, 2)), "")
+        set_(0.2, None)
+        self.assertEqual(b.usage_reason((10, 2)), "usage unknown")
+        set_(0.2, 0.2, at=now - 700)
+        self.assertEqual(b.usage_reason((10, 2)), "usage unknown")
+        set_(0.2, 0.2, resetsAt=now - 1)
+        self.assertEqual(b.usage_reason((10, 2)), "usage unknown")
+        set_(0.65, 0.2)
+        self.assertIn("5-hour limit", b.usage_reason((10, 2)))
+        set_(0.2, 0.9)
+        self.assertIn("week limit", b.usage_reason((10, 2)))
+
+    def test_nothing_starts_when_in_doubt(self):
+        b = self.bot
+        demo = b.PROJECTS / "demo"
+        for name in ("demo", "rpi-tg-claude-bot"):
+            (b.PROJECTS / name).mkdir(parents=True)
+        self.assertEqual(b.pilot_blocked("demo"), "switched off")    # off by default
+        b.set_value("demo", "autopilot", "on")
+        b.set_value("rpi-tg-claude-bot", "autopilot", "on")
+        self.assertEqual(b.pilot_blocked("rpi-tg-claude-bot"), "switched off")    # never the bot itself
+        self.assertEqual(b.pilot_blocked("demo"), "no Git repository")
+        git = lambda *a: subprocess.run(["git", "-C", str(demo), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                        check=True, capture_output=True)
+        git("init", "-q")
+        self.assertIn("Git has no commit", b.pilot_blocked("demo"))
+        git("commit", "-qm", "start", "--allow-empty")
+        self.assertEqual(b.pilot_blocked("demo"), "")
+        (demo / "mine.txt").write_text("x\n")
+        self.assertEqual(b.pilot_blocked("demo"), "commit your changes first")
+        b.state["pilot"]["trees"]["demo"] = b.tree_of("demo")    # its own verified work
+        self.assertEqual(b.pilot_blocked("demo"), "")
+        (demo / "mine.txt").write_text("changed\n")
+        self.assertEqual(b.pilot_blocked("demo"), "commit your changes first")
+        (demo / "mine.txt").unlink()
+        sid = b.new_session("demo")
+        b.state["interrupted"][sid] = ["x"]
+        self.assertIn("running or waiting", b.pilot_blocked("demo"))
+        b.state["interrupted"].clear()
+        b.state["checks"]["a"] = {"project": "demo", "phase": "stuck", "pilot": True}
+        self.assertIn("still open", b.pilot_blocked("demo"))
+        b.state["checks"] = {str(n): {"project": "demo", "phase": "commit", "pilot": True} for n in range(3)}
+        self.assertIn("wait for a commit", b.pilot_blocked("demo"))
+        b.state["jobs"].append({"kind": "limit", "sid": sid})
+        self.assertEqual(b.pilot_gate((1, 1)), "waiting for a usage limit")
+        b.state["jobs"].clear()
+        with mock.patch.object(b.updates, "read_status", return_value={"state": "waiting"}):
+            self.assertEqual(b.pilot_gate((1, 1)), "an update is waiting")
+        b.state["pilot"]["paused"] = "you paused it"
+        self.assertEqual(b.pilot_gate((1, 1)), "paused: you paused it")
+
+    def test_an_unattended_run_cannot_touch_git_or_get_root(self):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        settings = b.compile_rules("demo", None, False, True)
+        rules = [{"pattern": p, "action": "deny", "hours": None} for p in settings["permissions"]["deny"]]
+        for command in ("git commit -m x", "git -C . stash", "git push", "git -c a=b reset --hard",
+                        "sudo apt update", "claude -p hi", "true && git checkout ."):
+            self.assertTrue(b.hook_decision(rules, {"tool_name": "Bash", "tool_input": {"command": command}}),
+                            command)
+        self.assertFalse(b.hook_decision(rules, {"tool_name": "Bash", "tool_input": {"command": "git status"}}))
+        self.assertNotIn("Bash(git commit *)", (b.compile_rules("demo") or {}).get("permissions", {}).get("deny", []))
+
+    def test_only_approved_unchanged_plans_of_own_roadmaps_are_candidates(self):
+        b = self.bot
+        demo = b.PROJECTS / "demo"
+        demo.mkdir(parents=True)
+        b.set_value("demo", "autopilot", "on")
+        b.roadmap_add(demo, "A task", "", "Next")
+        b.roadmap_plan(demo, "1", {"goal": "g", "acceptance": ["a"], "steps": ["s"]})
+        self.assertEqual(b.pilot_candidates(), [])    # not approved
+        task = b.roadmap_find(b.roadmap_load(demo), "1")
+        b.roadmap_approve(demo, b.APPROVALS_FILE, "1", b.roadmap_digest(task))
+        self.assertEqual(len(b.pilot_candidates()), 1)
+        b.roadmap_plan(demo, "1", {"goal": "other", "acceptance": ["a"], "steps": ["s"]})
+        self.assertEqual(b.pilot_candidates(), [])    # changed since
+        (demo / ".claude" / "issues.json").write_text("[]")
+        self.assertEqual(b.pilot_candidates(), [])
+        self.assertEqual(b.pilot_blocked("demo"), "it has its own tracker")
+
+    def test_no_summary_at_night_and_no_routing_to_its_session(self):
+        b = self.bot
+        sid = b.new_session("demo", activate=False)
+        b.state["sessions"][sid]["pilot"] = True
+        self.assertNotIn(sid, b.routable_sessions())
+        b.state["pilot"]["report"] = [{"project": "demo", "id": 1, "title": "T", "kind": "stuck", "why": "w"}]
+        night = time.struct_time((2026, 5, 20, 3, 0, 0, 2, 140, 0))
+        with mock.patch.object(b, "send") as send, mock.patch.object(b.time, "localtime", return_value=night):
+            b.pilot_digest(False)
+        send.assert_not_called()
+
+    def test_a_blocked_commit_waits(self):
+        b = self.bot
+        for n in (1, 2):
+            sid = b.new_session("demo", activate=False)
+            cid, c = b.new_check("demo", "u", n, sid)
+            c.update(pilot=True, phase="commit", at=n, title="T")
+        sent = []
+        with mock.patch.object(b, "git_done", return_value=(False, "open", ["x"])), \
+                mock.patch.object(b, "show_check"), mock.patch.object(b, "send_work", lambda *a: sent.append(a[2])):
+            with mock.patch.object(b, "commit_blocked", return_value="blocked"):
+                b.pilot_commit("demo")
+                self.assertEqual(sent, [])
+            lead = next(c for c in b.state["checks"].values() if c["granted"])
+            cid = next(k for k, c in b.state["checks"].items() if c is lead)
+            with mock.patch.object(b, "commit_blocked", return_value=""):
+                b.git_step(cid, lead)
+                b.git_step(cid, lead)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("commit tasks #1, #2 and push", sent[0])
+
+    def test_three_failures_pause(self):
+        b = self.bot
+        for n in range(3):
+            run_ = {"project": "demo", "uid": "u", "id": n, "denied": []}
+            b.state["pilot"]["run"] = run_
+            b.pilot_gave_up(run_, {"phase": "stuck", "why": "no"}, {"title": "T"})
+        self.assertEqual(b.state["pilot"]["paused"], "3 tasks in a row failed")
+        self.assertEqual(len(b.state["pilot"]["skip"]), 3)
+
+
+class PilotCase(TaskFlowCase):
+    env = {"TASK_EVERY": "0.2", "PUSH_POLL": "0.4", "PILOT_EVERY": "0.2", "PILOT_NIGHT": "off"}
+
+    def prepare(self, *titles, acceptance="works"):
+        """A repository with approved tasks, fresh usage and the autopilot on."""
+        self.repo()
+        env = {"HOME": str(self.tmp / "home"), "STATE_DIRECTORY": str(self.tmp / "state"),
+               "CREDENTIALS_DIRECTORY": str(self.tmp / "credentials"), "ALLOWED_USER": str(USER)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(sys, "path", list(sys.path)):
+            spec = importlib.util.spec_from_file_location("bot_for_setup", BOT)
+            bot = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bot)
+        for title in titles:
+            task = bot.roadmap_add(self.demo, title, "", "Next")
+            bot.roadmap_plan(self.demo, str(task["id"]), {"goal": "g", "acceptance": [acceptance], "steps": ["s"]})
+            data = bot.roadmap_load(self.demo)
+            bot.roadmap_approve(self.demo, bot.APPROVALS_FILE, str(task["id"]),
+                                bot.roadmap_digest(bot.roadmap_find(data, str(task["id"]))))
+        now = time.time()
+        window = {"utilization": 0.1, "resetsAt": None, "at": now}
+        self.start(old_state(
+            whatsnew=VERSION, usage={"five_hour": window, "seven_day": window, "at": now},
+            week_use={time.strftime("%Y-%m-%d", time.localtime(now - n * 86400)): 1 for n in range(1, 8)},
+            config={"common": {"values": {}}, "projects": {"demo": {"values": {}}}}))
+
+    def turn_on(self):
+        self.press(f"ap:t:{DEMO}", text="x")
+        self.said("Autopilot for")
+        self.press(f"ap:y:{DEMO}", text="x")
+
+    def pilot(self):
+        return self.state()["pilot"]
+
+    def status_of(self, n):
+        return self.data_()["tasks"][n]["status"]
+
+    def runs(self):
+        return [c["prompt"] for c in self.claude_calls()]
+
+    def test_two_tasks_stack_and_are_committed_with_one_tap(self):
+        self.prepare("First writefile:a.txt taskdone:1 verdict:1:ok",
+                     "Second writefile:b.txt taskdone:2 verdict:2:ok")
+        self.turn_on()
+        self.said("2 tasks done, not committed")
+        self.assertEqual([c["phase"] for c in self.state()["checks"].values()], ["commit", "commit"])
+        self.assertEqual(len(self.runs()), 4)
+        self.assertFalse([t for t in self.tg.texts() if "Claude is working" in t or "answer to" in t])
+        self.assertEqual(len([t for t in self.tg.texts() if "done, not committed" in t]), 1)
+        self.press(f"ap:c:{DEMO}", text="x")
+        self.wait(lambda: len(self.runs()) > 4, "commit asked")
+        self.assertIn("commit tasks #1, #2 and push", self.runs()[-1])
+        self.assertIn("#2: b.txt", self.runs()[-1])
+        time.sleep(0.5)
+        self.assertEqual(len(self.runs()), 5)
+
+    def test_requests_are_denied_and_an_unreported_task_is_given_up(self):
+        self.prepare("Ask needperm needask")
+        self.turn_on()
+        self.said("not reported done after 2 attempts")
+        replies = (self.tmp / "replies.log").read_text()
+        self.assertIn("Nobody is there, not allowed", replies)
+        self.assertIn("Take the safe assumption", replies)
+        self.assertNotIn('"behavior": "allow"', replies)
+        self.assertFalse([t for t in self.tg.texts() if "Which colour" in t])
+        self.assertEqual(len(self.runs()), 2)
+        time.sleep(0.8)
+        self.assertEqual(len(self.runs()), 2)    # no endless loop
+        self.assertEqual(self.pilot()["fails"], 1)
+
+    def test_stop_wins_survives_a_restart_and_resume_goes_on(self):
+        self.prepare("Long slow writefile:a.txt")
+        self.turn_on()
+        self.wait(lambda: self.runs(), "started")
+        sid = self.pilot()["run"]["sid"]
+        self.press(f"stop:{sid}", text="x")
+        self.wait(lambda: self.pilot()["paused"] == "you stopped it", "paused")
+        self.wait(lambda: self.pilot()["run"]["outcome"] == "stopped", "ended")
+        self.restart()
+        time.sleep(0.8)
+        self.assertEqual(len(self.runs()), 1)
+        (self.tmp / "release").touch()
+        self.press("ap:r", text="x")
+        self.wait(lambda: len(self.runs()) > 1, "resumed")
+        self.assertEqual(self.runs()[1].split("\n")[0], "Continue the last task exactly where you left off.")
+
+    def test_a_restart_goes_on_by_itself(self):
+        self.prepare("Long slow writefile:a.txt")
+        self.turn_on()
+        self.wait(lambda: self.runs(), "started")
+        self.wait(lambda: (self.demo / "a.txt").exists(), "working")
+        self.restart()
+        self.wait(lambda: len(self.runs()) > 1, "continued")
+        self.assertIn("Continue the last task", self.runs()[1])
+        self.assertFalse([t for t in self.tg.texts() if "Interrupted" in t])
+
+    def test_your_message_in_the_project_stops_stacking(self):
+        self.prepare("Long slow writefile:a.txt taskdone:1 verdict:1:ok", "Next writefile:b.txt taskdone:2")
+        self.turn_on()
+        self.wait(lambda: self.runs(), "started")
+        self.message("hello")
+        self.said("is working on #1 here too")
+        (self.tmp / "release").touch()
+        self.said("1 task done, not committed")
+        self.assertEqual(self.pilot()["trees"], {})
+        time.sleep(0.8)
+        self.assertEqual(self.status_of(1), "planned")
+
+    def test_writing_to_its_session_takes_it_over(self):
+        self.prepare("Long slow writefile:a.txt")
+        self.turn_on()
+        self.wait(lambda: self.runs(), "started")
+        sid = self.pilot()["run"]["sid"]
+        self.press(f"use:{sid}", text="x")
+        self.message("please stop after this")
+        self.wait(lambda: self.pilot()["run"] is None, "taken over")
+        self.assertNotIn("pilot", self.state()["sessions"][sid])
+        (self.tmp / "release").touch()
+        self.said("answer to please stop after this")
+
+    def test_a_run_ends_at_85_percent_and_waits(self):
+        self.prepare("Long usage80 slow")
+        self.turn_on()
+        self.wait(lambda: self.pilot()["run"] and self.pilot()["run"]["outcome"] == "limit", "cut")
+        time.sleep(0.8)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_a_failed_check_goes_back_and_passes(self):
+        (self.tmp / "verdicts.txt").write_text("ok bad")    # the first one is the work run's
+        self.prepare("Fix writefile:a.txt taskdone:1 verdict:1:ok", acceptance="works taskdone:1")
+        self.turn_on()
+        self.said("1 task done, not committed")
+        self.assertEqual(len(self.runs()), 4)
+        self.assertIn("The check of task #1 failed", self.runs()[2])
+        lines = [json.loads(x) for x in (self.tmp / "state" / "runs.jsonl").read_text().splitlines()]
+        self.assertEqual([(x["failed"], x["round"]) for x in lines if x["role"] == "verdict"], [(1, 1), (0, 2)])
+        self.assertEqual([x["outcome"] for x in lines if x["role"] == "pilot"], ["done"])
+
+    def test_a_restart_while_fixing_and_while_checking(self):
+        (self.tmp / "verdicts.txt").write_text("ok bad")
+        self.prepare("Fix writefile:a.txt taskdone:1 verdict:1:ok", acceptance="works slow")
+        self.turn_on()
+        self.wait(lambda: len(self.runs()) > 2, "fixing", timeout=20)
+        self.restart()
+        self.wait(lambda: len(self.runs()) > 3, "continued")
+        self.assertIn("Continue the last task", self.runs()[3])
+
+    def test_a_restart_during_the_check_asks_for_the_verdict(self):
+        self.prepare("Fix gatecheck writefile:a.txt taskdone:1 verdict:1:none")
+        self.turn_on()
+        self.wait(lambda: len(self.runs()) > 1, "checking", timeout=20)
+        self.restart()
+        self.wait(lambda: len(self.runs()) > 2, "asked again")
+        self.assertIn("Report the verdict of task #1 now", self.runs()[2])
+        self.said("the check gave no verdict")
+
+    def test_the_page_shows_why_nothing_starts(self):
+        self.prepare()
+        self.message("/menu")
+        self.sync()
+        text, buttons = self.page("ap")
+        self.assertIn("no approved task", text)
+        self.assertIn(f"ap:t:{DEMO}", buttons)
+        self.assertNotIn("autopilot", self.state()["config"]["projects"]["demo"]["values"])
+
+
+class LearningTests(InProcess, unittest.TestCase):
+    """Statistics, the weekly self-review and no chains of ideas."""
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        self.own = bot.PROJECTS / bot.SUGGEST_ALSO
+        self.demo = bot.PROJECTS / "secretproject"
+        for folder in (self.own, self.demo, bot.STATE_DIR):
+            folder.mkdir(parents=True, exist_ok=True)
+        bot.state["config"] = bot.clean_config(None)
+        self.sent = []
+        mock.patch.object(bot, "send", lambda text, *a, **k: self.sent.append(text) or {"message_id": 1}).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def lines(self, now):
+        def line(role, age=0, **found):
+            return json.dumps({"time": now - age, "project": "x", "role": role, **found})
+        usage = {"usage_before": {"five_hour": 0.1}, "usage_after": {"five_hour": 0.14}}
+        return (["broken", "[]", '{"role": "work"}', line("work", 8 * 86400, outcome="ok"),
+                 line("review", outcome="ok")]
+                + [line("work", outcome="ok" if n else "error", seconds=120, denials=1) for n in range(10)]
+                + [line("verdict", ok=1, failed=n % 2, user=0, wrong=0, round=1) for n in range(10)]
+                + [line("verdict", ok=1, failed=0, user=0, wrong=0, round=2), line("verdict", wrong=1, round=1)]
+                + [line("route", model="rule", outcome="sent")] * 3 + [line("route", model="haiku", outcome="sent"),
+                   line("route", model="haiku", outcome="asked"), line("route", model="none", outcome="failed")]
+                + [line("wrong", by="rule"), line("wrong", by="model"), line("wrong", by="model")]
+                + [line("check", pilot=1, outcome="ok", **usage), line("pilot", outcome="done"),
+                   line("pilot", outcome="stuck")])
+
+    def test_statistics_from_a_file_with_broken_lines(self):
+        bot = self.bot
+        now = int(time.time())
+        found = bot.run_stats(self.lines(now), 7, now)
+        self.assertEqual(found["work"], {"runs": 11, "ok_percent": 91, "median_minutes": 2.0, "denials": 10})
+        self.assertEqual(found["tasks"], {"first_checks": 10, "passed_first": 5, "reported_wrong": 1})
+        self.assertEqual(found["router"], {"by_rule": 3, "by_model": 1, "asked": 1, "failed": 1,
+                                           "wrong_rule": 1, "wrong_model": 2})
+        self.assertEqual(found["autopilot"], {"done": 1, "stuck": 1, "points_per_task": 2.0})
+        self.assertEqual(bot.run_stats(self.lines(now), 30, now)["work"]["runs"], 12)
+        bot.RUNS_FILE.write_text("\n".join(self.lines(now)))
+        pages = []
+        with mock.patch.object(bot, "show", lambda text, *a, **k: pages.append(text)):
+            bot.show_stats(7)
+        self.assertIn("91%", pages[0])
+        self.assertIn("too few (6)", pages[0])
+        self.assertIn("too few (2)", pages[0])
+
+    def test_review_runs_only_when_everything_allows_it(self):
+        bot = self.bot
+        now = int(time.time())
+        bot.RUNS_FILE.write_text("".join(json.dumps({"time": now, "role": "work", "outcome": "ok"}) + "\n"
+                                         for _ in range(30)))
+        answer = {"ideas": [{"title": "Show the median", "text": "t"}, {"title": "A night mode", "text": ""},
+                            {"title": "A third one", "text": ""}]}
+        calls, gate = [], [""]
+
+        def model(*args):
+            calls.append(args)
+            return answer, 0.01
+        mock.patch.object(bot, "call_model", model).start()
+        mock.patch.object(bot, "pilot_gate", lambda cost: gate[0]).start()
+        mock.patch.object(bot, "pilot_why", lambda: "nothing").start()
+        bot.review()    # off
+        bot.set_value(None, "review", "weekly")
+        bot.state["review"] = {"at": now - 86400}    # too early
+        bot.review()
+        bot.state["review"] = {}
+        gate[0] = "usage unknown"
+        bot.review()
+        gate[0] = ""
+        bot.state["suggestions"]["a"] = {"project": bot.SUGGEST_ALSO, "title": "old", "status": "open",
+                                         "source": "review", "at": now, "sid": None, "shown": True}
+        bot.review()
+        self.assertEqual(calls, [])
+        bot.state["suggestions"].clear()
+        bot.review()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0][0], calls[0][2]), ("sonnet", 60))
+        self.assertEqual(sorted(json.loads(calls[0][1])), ["30", "7"])
+        for text in ("secretproject", bot.SUGGEST_ALSO):
+            self.assertNotIn(text, calls[0][1])
+        ideas = list(bot.state["suggestions"].values())
+        self.assertEqual([(i["title"], i["project"], i["source"], i["status"]) for i in ideas],
+                         [(t, bot.SUGGEST_ALSO, "review", "open") for t in ("Show the median", "A night mode")])
+        self.assertFalse((self.own / ".claude").exists())    # nothing starts, nothing is added
+        for answer in (None, {"ideas": "no"}, {"ideas": [None, {"title": 5}]}):
+            bot.state["suggestions"].clear()
+            bot.state["review"] = {}
+            bot.review()
+            self.assertEqual(bot.state["suggestions"], {})
+
+    def test_no_chains_and_the_rule_for_sessions(self):
+        bot = self.bot
+        task = bot.roadmap_add(self.demo, "From an idea", version="1", origin="suggested")
+        sid = bot.new_session("secretproject")
+        bot.state["sessions"][sid]["task"] = {"id": task["id"], "phase": "work"}
+        idea = {"task": {"title": "Another idea", "project": bot.SUGGEST_ALSO}}
+        with self.assertRaisesRegex(bot.RoadmapError, "idea itself"):
+            bot.tool_suggest(sid, "run", idea)
+        self.assertTrue(bot.tool_suggest(sid, "run", {"task": {"title": "For this project"}})[0])
+        rule = "The bot itself failed or hindered you"
+        self.assertIn(rule, bot.roadmap_blocks("secretproject", None))
+        self.assertIn(rule, bot.roadmap_blocks("secretproject", {"id": task["id"], "phase": "work"}))
+        self.assertNotIn(rule, bot.roadmap_blocks("secretproject", {"id": task["id"], "phase": "check"}))
+
+
+class SuggestionTests(TaskFlowCase):
+    def test_limits_and_the_buttons(self):
+        ideas = [{"title": "Export as a table"}, {"title": "Export as a Table!"}, {"title": "A night mode"},
+                 {"title": "Sound on errors"}]
+        (self.tmp / "suggest.json").write_text("\n".join(map(json.dumps, ideas)))
+        self.begin()
+        self.message("suggest")
+        self.said("Export as a table")
+        results = [x[1] for x in self.calls_of_tool()]
+        self.assertEqual(results, [0, 1, 0, 1])    # similar; at most two a run
+        found = self.wait(lambda: {v["title"]: k for k, v in self.state()["suggestions"].items() if v["shown"]},
+                          "shown")
+        self.press(f"su:{found['A night mode']}:n")
+        self.press(f"su:{found['Export as a table']}:y")
+        self.said("Saved as #1")
+        self.assertEqual([t["title"] for t in self.data_()["tasks"]], ["Export as a table"])
+
+    def test_needs_you(self):
+        (self.tmp / "suggest.json").write_text(json.dumps({"title": "Export as a table"}))
+        self.begin()
+        self.message("\U0001f514 Needs you")
+        self.said("Nothing needs you")
+        self.message("suggest")
+        self.said("Export as a table")
+        self.wait(lambda: self.state()["suggestions"], "idea")
+        self.message("\U0001f514 Needs you")
+        self.said("<b>Needs you</b> · 1")
+
+
+class CloseLaterTests(TaskFlowCase):
+    def asked(self):
+        """A finished task whose session stays open for its answer buttons."""
+        (self.tmp / "answer.txt").write_text("Shall I go on?\n[[reply: Yes | No]]")
+        (self.tmp / "tasknow.json").write_text(json.dumps({"title": "Blue", "acceptance": ["is blue"], "now": True}))
+        self.begin()
+        self.message("scripted tasknow taskdone:1")
+        self.said("checked by its own session")
+        sid = self.check()[1]["sid"]
+        self.wait(lambda: self.state()["sessions"][sid].get("close_due"), "due")
+        self.assertNotIn("closed", self.state()["sessions"][sid])
+        return sid
+
+    def edit(self, change):
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        change(state)
+        self.write_state(state)
+        self.start()
+
+    def test_closed_once_the_buttons_are_gone(self):
+        sid = self.asked()
+        self.edit(lambda state: state["replies"].clear())
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "closed")
+        self.wait(lambda: self.check()[1]["closed"], "card")
+
+    def test_closed_after_12_hours_without_use(self):
+        sid = self.asked()
+
+        def older(state):
+            state["cleanup"] = False
+            for name in ("seen", "updated"):
+                state["sessions"][sid][name] = time.time() - 13 * 3600
+        self.edit(older)
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "closed")
+        self.assertEqual(self.state()["replies"], {})
+
+    def test_not_closed_after_the_user_used_it(self):
+        sid = self.asked()
+        self.message("go on")
+        self.said("answer to go on")
+        self.wait(lambda: not self.state()["running"], "idle")
+        time.sleep(0.8)
+        self.assertNotIn("closed", self.state()["sessions"][sid])
+        self.assertNotIn("close_due", self.state()["sessions"][sid])
+
+
+class TaskFixTests(InProcess, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        self.demo = bot.PROJECTS / "demo"
+        self.demo.mkdir(parents=True)
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.sent = []
+        for name, stub in (("send", lambda text, *a, **k: self.sent.append(text) or {"message_id": 1}),
+                           ("notice", lambda *a, **k: None)):
+            mock.patch.object(bot, name, stub).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def approved(self, title="Feature"):
+        bot = self.bot
+        task = bot.roadmap_add(self.demo, title, version="1")
+        bot.roadmap_plan(self.demo, task["id"], {"goal": "g", "acceptance": ["a"], "steps": ["s"]})
+        data = bot.roadmap_load(self.demo)
+        bot.roadmap_approve(self.demo, bot.APPROVALS_FILE, task["id"],
+                            bot.roadmap_digest(bot.roadmap_find(data, task["id"]))[:8])
+        return task["id"]
+
+    def test_start_binds_the_session(self):
+        bot = self.bot
+        subprocess.run(["git", "init", "-q", str(self.demo)], check=True)
+        first, second = self.approved(), self.approved("Something unrelated")
+        sid = bot.new_session("demo")
+        ok, _ = bot.TASK_OPS["task-start"](sid, "k", {"id": str(first)})
+        self.assertTrue(ok)
+        bound = bot.task_binding(sid)
+        self.assertEqual((bound["id"], bound["phase"], "base" in bound), (first, "work", True))
+        with self.assertRaisesRegex(bot.RoadmapError, "bound to #1"):
+            bot.tool_start(sid, "k", {"id": str(second)})
+        self.assertEqual(bot.roadmap_load(self.demo)["tasks"][1]["status"], "planned")
+        self.assertTrue(bot.tool_done(sid, "k", {"id": str(first), "result": "r"})[0])
+
+    def test_start_again_keeps_the_base(self):
+        bot = self.bot
+        bases = iter([{"head": "1", "dirty": {}}, {"head": "2", "dirty": {"made": "x"}}])
+        with mock.patch.object(bot, "git_base", lambda project: next(bases)):
+            sid = bot.bind_session("demo", 1, "work")
+            self.assertEqual(bot.bind_session("demo", 1, "work"), sid)
+        self.assertEqual(bot.task_binding(sid)["base"]["head"], "1")
+
+    def suggest(self, project, n, run=None):
+        sid = self.bot.new_session(project)
+        word = hashlib.sha1(str(n).encode()).hexdigest()
+        return self.bot.tool_suggest(sid, run or word, {"task": {"title": word, "text": "why"}})
+
+    def test_suggestion_limits_per_project_and_day(self):
+        bot = self.bot
+        for name in ("a", "b", "c"):
+            (bot.PROJECTS / name).mkdir()
+        for n in range(bot.SUGGEST_OPEN):
+            self.suggest("a", n)
+        with self.assertRaisesRegex(bot.RoadmapError, "still wait"):
+            self.suggest("a", 100)
+        for n in range(bot.SUGGEST_DAY - bot.SUGGEST_OPEN):
+            self.suggest("b", 10 + n)
+        with self.assertRaisesRegex(bot.RoadmapError, "enough ideas for today"):
+            self.suggest("c", 200)
+
+    def test_suggestions_are_shown_and_decisions_use_no_quota(self):
+        bot = self.bot
+        self.suggest("demo", 1)
+        ident, idea = next(iter(bot.state["suggestions"].items()))
+        bot.show_suggested()
+        self.assertIn("why", self.sent[-1])
+        idea["at"] = created = time.time() - 2 * 86400
+        bot.suggestion_action(f"{ident}:n")
+        self.assertEqual(idea["at"], created)
+        self.assertGreater(idea["decided"], time.time() - 60)
+        self.suggest("demo", 2)
+        ident = next(k for k, v in bot.state["suggestions"].items() if v["status"] == "open")
+        bot.roadmap_add(self.demo, "Something", version="1")
+        bot.suggestion_action(f"{ident}:y")
+        self.assertEqual(bot.roadmap_load(self.demo)["tasks"][-1]["origin"], "suggested")
+
+
+class MoreTaskTests(TaskFlowCase):
+    def lock_script(self):
+        script = self.tmp / "commit-check"
+        script.write_text(f"#!/bin/sh\ntest ! -e '{self.tmp}/locked'\n")
+        script.chmod(0o755)
+        (self.tmp / "locked").touch()
+        self.env = {**TaskFlowCase.env, "COMMIT_CHECK": str(script)}
+
+    def test_blocked_then_allowed_and_a_restart_in_between(self):
+        self.lock_script()
+        self.repo(remote=True)
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        self.tap_check("c")
+        self.said("I will do it when it is allowed")
+        time.sleep(0.6)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.restart()
+        self.assertEqual(self.check()[1]["phase"], "commit")
+        (self.tmp / "locked").unlink()
+        self.wait(lambda: len(self.claude_calls()) == 2, "asked once", timeout=20)
+        time.sleep(1)
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_not_part_of_it(self):
+        self.repo()
+        self.begin()
+        self.work(lambda: (self.demo / "stray.txt").write_text("x\n"))
+        self.phase("commit")
+        self.tap_check("i")
+        self.said("no remote")
+
+    def test_a_closed_session_is_cleaned_up_even_with_auto_delete_off(self):
+        self.begin()
+        self.tasknow()
+        self.said("checked by its own session")
+        sid = self.check()[1]["sid"]
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "closed")
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        state["sessions"][sid]["closed"] -= 13 * 3600
+        state["cleanup"] = False
+        self.write_state(state)
+        for path in (self.tmp / "home/.claude/projects").glob(f"*/{sid}.jsonl"):
+            os.utime(path, (time.time() - 13 * 3600,) * 2)
+        self.start()
+        self.wait(lambda: sid not in self.state()["sessions"], "deleted")
+
+    def test_wrong_by_voice(self):
+        voice = self.tmp / "voice"
+        (voice / "venv" / "bin").mkdir(parents=True)
+        os.symlink(sys.executable, voice / "venv" / "bin" / "python")
+        (voice / "transcribe.py").write_text("print('still broken')")
+        self.env = {**TaskFlowCase.env, "VOICE_DIR": str(voice)}
+        self.tg.files = {"files/v": b"v"}
+        self.begin()
+        self.tasknow()
+        self.said("checked by its own session")
+        _, c = self.check()
+        self.press(f"tk:{self.check()[0]}:n", text="x", message_id=c["message_id"])
+        self.said("Send what is wrong")
+        self.message(voice={"file_id": "v"})
+        self.said("answer to still broken")
+        self.assertEqual(self.data_()["tasks"][0]["status"], "in_progress")
+
+    def test_a_restart_while_it_is_being_checked(self):
+        self.begin()
+        self.tap(f"rma:{DEMO}")
+        self.message("0.9")
+        self.message("roadmapplan:1 verdict:1:ok linger")
+        self.wait(lambda: self.file.exists() and self.data_()["tasks"], "task")
+        (self.tmp / "release").touch()
+        self.tap(f"rmp:{DEMO}:1")
+        self.wait(lambda: self.data_()["tasks"][0]["status"] == "planned", "plan")
+        self.sync()
+        start = self.wait(lambda: [d for m, p in list(self.tg.calls) if m == "sendMessage" and "Plan for #1" in p["text"]
+                                   for d in self.buttons(p) if d.startswith("rmu:")], "button")
+        self.press(start[-1])
+        self.wait(lambda: self.data_()["tasks"][0]["status"] == "in_progress", "started")
+        self.sync()
+        self.wait(lambda: not self.state()["running"], "idle")
+        (self.tmp / "release").unlink()
+        self.message("taskdone:1")
+        self.wait(lambda: self.check()[1].get("phase") == "verify"
+                  and self.check()[1]["checker"] in self.state()["running"], "checking", timeout=20)
+        self.restart()
+        self.said("Interrupted by a restart")
+        time.sleep(0.6)
+        self.assertEqual(self.check()[1]["phase"], "verify")
+        (self.tmp / "release").touch()
+        self.press(f"cont:{self.check()[1]['checker']}")
+        self.said("1 of 1 points")
+
+    def test_a_foreign_tracker_takes_no_direct_order(self):
+        folder = self.demo / ".claude"
+        folder.mkdir()
+        (folder / "issues.json").write_text(json.dumps({"issues": []}))
+        (folder / "issues.py").write_text("")
+        self.begin()
+        self.tasknow()
+        self.said("answer to tasknow")
+        self.assertFalse(self.file.exists())
+        self.assertEqual([x[1] != 0 for x in self.calls_of_tool()], [True, True])
+        self.assertEqual(self.state()["checks"], {})
 
 if __name__ == "__main__":
     unittest.main()

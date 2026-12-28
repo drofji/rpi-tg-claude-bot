@@ -26,7 +26,13 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   session; the newest 10), `replies` (session id to the open question behind answer
   buttons: `token`, `labels`, `question`, `message_id`, `rows` of the other
   buttons), `roadmap_offered` (plans and finished versions already
-  announced), `styles`, `style`, `progress`, `input`, `whatsnew`,
+  announced), `checks` (id to a reported task: project, roadmap uid, task id,
+  work and checking session, `phase` `reported`, `verify`, `back`, `commit`,
+  `done`, `user` or `stuck`, round, points, message ids, Git base; finished ones
+  14 days, at most 30; `pilot` marks a quiet check of the autopilot, `group`
+  and `files` a common commit), `pilot` (`paused`, `run`, `trees`: project to its
+  own uncommitted files, `skip`, `fails`, `report`, `digest`), `week_use` (day to
+  points of the weekly limit, 20 days), `active_at`, `suggestions` (ideas of Claude, 90 days), `styles`, `style`, `progress`, `input`, `whatsnew`,
   `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level`, `keys` (the
   keyboard menu), `menu` and `notice` (message ids of the only
   menu and remark), `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
@@ -36,9 +42,11 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `projects`: name to `values`, `rules`, `instructions`, `off` = switched off
   common rule ids, `tips`; `mode`,
   `style` and `cleanup` keep their common value in the top-level keys). A session
-  may have `seen`, its last use, which does not affect the order, and `rules`,
+  may have `pilot` (unattended), `seen`, its last use, which does not affect the order, and `rules`,
   the hash of the Git, work and roadmap blocks Claude last received, and `task`
-  (`id`, `phase` `plan` or `work`), the roadmap task it is bound to, `term` (it got
+  (`id`, `phase` `plan`, `work` or `check`, `base`: HEAD and the
+  changed files when work began), the roadmap task it is bound to, `closed`
+  (closed after its task was done; any use removes it), `term` (it got
   the term bot rules), `auto` (result rounds since your last message) and `handed`
   (got its prompt from an offer: it may not offer until your next message).
 - `roadmap.json` (mode 0600): the plans the user approved,
@@ -55,12 +63,21 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   or damaged file counts as empty. Deleting a session removes its texts.
 - `runs.jsonl` (mode 0600): one line of numbers per run (time, project hash,
   role, model, effort, duration, turns, tokens, cost, outcome, denials, usage),
-  no texts, names or paths; at most 2000 lines.
+  no texts, names or paths; at most 4000 lines. Other roles: `route` (one per
+  routed message: `sent`, `asked`, `failed`; `model` `rule` or a model),
+  `wrong` (`by`), `verdict` (`ok`, `failed`, `user`, `wrong`, `round`), `pilot`
+  (`done`, `stuck`) and `review`. `run_stats()` reads them; `review()` (scheduler,
+  `REVIEW_EVERY`) sends only its result to a model.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 
 ## Behaviour
 
+- Autopilot (section `Autopilot` of `bot.py`, setting `autopilot`, per project
+  only): `pilot_tick` (scheduler, `PILOT_EVERY`, own thread, one at a time) drives
+  `state["pilot"]["run"]`; `pilot_gate` checks limits, `pilot_blocked` the project.
+  `pilot_watch` ends running runs. Unattended runs have `progress.pilot`: rules
+  `PILOT_DENY`, requests denied, nothing sent. Behaviour: see the root README.
 - `➕ New project` makes the folder itself. Creating or cloning a project drops
   stored settings of an earlier project with the same name.
 - The Git page runs `git` from `PATH` in its own thread (one job per project,
@@ -145,8 +162,16 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - `roadmap_delete` (buttons `rmk:`, `rmky:` with a digest of title, text, plan
   and state) removes a task and its approval; `next_id` stays. The tool refuses
   `delete`.
-- With a roadmap or a bound session, `compile_rules` allows that command and
-  denies editing `ROADMAP.json` and the state folder. In phase `plan` every run
+- `start`, `done`, `add` with `"now": true`, `suggest` and `verdict` of that tool go
+  through `bot.sock` to the bot (`TASK_OPS`); outside a run they are refused.
+  A task keeps the extra key `origin: direct`; the file format stays 1.
+- `task_step` moves a check on at the end of a run; the scheduler repeats it
+  every `TASK_EVERY` seconds (restarts, commits made later). Git is looked at
+  every `PUSH_POLL` seconds while something is missing (`git_done`).
+- Unless the tracker is the project's own, `compile_rules` allows that command and
+  denies editing `ROADMAP.json` and the state folder. In phase `check` the edit
+  tools, `git commit` and `git push` are denied too, in the normal work mode.
+  In phase `plan` every run
   of the session (also queued and typed messages) has
   `--permission-mode default`, and `Edit`, `Write`, `NotebookEdit` and
   `ExitPlanMode` are denied by permission rules and by the hook. Only
@@ -186,11 +211,15 @@ Optional:
 - `STATE_DIRECTORY` (set by systemd)
 - `MAX_PARALLEL` (default 3): tasks running at the same time, others wait
 - `COMMIT_CHECK`: program whose non-zero exit code makes Status show
-  "Commit/push: blocked"
+  "Commit/push: blocked" and keeps the bot from asking for a commit
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
 - `ROUTE_MODEL` (`haiku`, `sonnet` or `off`, default `haiku`): default of the
   setting "Choosing the session"
+- `TASK_EVERY` (default 60 s), `PUSH_POLL` (default 300 s): looks at open task
+  checks and at Git while a commit or push is missing
+- `PILOT_EVERY` (default 60 s): steps of the autopilot; `PILOT_NIGHT=off`: its
+  summaries also at night (tests)
 - `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
   (default 10 s between status checks; lower only for tests)
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
@@ -200,5 +229,5 @@ Optional:
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
-`COMMIT_CHECK`, `MAX_PARALLEL`, `TERMBOT_SOCKET`, `TERMBOT_POLL` or
-`ROUTE_MODEL`.
+`COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
+`ROUTE_MODEL`, `PILOT_EVERY` or `PILOT_NIGHT`.

@@ -41,7 +41,7 @@ prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
 for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",
               "project-rules", "termbot-rules",
-              "quoted-message", "session-context"):
+              "quoted-message", "session-context", "task-feedback"):
     words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
@@ -147,10 +147,51 @@ for word in words.split():
         bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
         command = [sys.executable, "-I", bot, "--roadmap"]
         if kind == "roadmapplan":
-            subprocess.run(command + ["plan", ident], text=True, check=True, capture_output=True,
+            subprocess.run(command + ["plan", ident], text=True, capture_output=True,
                            input=json.dumps({"goal": "Goal", "acceptance": ["works"], "steps": ["do it"]}))
         else:
             subprocess.run(command + ["done", ident, "--result", "done"], check=True, capture_output=True)
+# taskdone:ID, tasknow (tasknow.json), suggest (suggest.json, one per line) and verdict:ID:ok|bad|see call
+# the real tool; verdicts.txt overrides the kind of the next verdicts. All results go to task.log.
+def tool(command, given=None):
+    bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
+    ran = subprocess.run([sys.executable, "-I", bot, "--roadmap", *command], input=given, text=True,
+                         capture_output=True)
+    with open(Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("task.log"), "a") as log:
+        log.write(json.dumps([command[0], ran.returncode, (ran.stdout + ran.stderr).strip(), sid,
+                              os.environ.get("BOT_KEY")]) + "\n")
+
+
+box = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
+for word in words.split():
+    if word == "tasknow":
+        tool(["add"], (box / "tasknow.json").read_text())
+    elif word == "suggest":
+        for given in (box / "suggest.json").read_text().splitlines():
+            tool(["suggest"], given)
+    elif word.startswith("taskdone:"):
+        tool(["done", word.split(":")[1], "--result", "shipped"])
+    elif word.startswith("verdict:"):
+        _, ident, kind = word.split(":")
+        queued = box / "verdicts.txt"
+        if queued.exists() and "--permission-mode" in args:
+            found = queued.read_text().split()
+            if found:
+                kind = found[0]
+                queued.write_text(" ".join(found[1:]))
+        if kind != "none":
+            ok = {"ok": True, "bad": False, "see": None}[kind]
+            tool(["verdict", ident], json.dumps({"points": [{"n": 1, "ok": ok, "why": f"because {kind}"}]}))
+# "writefile:NAME" changes a file of the project; "needperm" and "needask" ask for something.
+for word in words.split():
+    if word.startswith("writefile:"):
+        Path(word.split(":")[1]).write_text("made by claude\n")
+if "needperm" in words.split():
+    ask("Bash", command="rm -rf build", description="Remove the build folder")
+if "needask" in words.split():
+    ask("AskUserQuestion", questions=[question("Which colour?", "Red", "Blue")])
+if "gatecheck" in words.split() and words.startswith("Check task"):
+    wait_for("release")
 if "tools" in words:
     done("t0")
     use("t1", "TodoWrite", todos=[{"content": "Look around", "status": "completed"},
