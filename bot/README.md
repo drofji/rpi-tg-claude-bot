@@ -17,7 +17,10 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `handoffs` (open requests to the term bot: session, project,
+  `usage`, `warned`, `routes` (open "Where does this belong?" questions with
+  their messages, newest 20), `moves` (the newest 20 routed messages that "Wrong
+  place" can move), `routed` (last delivery), `opened` (when you last opened a
+  session), `handoffs` (open requests to the term bot: session, project,
   reason, id, state, count; never commands), `offers` (prompts Claude offered
   for other projects: session, message ids, per project the prompt and the new
   session; the newest 10), `replies` (session id to the open question behind answer
@@ -41,7 +44,8 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
 - `roadmap.json` (mode 0600): the plans the user approved,
   `{uid: {task id: digest}}`.
 - `inbox` in `state.json`: updates of the user that are not finished (`u`,
-  `begun`, `asked`). Saved together with `offset`; an entry that was begun is
+  `begun`, `asked`; `route` and `cur` for a message that waits for the router).
+  Saved together with `offset`; an entry that was begun is
   only repeated by the user. At most 20 are kept for that.
 - `outbox.json`: messages that could not be delivered, sent again later.
 - `context.json` (mode 0600): `sent` (message id, session, project; the newest
@@ -69,6 +73,15 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
+- Router: `route` queues a plain message with its inbox entry (not begun, so a
+  restart routes it again); one thread handles the queue in order. `quick_target`
+  decides without a model, else `ask_router` runs `claude -p` in an empty
+  temporary folder, in its own process group, killed on timeout and shutdown
+  (10 s, then the other model 8 s; a failed one is skipped for 1 h, both: 10 min;
+  none while a task waits for a usage limit). A confidence under 80 asks. Entries
+  are released only once the message is delivered or saved in `routes` or
+  `waiting`. Files without a caption wait in memory with their entry. Runs are
+  logged with role `route`.
 - Replies (`take_reply`): every message that belongs to a session is recorded
   (`send(about=sid)`, `remember`). Quotations and notes go to Claude as
   `<quoted-message>` and `<session-context>` blocks without angle brackets in
@@ -176,6 +189,8 @@ Optional:
   "Commit/push: blocked"
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
+- `ROUTE_MODEL` (`haiku`, `sonnet` or `off`, default `haiku`): default of the
+  setting "Choosing the session"
 - `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
   (default 10 s between status checks; lower only for tests)
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
@@ -185,4 +200,5 @@ Optional:
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
-`COMMIT_CHECK`, `MAX_PARALLEL`, `TERMBOT_SOCKET` or `TERMBOT_POLL`.
+`COMMIT_CHECK`, `MAX_PARALLEL`, `TERMBOT_SOCKET`, `TERMBOT_POLL` or
+`ROUTE_MODEL`.

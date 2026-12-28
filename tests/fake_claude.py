@@ -19,6 +19,24 @@ if args[:2] == ["-p", "/usage"]:
                           "Current session: 26% used \u00b7 29m of 5h \u00b7 resets Dec 25, 7:40am (Europe/Berlin)\n"
                           "Current week (all models): 8% used \u00b7 day 4 of 7 \u00b7 resets Dec 28, 12pm (Europe/Berlin)"}))
     sys.exit(0)
+# The router: route.json maps a part of the message to its targets; {"error": [models]} fails these
+# models, {"slow": true} waits for the file "routed".
+if "--json-schema" in args:
+    folder = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
+    model, asked = args[args.index("--model") + 1], json.loads(sys.stdin.read())
+    with open(folder / "route.log", "a") as log:
+        log.write(json.dumps({"args": args, "model": model, "input": asked, "env": sorted(os.environ),
+                              "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
+    rules = json.loads((folder / "route.json").read_text())
+    if model in rules.get("error", []):
+        sys.exit(1)
+    if rules.get("slow"):
+        while not (folder / "routed").exists():
+            time.sleep(0.02)
+    text = " ".join(asked["message"].values())
+    targets = next((v for k, v in rules.items() if k not in ("error", "slow") and k in text), None)
+    print(json.dumps({"type": "result", "total_cost_usd": 0.001, "structured_output": {"targets": targets}}))
+    sys.exit(0)
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
 for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",

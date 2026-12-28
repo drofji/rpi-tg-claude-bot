@@ -81,7 +81,7 @@ class BotCase(unittest.TestCase):
                "FAKE_UPDATES": str(self.tmp / "updates"),
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
-               "IDLE_CLOSE": "0.05", **self.env}
+               "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", **self.env}
         self.output = open(self.tmp / "bot.log", "a")
         self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT)], env=env,
                                      stdout=self.output, stderr=subprocess.STDOUT)
@@ -341,7 +341,7 @@ class CompatibilityTests(BotCase):
         self.assertEqual(self.state()["mode"], "acceptEdits")
         keyboard = [p["reply_markup"] for p in self.tg.of("sendMessage")
                     if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
-        self.assertEqual(keyboard[0][0]["text"], "💬 Sessions")
+        self.assertEqual(keyboard[0][0]["text"], "🗺 Tasks")
 
     def test_menus_edit_and_answers_stay(self):
         self.start(old_state())
@@ -617,8 +617,7 @@ class InterfaceTests(FeatureCase):
         self.wait(self.claude_calls, "claude")
         self.message("☰ Menu")
         self.carrier("<b>Prompt style:</b> Standard")
-        main = [["💬 Sessions", "📁 Projects", "➕ New"], ["🎛 Settings", "📊 Usage", "⛔ Stop"], ["⋯ More"]]
-        self.assertEqual(self.keys(), main)
+        self.assertEqual(self.keys(), MAIN)
         self.message("🎛 Settings")
         self.carrier("Settings</b>")
         self.assertEqual(self.data()[:3], [["sg:-:claude", "sg:-:work"], ["sg:-:habits", "sg:-:git"],
@@ -2316,7 +2315,7 @@ class SettingsPageTests(SettingsCase):
     def test_every_setting_is_reachable(self):
         self.start(old_state())
         self.assertEqual(self.crawl("settings"), self.names())
-        self.assertEqual(self.crawl(f"sg:{DEMO}"), self.names())
+        self.assertEqual(self.crawl(f"sg:{DEMO}"), self.names() - {"routemodel"})
         self.assert_short_buttons()
 
     def test_summary_saved_line_and_differences(self):
@@ -2670,8 +2669,9 @@ class TidyMoveTests(InProcess, unittest.TestCase):
             self.assertEqual(there, set(), round_)
 
 
-MAIN = [["💬 Sessions", "📁 Projects", "➕ New"], ["🎛 Settings", "📊 Usage", "⛔ Stop"], ["⋯ More"]]
-MORE = [["⏰ Send later", "🕒 Scheduled", "📥 Clone"], ["🔄 Updates", "ℹ️ Status", "❓ Help"], ["⬅️ Main menu"]]
+MAIN = [["🗺 Tasks", "📁 Projects"], ["⛔ Stop", "⋯ More"]]
+MORE = [["💬 Sessions", "➕ New", "🎛 Settings"], ["⏰ Send later", "🕒 Scheduled", "📊 Usage"],
+        ["🔄 Updates", "ℹ️ Status", "❓ Help"], ["⬅️ Main menu"]]
 IN_SESSION = [["📜 History", "✏️ Rename", "🗜 Compact"], ["🗑 Delete", "➕ New here", "⛔ Stop"],
               ["⬅️ Sessions", "🗺 Roadmap", "🏠 Main menu"]]
 
@@ -2780,13 +2780,14 @@ class KeyboardTests(MenuCase):
 
     def test_every_button_from_the_main_level(self):
         self.begin()
-        walk = ["💬 Sessions", "➕ New", "⬅️ Cancel", "📁 Projects", "➕ New project", "⬅️ Main", "➕ New", "⬅️ Cancel",
+        walk = ["🗺 Tasks", "⬅️ Main", "⋯ More", "💬 Sessions", "➕ New", "⬅️ Cancel", "📁 Projects",
+                "➕ New project", "⬅️ Main", "⋯ More", "➕ New", "⬅️ Cancel", "⋯ More",
                 "🎛 Settings", "🤖 Model", "👥 Sub", "📝 Working", "🌿 Git", "🔐 Perm", "🧹", "⬅️ Main",
-                "📊 Usage", "⛔ Stop", "⋯ More", "⏰ Send later", "🕒 Scheduled", "📥 Clone", "🔄 Updates",
-                "ℹ️ Status", "❓ Help", "⬅️ Main", "💬 Sessions", "T100", "📜 History", "✏️ Rename", "🗜 Compact",
-                "⛔ Stop", "➕ New here", "🗑 Delete", "🏠 Main", "📁 Projects", "demo", "➕ New here",
-                "⬅️ Sessions", "⬅️ Main", "📁 Projects", "demo", "🌿 Git", "📄 .gitignore", "💡 Tips",
-                "⚙️ Project", "⬅️ demo", "⬅️ Projects", "⬅️ Main"]
+                "⛔ Stop", "⋯ More", "📊 Usage", "⏰ Send later", "🕒 Scheduled", "🔄 Updates",
+                "ℹ️ Status", "❓ Help", "⬅️ Main", "⋯ More", "💬 Sessions", "T100", "📜 History", "✏️ Rename",
+                "🗜 Compact", "⛔ Stop", "➕ New here", "🗑 Delete", "🏠 Main", "📁 Projects", "demo",
+                "➕ New here", "⬅️ Sessions", "⬅️ Main", "📁 Projects", "demo", "🌿 Git", "📄 .gitignore",
+                "💡 Tips", "⚙️ Project", "⬅️ demo", "⬅️ Projects", "⬅️ Main"]
         for part in walk:
             label = self.key(part)
             self.say(label)
@@ -4916,6 +4917,294 @@ class ContextUnitTests(InProcess, unittest.TestCase):
         self.assertIn("the goal", bot.context_text("demo"))
         bot.forget_project("demo")
         self.assertNotIn("the goal", bot.context_text("demo"))
+
+
+def to(target, confidence=90, parts=(1,), kind="job"):
+    return {"to": target, "parts": list(parts), "kind": kind, "confidence": confidence}
+
+
+class RouterCase(FeatureCase):
+    """The router with two sessions: s1 is the one of "other", s2 the active one of "demo"."""
+
+    env = {"ROUTE_MODEL": "haiku"}
+    DEMO_SID, OTHER_SID = sid_of(1), sid_of(2)
+
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "home/projects/other").mkdir()
+        self.clock = int(time.time())
+
+    def begin(self, rules=None, sessions=None, **extra):
+        self.rules(rules or {})
+        if sessions is None:
+            sessions = {self.DEMO_SID: session("demo", 100), self.OTHER_SID: session("other", 200)}
+        self.start(old_state(**{"whatsnew": VERSION, "sessions": sessions, "current": self.DEMO_SID, **extra}))
+
+    def rules(self, rules):
+        (self.tmp / "route.json").write_text(json.dumps(rules))
+
+    def asked(self):
+        try:
+            return [json.loads(x) for x in (self.tmp / "route.log").read_text().splitlines()]
+        except OSError:
+            return []
+
+    def say(self, text=None, after=60, **extra):
+        """A message sent so long after the one before."""
+        self.clock += after
+        self.message(text, date=self.clock, **extra)
+
+    def got(self, count=1):
+        """(session id, the words) of each run of Claude."""
+        self.wait(lambda: len(self.claude_calls()) >= count, f"{count} runs")
+        self.settle()
+        out = []
+        for call in self.claude_calls():
+            args = call["args"]
+            sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
+            out.append((sid, call["prompt"].split("\n\n<")[0]))
+        return out
+
+    def settle(self):
+        if self.tg.next_update > 1:
+            self.sync()
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"] and not self.state()["running"], "idle")
+
+    def question(self):
+        """(its id, message id, buttons) once the bot knows the message of the question."""
+        def found():
+            for ident, item in self.state()["routes"].items():
+                if item["message_id"]:
+                    return ident, item["message_id"]
+        ident, message_id = self.wait(found, "question")
+        buttons = self.tg.chat[message_id]["buttons"]
+        return ident, message_id, [(b["text"], b["callback_data"]) for row in buttons for b in row]
+
+    def pick(self, part):
+        _, message_id, buttons = self.question()
+        data = next(d for t, d in buttons if part in t)
+        self.press(data, text="\U0001f4cd", message_id=message_id)
+        return data
+
+    def button(self, prefix):
+        with self.tg.cond:
+            found = [d for _, p in self.tg.calls if isinstance(p, dict) and isinstance(p.get("reply_markup"), dict)
+                     for d in self.buttons(p) if d.startswith(prefix)]
+        return found[-1]
+
+
+class RouterTests(RouterCase):
+    def test_rules_need_no_model_and_order_is_kept(self):
+        self.begin(sessions={self.DEMO_SID: session("demo", 100)})
+        shutil.rmtree(self.tmp / "home/projects/other")
+        self.say("first one")
+        self.say("second one")
+        def prompts():
+            return "\n".join(c["prompt"] for c in self.claude_calls())
+        self.wait(lambda: "second one" in prompts(), "both")
+        self.assertLess(prompts().index("first one"), prompts().index("second one"))
+        self.assertEqual(self.asked(), [])
+
+    def test_opened_split_and_short_follow_up(self):
+        self.begin({"about demo": [to("s2")]})
+        self.press(f"use:{self.OTHER_SID}")
+        self.say("opened just now", after=1)
+        self.got(1)
+        self.say("the rest of it", after=2)
+        self.got(2)
+        self.say("and tests?")
+        self.got(3)
+        self.assertEqual([sid for sid, _ in self.got(3)], [self.OTHER_SID] * 3)
+        self.assertEqual(self.asked(), [])
+
+    def test_existing_and_new_target_keep_the_active_session(self):
+        self.begin({"about other": [to("s1")], "a new thing": [to("new:p1")]})
+        self.say("something about other things entirely")
+        self.assertEqual(self.got(1)[0][0], self.OTHER_SID)
+        self.said("\u2192 <b>other</b>")
+        self.say("please start a new thing over there, a longer text")
+        new = self.got(2)[1][0]
+        self.said("new session in <b>other</b>")
+        state = self.state()
+        self.assertEqual(state["current"], self.DEMO_SID)
+        self.assertEqual(state["sessions"][new]["project"], "other")
+        self.assertNotIn(new, (self.DEMO_SID, self.OTHER_SID))
+        call = self.asked()[0]
+        self.assertEqual(call["model"], "haiku")
+        for flag in ("--safe-mode", "--json-schema", "--no-session-persistence"):
+            self.assertIn(flag, call["args"])
+        self.assertNotIn("ROUTE_MODEL", call["env"])
+        self.assertEqual(sorted(call["input"]), ["last", "message", "projects", "sessions", "tasks"])
+        self.assertEqual(state["inbox"], [])
+        self.assertIn('"role": "route"', (self.tmp / "state" / "runs.jsonl").read_text())
+
+    def test_two_targets_and_the_confidence_limit(self):
+        self.begin({"both": [to("s1", parts=[2]), to("s2", parts=[1])],
+                    "unsure": [to("s1", 79), to("s2", parts=[2])], "enough": [to("s1", 80)]})
+        self.say("both: this one is for demo\n\nand that one for the other project")
+        self.assertEqual(sorted(self.got(2)), [(self.DEMO_SID, "both: this one is for demo"),
+                                               (self.OTHER_SID, "and that one for the other project")])
+        self.say("a text the model is unsure about\n\nand long enough to ask")
+        _, _, buttons = self.question()
+        self.assertEqual(len(self.got(2)), 2)
+        self.assertIn("Don't send", buttons[-1][0])
+        data = self.pick("T200")
+        self.assertEqual(self.got(3)[2][0], self.OTHER_SID)
+        self.press(data, text="\U0001f4cd")
+        self.said("Already sent or cancelled.")
+        self.say("a text the model knows well enough, long enough too")
+        self.assertEqual(len(self.got(4)), 4)
+        self.assertEqual(self.state()["routes"], {})
+
+    def test_unknown_alias_asks_and_another_project_keeps_it(self):
+        self.begin({"odd": [to("s9")]})
+        self.say("an odd answer of the model for this longer message")
+        self.question()
+        self.pick("Another project")
+        self.wait(lambda: self.state()["waiting"], "waiting")
+        self.assertEqual(self.state()["routes"], {})
+        self.assertEqual(self.claude_calls(), [])
+
+    def test_the_other_model_answers(self):
+        self.begin({"error": ["haiku"], "first": [to("s1")], "second": [to("s1")]})
+        self.say("the first longer message that nothing decides")
+        self.got(1)
+        self.say("the second longer message that nothing decides")
+        self.got(2)
+        self.assertEqual([c["model"] for c in self.asked()], ["haiku", "sonnet", "sonnet"])
+
+    def test_no_model_answers(self):
+        self.begin({"error": ["haiku", "sonnet"]})
+        self.say("a longer message that nothing but a model decides")
+        self.assertEqual(self.got(1)[0][0], self.DEMO_SID)
+        self.said("could not check")
+        self.say("another longer message that nothing but a model decides")
+        self.got(2)
+        self.assertEqual(len(self.asked()), 2)    # ten minutes without the model
+
+    def test_no_model_and_no_active_session(self):
+        self.begin({"error": ["haiku", "sonnet"]}, current=None)
+        self.say("a longer message that nothing but a model decides")
+        self.wait(lambda: self.state()["waiting"], "waiting")
+        self.settle()
+        self.assertEqual(self.state()["inbox"], [])
+
+    def test_switched_off_and_waiting_for_the_limit(self):
+        job = {"id": "j", "sid": self.OTHER_SID, "at": time.time() + 3600, "prompt": "later", "kind": "limit"}
+        self.begin(jobs=[job])
+        self.say("a longer message that nothing but a model decides")
+        self.got(1)
+        self.press("sv:-:routemodel:off")
+        self.say("one more longer message that nothing but a model decides")
+        self.assertEqual([sid for sid, _ in self.got(2)], [self.DEMO_SID] * 2)
+        self.assertEqual(self.asked(), [])
+        self.press("sv:{}:routemodel:haiku".format(hashlib.sha1(b"demo").hexdigest()[:12]))
+        self.said("no longer exists")
+
+    def test_slow_model_is_killed(self):
+        self.env = {"ROUTE_MODEL": "haiku", "TIME_FACTOR": "0.05"}
+        self.begin({"slow": True})
+        self.say("a longer message that nothing but a model decides")
+        self.got(1)
+        for call in self.asked():
+            self.assertFalse(Path(f"/proc/{call['pid']}").exists())
+
+    def test_restart_while_the_model_runs_and_while_asked(self):
+        self.begin({"slow": True, "unsure": [to("s1", 10)]})
+        self.say("unsure message that takes long to be looked at")
+        self.wait(self.asked, "model")
+        self.rules({"unsure": [to("s1", 10)]})
+        pid = self.asked()[0]["pid"]
+        self.restart()
+        self.wait(lambda: not Path(f"/proc/{pid}").exists(), "model killed at shutdown")
+        self.question()
+        self.restart()
+        self.pick("T200")
+        self.assertEqual(self.got(1), [(self.OTHER_SID, "unsure message that takes long to be looked at")])
+        self.assertEqual((self.state()["inbox"], self.state()["routes"]), ([], {}))
+
+    def test_a_file_waits_for_its_text(self):
+        self.tg.files = {"files/f": b"data"}
+        self.begin({"look at it": [to("s1")]})
+        self.say(document={"file_id": "f", "file_name": "a.txt"})
+        self.said("Now write what Claude should do with it.")
+        self.say("please look at it and tell me what you find")
+        sid, words = self.got(1)[0]
+        self.assertEqual(sid, self.OTHER_SID)
+        self.assertIn("Uploaded files: uploads/a.txt", words)
+        self.assertEqual(self.state()["inbox"], [])
+
+    def test_album(self):
+        self.tg.files = {"files/a": b"a", "files/b": b"b"}
+        self.begin({"these two": [to("s1")]})
+        self.say(photo=[{"file_id": "a"}], media_group_id="g", caption="look at these two pictures of mine")
+        self.say(photo=[{"file_id": "b"}], media_group_id="g", after=0)
+        self.got(1)
+        self.wait(lambda: len(list((self.tmp / "home/projects/other/uploads").iterdir())) == 2, "both files")
+        self.assertEqual(len(self.asked()), 1)
+
+    def test_voice(self):
+        voice = self.tmp / "voice"
+        (voice / "venv" / "bin").mkdir(parents=True)
+        os.symlink(sys.executable, voice / "venv" / "bin" / "python")
+        (voice / "transcribe.py").write_text("print('spoken words')")
+        self.env = {"ROUTE_MODEL": "haiku", "VOICE_DIR": str(voice)}
+        self.tg.files = {"files/v": b"v"}
+        self.begin({"spoken": [to("s1")]})
+        self.say(voice={"file_id": "v"})
+        self.assertEqual(self.got(1)[0], (self.OTHER_SID, "spoken words"))
+        self.assertEqual(self.asked()[0]["input"]["message"], {"1": "spoken words"})
+
+    def moved(self, text):
+        self.say(text)
+        self.wait(lambda: self.state()["moves"], "move")
+        self.wait(lambda: self.button("rw:"), "button")
+
+    def wrong(self):
+        self.press(self.button("rw:"), text="\u2192")
+        self.pick("T100")
+
+    def test_wrong_place_while_queued(self):
+        self.begin({"keep busy": [to("s1")], "misplaced": [to("s1")]})
+        self.say("slow keep busy with this long task for a while")
+        self.wait(self.claude_calls, "running")
+        self.moved("a misplaced message that belongs somewhere else")
+        self.wait(lambda: self.state()["queues"], "queued")
+        self.wrong()
+        self.wait(lambda: not self.state()["queues"], "removed")
+        (self.tmp / "release").touch()
+        self.assertEqual([sid for sid, _ in self.got(2)], [self.OTHER_SID, self.DEMO_SID])
+
+    def test_wrong_place_while_running_and_when_finished(self):
+        self.begin({"misplaced": [to("s1")]})
+        self.moved("slow misplaced message that belongs somewhere else")
+        self.wait(self.claude_calls, "running")
+        self.wrong()
+        self.wait(lambda: len(self.claude_calls()) == 2, "second run")
+        (self.tmp / "release").touch()
+        self.assertEqual([sid for sid, _ in self.got(2)], [self.OTHER_SID, self.DEMO_SID])
+        self.assertEqual([t for t in self.tg.texts() if "already worked" in t], [])
+        self.rules({"another": [to("s2")]})    # by now the other session is the older one
+        self.moved("another misplaced message that belongs somewhere else")
+        self.got(3)
+        self.wrong()
+        self.said("already worked on it")
+        self.got(4)
+
+    def test_pending_input_does_not_swallow_a_repeated_message(self):
+        entry = {"u": {"update_id": 0, "message": {
+            "message_id": 5, "date": 1, "text": "a longer message that was not delivered yet",
+            "from": {"id": USER}, "chat": {"id": USER, "type": "private"}}},
+            "begun": False, "route": True, "cur": self.DEMO_SID}
+        self.begin({"not delivered": [to("s1")]}, inbox=[entry],
+                   input={"kind": "session", "sid": self.DEMO_SID})
+        self.assertEqual(self.got(1)[0][0], self.OTHER_SID)
+        self.assertEqual(self.state()["sessions"][self.DEMO_SID]["title"], "T100")
+
+    def test_tasks_level(self):
+        self.begin()
+        self.message("\U0001f5fa Tasks")
+        self.carrier("No tasks yet")
 
 
 if __name__ == "__main__":

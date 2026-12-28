@@ -14,6 +14,8 @@ Telegram chat. The bot serves exactly one Telegram user.
   sessions per project; history, export, rename, compact, delete.
 - Sessions of all projects in one list, grouped by project.
 - Reply to a message of the bot to write to its session ([Replies](#replies)).
+- Just write: the message goes to the session it belongs to, or the bot asks
+  ([Choosing the session](#choosing-the-session)).
 - Sessions unused for 12 hours are deleted automatically (can be switched off).
 - Messages are queued per session and go to Claude together when it is free; a
   limited number of sessions run in parallel.
@@ -96,9 +98,10 @@ The buttons below the chat are a nested menu. One message carries them; it is
 replaced when you move to another level, and `⬅️` / `🏠` buttons name where they
 lead. `/menu` or `/start` bring the menu back if it is ever missing.
 
-- **Main:** `💬 Sessions`, `📁 Projects`, `➕ New` / `🎛 Settings`, `📊 Usage`,
-  `⛔ Stop` / `⋯ More`. Its text shows project, session, mode, running tasks and
-  limits.
+- **Main:** `🗺 Tasks`, `📁 Projects` / `⛔ Stop`, `⋯ More`. Its text shows
+  project, session, mode, running tasks and limits.
+- **🗺 Tasks:** one line per project with a roadmap (open, in progress, waiting
+  for approval) and a button for up to 8 of them.
 - **💬 Sessions:** the 6 last used sessions, `📋 All sessions`, `➕ New`.
 - **A session:** `📜 History`, `✏️ Rename`, `🗜 Compact` / `🗑 Delete`,
   `➕ New here`, `⛔ Stop` (and `▶️ Continue` after an interruption).
@@ -107,8 +110,9 @@ lead. `/menu` or `/start` bring the menu back if it is ever missing.
   `⚙️ Project settings`, `🗺 Roadmap`, `💡 Tips`.
 - **🎛 Settings** and **⚙️ Project settings:** the groups; a group opens as a
   page with buttons under the message, edited in place.
-- **⋯ More:** `⏰ Send later`, `🕒 Scheduled`, `📥 Clone` / `🔄 Updates`,
-  `ℹ️ Status`, `❓ Help`.
+- **⋯ More:** `💬 Sessions`, `➕ New`, `🎛 Settings` / `⏰ Send later`,
+  `🕒 Scheduled`, `📊 Usage` / `🔄 Updates`, `ℹ️ Status`, `❓ Help`. Cloning is in
+  the project choice and under `➕ New project`.
 
 Commands: `/menu`, `/projects`, `/new`, `/sessions`, `/rename`, `/history`,
 `/compact`, `/delete`, `/stop`, `/status`, `/mode`, `/newproject`, `/clone`,
@@ -163,6 +167,31 @@ pending input of the bot is not cancelled by a reply.
 
 If the bot stops while it handles a message, it does not repeat it by itself:
 after the start it offers `🔁 Send again` or `✖️ Dismiss`.
+
+## Choosing the session
+
+A plain message goes to the session it belongs to. The active session, which the
+keyboard buttons act on, does not change; `→ project · title` shows the way.
+Simple rules decide first and cost nothing: a reply, an album, the only
+session, a session you have just opened, the rest of a split text, a short
+follow-up. Otherwise the simplest Claude model is asked once (about 3 s). For
+that your message and short notes on projects and sessions (title, last request
+and answer, recognised secrets hidden) go to Claude, and the call uses your
+limit. It can only choose a target; it never starts commands or approvals.
+
+- If it is unsure, the bot asks `📍 Where does this belong?` and keeps the
+  message until you choose.
+- `↩️ Wrong place` moves the message: a queued one is removed from the wrong
+  session, a task running for it alone is stopped. Otherwise that session has
+  already worked on it and its changes stay.
+- A file without a caption waits for your next words.
+- If no model answers, the message goes to the active session, and the bot says
+  so.
+
+Settings → Chat & sessions → `Choosing the session` (common only):
+`Simplest model (Haiku)` (default), `Sonnet` or `Off, always the active one`. If
+the chosen model fails, the other one is tried. The default can be set with
+`ROUTE_MODEL` (`haiku`, `sonnet`, `off`).
 
 ## Sessions
 
@@ -525,7 +554,8 @@ Remaining risks:
 - In Auto mode, instructions hidden in files or web pages may mislead Claude.
 - Messages and files pass through Telegram's servers.
 - The state folder keeps short notes of sessions (first and last request, last
-  answer, with recognised secrets hidden) and unhandled messages as received.
+  answer, with recognised secrets hidden) and unhandled messages as received,
+  including those waiting for your choice of a session.
 
 Details of the units and the updater: [`system/README.md`](system/README.md).
 
