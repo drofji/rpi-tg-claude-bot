@@ -21,7 +21,8 @@ if args[:2] == ["-p", "/usage"]:
     sys.exit(0)
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
-for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task"):
+for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",
+              "project-rules", "termbot-rules"):
     words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
@@ -101,6 +102,25 @@ def limits(five, seven=0.08):
 
 
 use("t0", "Bash", command="ls")
+# "termsubmit" hands the request in termbot.json to the real tool, "termsubmit2" twice.
+if {"termsubmit", "termsubmit2"} & set(words.split()):
+    box = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
+    for _ in range(2 if "termsubmit2" in words.split() else 1):
+        bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
+        given = (box / "termbot.json").read_text()
+        ran = subprocess.run([sys.executable, "-I", bot, "--termbot", "submit"], input=given, text=True,
+                             capture_output=True)
+        with open(box / "termbot.log", "a") as log:
+            log.write(json.dumps([ran.returncode, ran.stdout.strip(), os.environ.get("BOT_KEY")]) + "\n")
+# "offerprojects" hands each list in offer.json (one per line) to the real tool.
+if "offerprojects" in words.split():
+    box = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
+    bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
+    for given in (box / "offer.json").read_text().splitlines():
+        ran = subprocess.run([sys.executable, "-I", bot, "--projects", "offer"], input=given, text=True,
+                             capture_output=True)
+        with open(box / "offer.log", "a") as log:
+            log.write(json.dumps([ran.returncode, ran.stdout.strip(), os.environ.get("BOT_KEY")]) + "\n")
 for word in words.split():
     # roadmapplan:ID and roadmapdone:ID call the real tool, as Claude would.
     if word.startswith(("roadmapplan:", "roadmapdone:")):
@@ -192,7 +212,10 @@ if "endless" in words:
     sys.exit(0)
 if words.startswith("/compact") or "autocompact" in words:
     emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
-emit(type="result", is_error=False, result=f"answer to {words}")
+# "scripted …" answers with the text a test put into answer.txt.
+script = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answer.txt")
+emit(type="result", is_error=False,
+     result=script.read_text() if words.startswith("scripted") else f"answer to {words}")
 if "hang" in words:
     # a background process that keeps stdout open
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])

@@ -7,6 +7,7 @@ import re
 import shlex
 import sys
 import time
+import unicodedata
 
 # ---------------------------------------------------------------- Command rules, also run as a hook
 # Everything up to the hook's exit is pure: no environment, no state. Only the imports above: the hook
@@ -956,11 +957,121 @@ def roadmap_main(args):
 if __name__ == "__main__" and sys.argv[1:2] == ["--roadmap"]:
     sys.exit(roadmap_main(sys.argv[2:]))
 
+# ---------------------------------------------------------------- Term bot, also run as a tool
+# Pure like the roadmap tool: no settings and no state. The tool talks to the running bot through a
+# private socket, only the bot talks to the term bot.
+
+import socket  # noqa: E402
+
+TERMBOT_ANSWER = 64 * 1024    # longest answer that is read from a socket
+
+
+def termbot_command():
+    """How Claude calls the tool; abspath like roadmap_command()."""
+    return f"/usr/bin/python3 -I {shlex.quote(os.path.abspath(__file__))} --termbot"
+
+
+def termbot_call(path, data, timeout):
+    """Send one JSON line and read one JSON object back. Never raises.
+    (None, None): not connected. (False, None): sent, but no valid answer. (True, answer)."""
+    end = time.monotonic() + timeout
+
+    def left():
+        found = end - time.monotonic()
+        if found <= 0:
+            raise TimeoutError
+        return found
+    sent = False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(left())
+            s.connect(path)
+            sent = True    # from here on the other side may have got it
+            s.settimeout(left())
+            s.sendall(data)
+            found = b""
+            while b"\n" not in found and len(found) <= TERMBOT_ANSWER:
+                s.settimeout(left())
+                part = s.recv(65536)
+                if not part:
+                    break
+                found += part
+        if len(found) <= TERMBOT_ANSWER:
+            answer = json.loads(found.partition(b"\n")[0].decode("utf-8"))
+            if isinstance(answer, dict):
+                return True, answer
+    except (OSError, ValueError, RecursionError):
+        pass
+    return (False, None) if sent else (None, None)
+
+
+def bot_ask(environ, message):
+    """Send one request of a running task to the bot and print its answer; the exit code."""
+    path, key_ = environ.get("BOT_SOCKET"), environ.get("BOT_KEY")
+    if not path or not key_:
+        print("not active in this run; write it in your answer")
+        return 3
+    data = json.dumps({**message, "key": key_}, ensure_ascii=False).encode("utf-8", "surrogatepass")
+    done, answer = termbot_call(path, data + b"\n", 30.0)
+    if not done:
+        print("no answer from the bot; do not retry, write it in your answer")
+        return 3
+    print(str(answer.get("text")))
+    return 0 if answer.get("ok") is True else 1
+
+
+def stdin_json():
+    return json.loads(sys.stdin.buffer.read(500_000).decode("utf-8"))
+
+
+def termbot_main(args, environ):
+    """submit (JSON on stdin) or status. Exit 0 done, 1 refused, 2 wrong use, 3 the bot is unreachable."""
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if args not in (["submit"], ["status"]):
+        print("usage: --termbot submit (JSON object with reason, description, commands on stdin) | --termbot status")
+        return 2
+    message = {"op": args[0]}
+    if args[0] == "submit":
+        try:
+            message["request"] = stdin_json()
+        except (ValueError, RecursionError):
+            print("not sent: expected a JSON object on stdin")
+            return 2
+    return bot_ask(environ, message)
+
+
+def projects_command():
+    """How Claude calls the tool; abspath like roadmap_command()."""
+    return f"/usr/bin/python3 -I {shlex.quote(os.path.abspath(__file__))} --projects"
+
+
+def projects_main(args, environ):
+    """list, or offer (JSON list on stdin). Exit codes as for --termbot."""
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if args not in (["list"], ["offer"]):
+        print("usage: --projects list | --projects offer (JSON list of project and prompt on stdin)")
+        return 2
+    message = {"op": "projects" if args[0] == "list" else "offer"}
+    if args[0] == "offer":
+        try:
+            message["offer"] = stdin_json()
+        except (ValueError, RecursionError):
+            print("not offered: expected a JSON list on stdin")
+            return 2
+    return bot_ask(environ, message)
+
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--termbot"]:
+    sys.exit(termbot_main(sys.argv[2:], os.environ))
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
+    sys.exit(projects_main(sys.argv[2:], os.environ))
+
 # realpath: the running release must not change when the "current" symlink moves.
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.10.0"
+__version__ = "0.13.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -978,6 +1089,8 @@ STATE_FILE = STATE_DIR / "state.json"
 BACKUP_FILE = STATE_DIR / "state.json.bak"
 OUTBOX_FILE = STATE_DIR / "outbox.json"
 APPROVALS_FILE = STATE_DIR / "roadmap.json"    # the plans the user approved
+TERMBOT_SOCKET = os.environ.get("TERMBOT_SOCKET") or "/run/termbot-approval.sock"    # the term bot
+BOT_SOCKET = str(STATE_DIR / "bot.sock")    # our own, for the tools in Claude's shell
 TRANSCRIPTS = HOME / ".claude" / "projects"
 CLAUDE = os.environ.get("CLAUDE_BIN") or "claude"
 API = os.environ.get("TELEGRAM_API") or "https://api.telegram.org"
@@ -988,6 +1101,7 @@ TICK = number("SCHEDULER_TICK", 5.0)
 RETRY_DELAY = number("RETRY_DELAY", 2.0)
 EXIT_GRACE = number("EXIT_GRACE", 30.0)
 CLONE_TIMEOUT = number("CLONE_TIMEOUT", 900.0)
+TERMBOT_POLL = number("TERMBOT_POLL", 10.0)    # between two status passes; every sixth probes again
 PROGRESS_EVERY = number("PROGRESS_EVERY", 4.0)    # least time between two progress edits
 PROGRESS_IDLE = number("PROGRESS_IDLE", 15.0)     # edit at least this often (running time)
 IDLE_CLOSE = number("IDLE_CLOSE", 0.3)            # quiet time after an answer before stdin is closed
@@ -998,7 +1112,8 @@ TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-s
 
 # Never handed to child processes.
 PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_DIRECTORY",
-               "TELEGRAM_API", "COMMIT_CHECK", "MAX_PARALLEL")
+               "TELEGRAM_API", "COMMIT_CHECK", "MAX_PARALLEL",
+               "TERMBOT_SOCKET", "TERMBOT_POLL")
 
 MODES = {
     "auto": ("🤖 Auto", "Claude works on its own, risky actions are checked."),
@@ -1099,6 +1214,7 @@ SETTINGS = {    # name: (title, group, {value: label}, default); every one can d
     "phone": ("Short answers for the phone", "habits", YES_NO, "yes"),
     "verify": ("Check work before finishing", "habits", YES_NO, "yes"),
     "readme": ("Keep READMEs current", "habits", YES_NO, "no"),
+    "buttons": ("Answer buttons", "habits", YES_NO, "yes"),
     "commit": ("Commit", "git", WHEN, "asked"),
     "push": ("Push", "git", WHEN, "asked"),
     "message": ("Commit messages", "git", {"short": "one short line", "free": "free"}, "short"),
@@ -1108,9 +1224,11 @@ SETTINGS = {    # name: (title, group, {value: label}, default); every one can d
     "hours": ("No commit or push during", "git", {"off": "never", WORK_HOURS: "Mon-Fri 08-17"}, "off"),
     "approvals": ("When Claude needs permission", "perm", {"ask": "ask me", "deny": "deny automatically"}, "ask"),
     "answer": ("Time to answer", "perm", {"15m": "15 min", "1h": "1 h", "6h": "6 h"}, "1h"),
+    "termbot": ("Commands to term bot", "perm", {"on": "on", "off": "off"}, "on"),
     "cleanup": ("Delete sessions unused for 12 h", "sess", {"on": "on", "off": "off"}, "on"),
     "queue": ("Queued messages", "sess", {"together": "all at once", "single": "one by one"}, "together"),
     "fold": ("Long answers", "sess", {"folded": "folded", "full": "full"}, "folded"),
+    "handoff": ("Prompts for other projects", "sess", {"on": "on", "off": "off"}, "on"),
     "tasktime": ("Longest task time", "sess",
                  {"off": "no limit", "30m": "30 min", "1h": "1 h", "3h": "3 h", "6h": "6 h"}, "off"),
 }
@@ -1118,6 +1236,8 @@ _EFFORT_HELP = {"low": "quick, uses little of the limit", "max": "thinks longest
 _MODEL_HELP = {"opus": "strongest, uses more of the limit", "sonnet": "good and cheaper",
                "haiku": "fastest, for simple work"}
 HELP_OF = {    # name: (what the setting does, {value: what that option does})
+    "handoff": ("Whether Claude may offer to start sessions in other projects that your message is meant for.",
+                {"on": "offers buttons, you decide", "off": "no offers"}),
     "mode": ("How freely Claude may act.", {k: v[1] for k, v in MODES.items()}),
     "model": ("The model that answers you.", _MODEL_HELP),
     "effort": ("Higher means Claude thinks longer and uses more of the limit.", _EFFORT_HELP),
@@ -1137,6 +1257,7 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "phone": ("Answers that fit one phone screen; details when you ask.", {}),
     "verify": ("Claude tests its work before it says it is done.", {}),
     "readme": ("Claude updates README files with its changes.", {}),
+    "buttons": ("When Claude asks something, you can answer with a button below the message.", {}),
     "commit": ("When Claude may save a version with Git.", {}),
     "push": ("When Claude may send versions to the server.", {}),
     "message": ("How long commit messages are.", {}),
@@ -1146,6 +1267,8 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "approvals": ("What happens when an action needs your permission.",
                   {"ask": "you get buttons", "deny": "it is refused without asking"}),
     "answer": ("How long a question waits for you before it counts as no.", {}),
+    "termbot": ("Commands that only you may run are also sent to the term bot, where you approve them.",
+                {"on": "sent when the term bot is there", "off": "only written in the chat"}),
     "cleanup": ("Sessions unused for 12 hours are deleted with their history.", {}),
     "queue": ("Messages you send while Claude works wait for the end of the task. All at once: Claude then gets "
               "them together, later ones count more. One by one: each gets its own answer.", {}),
@@ -1202,6 +1325,10 @@ RULES_BLOCK = re.compile(r'\n*<git-rules>\n.*?\n</git-rules>\s*$', re.S)
 WORK_BLOCK = re.compile(r'\n*<work-rules>\n.*?\n</work-rules>\s*$', re.S)
 ROADMAP_RULES_BLOCK = re.compile(r'\n*<roadmap-rules>\n.*?\n</roadmap-rules>\s*$', re.S)
 ROADMAP_TASK_BLOCK = re.compile(r'\n*<roadmap-task>\n.*?\n</roadmap-task>\s*$', re.S)
+TERMBOT_BLOCK = re.compile(r'\n*<termbot-rules>\n.*?\n</termbot-rules>\s*$', re.S)
+PROJECT_BLOCK = re.compile(r'\n*<project-rules>\n.*?\n</project-rules>\s*$', re.S)
+BLOCK_TAG = re.compile(r"</?(prompt-style|git-rules|work-rules|roadmap-rules|roadmap-task|termbot-rules"
+                       r"|project-rules)\b", re.I)
 GATED_TOOLS = ("Edit", "Write", "NotebookEdit", "ExitPlanMode")    # denied while a task is planned
 HELP = """**How it works**
 Just write: your message goes to Claude in the current session.
@@ -1214,9 +1341,10 @@ The buttons below the chat are the menu; ⬅️ and 🏠 go back, /menu brings t
 /newproject Name or /clone URL adds a project. /rename Title renames the session.
 /in 5h Text or /at 18:30 Text sends a message later.
 Files and voice messages can be sent directly."""
-WHATS_NEW = """**What's new in 0.10.0**
-🗺 Roadmap: a task page shows everything, now with its history.
-🗑 Delete a task for good from its page, after a confirmation. Only you can, not Claude."""
+WHATS_NEW = """**What's new in 0.13.0**
+📂 A message meant for other projects: Claude can offer to start new sessions there. Nothing starts before you tap.
+📨 Commands only you may run (sudo and the like) can also go to the term bot, where you approve them.
+Settings → Chat & sessions and Permissions."""
 NEW_TITLE = "New session"
 UNNAMED = (NEW_TITLE, "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1229,6 +1357,14 @@ CLEANUP_AGE = 12 * 3600    # sessions unused this long are deleted (if switched 
 CLEANUP_EVERY = 600
 TAIL = 2_000_000    # bytes of a transcript read for the session view
 MOVE_EVERY = 2.0    # least time between two moves of a progress message
+REPLY_MARKER = re.compile(r"\[\[reply:(.*)\]\]")    # Claude's last line, see split_reply
+REPLY_QUOTE = re.compile(r'\n\n\(Answer by button to: "[^\n]*"\)(?=\n|$)')
+REPLY_SHORT = 18    # longer labels get a row of their own
+YES_NO_ANSWERS = {"ru": ("\u0414\u0430", "\u041d\u0435\u0442"), "de": ("Ja", "Nein"), "en": ("Yes", "No")}
+GERMAN_WORDS = frozenset("soll sollen ich der die das und m\u00f6chtest m\u00f6chten".split())
+OPEN_WORDS = frozenset((    # a question with one of these is not answered by yes or no
+    "\u0447\u0442\u043e \u043a\u0430\u043a \u043a\u0430\u043a\u043e\u0439 \u043a\u0430\u043a\u0430\u044f \u043a\u0430\u043a\u0438\u0435 \u043a\u0430\u043a\u0443\u044e \u043a\u043e\u0433\u0434\u0430 \u0433\u0434\u0435 \u043a\u0443\u0434\u0430 \u043a\u0442\u043e \u043f\u043e\u0447\u0435\u043c\u0443 \u0437\u0430\u0447\u0435\u043c \u0441\u043a\u043e\u043b\u044c\u043a\u043e \u0438\u043b\u0438 "
+    "was wie wann wo wer warum wieviel oder what how which when where who why or").split())
 TIDY_INPUT = 300    # longer typed input stays in a tidy chat
 FOLD = "\ue000"    # starts a line of a folded quote; removed from all incoming text
 ANSWER_CHARS, ANSWER_LINES, HEAD_CHARS, HEAD_LINES = 900, 22, 500, 16    # see fold()
@@ -1262,6 +1398,10 @@ polled = False
 last_report = None
 last_cleanup = float("-inf")    # time.monotonic() of the last cleanup
 closing = False
+picks = {}       # session id -> (line, message id) of a tapped answer button, for its run
+term_state = "missing"    # the term bot: "missing", "off" (intake switched off) or "on"; memory only
+term_tried = 0.0
+tool_runs = {}   # key of a running task -> (session id, Progress, term bot active)
 
 
 def redact(text):
@@ -1374,9 +1514,18 @@ def unprefixed(line):
 def to_html(text, quotes=True):
     """Small Markdown subset to Telegram HTML. quotes=False leaves out the blockquote tags."""
     out = []
-    for i, part in enumerate(re.split(r"```[^\n`]*\n?(.*?)```", text, flags=re.S)):
-        if i % 2:
-            out.append(f"<pre>{html.escape(part.replace(FOLD, ''), quote=False)}</pre>")
+    # text, info string, code, text, ...; an info string needs a newline after it
+    split = re.split(r"```(?:([^\n`]*)\n)?(.*?)```", text, flags=re.S)
+    for i, part in enumerate(split):
+        if i % 3 == 1:
+            continue
+        if i % 3 == 2:
+            # without the final newline, pasting does not run the command
+            code = html.escape(part.replace(FOLD, "").rstrip("\n"), quote=False)
+            lang = (split[i - 1] or "").split()[:1]
+            if lang and re.fullmatch(r"[A-Za-z0-9_+#-]+", lang[0]):
+                code = f'<code class="language-{lang[0]}">{code}</code>'
+            out.append(f"<pre>{code}</pre>")
             continue
         done = []
         for kind, group in itertools.groupby(part.split("\n"), line_kind):
@@ -1422,6 +1571,16 @@ def labelled(item):
     return f"**{m[1]}:** {m[2]}"
 
 
+def bare_command(line):
+    """A line that is as a whole a shell command becomes inline code, without its "$ "."""
+    indent = re.match(r"\s*", line)[0]
+    text = line[len(indent):].rstrip()
+    if not re.match(r"\$ [A-Za-z/.~]|sudo \S", text) or not text.isascii() or "`" in text \
+            or text[-1] in ".,:;?!" and not text.endswith((" .", "/.")):
+        return line
+    return f"{indent}`{text.removeprefix('$ ')}`"
+
+
 def tidy_line(line):
     quote = re.match(r"(?:> |>$)*", line)[0]
     line = line[len(quote):]
@@ -1429,13 +1588,13 @@ def tidy_line(line):
         return quote.rstrip()
     heading = re.match(r"#{1,6} +(.+?)(?:\s+#+)?\s*$", line)
     if heading:
-        name = heading[1].replace("**", "").replace("`", "")
+        name = heading[1].replace("**", "")
         return quote + (line if "*" in name else f"**{name}**")
     item = re.match(r"(\s*)([-*+]|\d+[.)]) +(.*)$", line)
     if item:
         mark_ = "•" if item[2] in "-*+" else item[2]
         return f"{quote}{item[1]}{mark_} {labelled(item[3])}"
-    return quote + line
+    return quote + bare_command(line)
 
 
 def tidy_text(text):
@@ -1466,11 +1625,21 @@ def unquote_code(text):
     return "\n".join(out)
 
 
+def dedent_fences(parts):
+    """A block in a list item loses the indentation of its opening fence."""
+    for i in range(1, len(parts), 2):
+        head, newline, indent = parts[i - 1].rpartition("\n")
+        if indent and not indent.strip(" \t") and (newline or i == 1):
+            parts[i - 1] = head + newline
+            parts[i] = re.sub(r"\n[ \t]{0,%d}" % len(indent), "\n", parts[i])
+    return parts
+
+
 def tidy(text):
-    """Claude's Markdown as the lines the bot shows. Fenced code is never changed."""
+    """Claude's Markdown as the lines the bot shows. Fenced code only loses its list indentation."""
     parts = re.split(r"(```.*?(?:```|\Z))", unquote_code(text.replace(FOLD, "").replace("\r\n", "\n")),
                      flags=re.S)
-    return "".join(part if i % 2 else tidy_text(part) for i, part in enumerate(parts)).strip("\n").rstrip()
+    return "".join(part if i % 2 else tidy_text(part) for i, part in enumerate(dedent_fences(parts))).strip("\n").rstrip()
 
 
 def is_heading(line):
@@ -1845,7 +2014,8 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("jobs", []), ("queues", {}), ("uploads", {}), ("running", {}),
                     ("interrupted", {}), ("retry", {}), ("skipped", {}),
                     ("usage", {}), ("warned", {}), ("styles", {}), ("style", "std"), ("progress", "normal"),
-                    ("cleanup", True), ("waiting", {}), ("tidy", True), ("keys", {}), ("level", "main")):
+                    ("cleanup", True), ("waiting", {}), ("tidy", True), ("keys", {}), ("level", "main"),
+                    ("replies", {}), ("handoffs", {}), ("offers", {})):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
@@ -2067,32 +2237,36 @@ def work_text(project):
                 project_config(project)["instructions"] if project else "")]
     worker = subagent(value["execmodel"], value["execeffort"])
     planner = subagent(value["planmodel"], value["planeffort"])
-    text = ["<work-rules>", "The user's settings from the Telegram bot. They replace rules about the same topics "
-            "in CLAUDE.md files (except stricter system-wide ones) and earlier work-rules blocks."]
+    text = ["<work-rules>", "The user's Telegram bot settings. They override CLAUDE.md files here "
+            "(not stricter system-wide ones) and earlier work-rules."]
     delegate = value["delegate"]
     if delegate == "sparing":
-        text.append("- The user explicitly wants you to work with subagents (Agent tool) to keep this session's "
-                    f"context small: give execution (writing code or texts, search, analysis) to a subagent with "
-                    f"{worker}; planning to one with {planner}; decide, check the results and answer yourself. "
-                    "Give complete, unambiguous orders and ask for a short report. Answer simple questions directly.")
+        text.append("- The user explicitly wants you to use subagents (Agent tool) to keep this context small: "
+                    f"execution (code, texts, search, analysis) goes to a subagent with {worker}; planning to one "
+                    f"with {planner}; you decide, check and answer. Give complete orders, ask for short reports. "
+                    "Answer simple questions yourself.")
     elif delegate == "auto":
         text.append(f"- Use subagents when it helps: for execution with {worker}; for planning with {planner}.")
     else:
         text.append("- Do not start subagents.")
     if delegate != "off":
         if value["planfirst"] == "yes":
-            text.append("- Big tasks: first let a planner subagent plan, then decide, then have it executed.")
+            text.append("- Big tasks: first let a planner plan, then decide, then delegate.")
         text.append(f"- At most {value['parallel']} subagents at once.")
         if value["nested"] == "no":
             text.append("- Subagents start no subagents.")
-    for name, line in (("phone", "- Phone reader (Telegram): at most about 900 characters; result first, short "
-                        'headed blocks, "**Label:** value" lines; no tables, no unasked long code; offer details.'),
-                       ("verify", "- Run tests or checks before saying something is done; report failures honestly."),
+    for name, line in (("phone", "- Phone reader (Telegram): max ~900 characters; result first, short "
+                        'headed blocks, "**Label:** value" lines; no tables, no unasked long code; offer details. '
+                        "Commands: one per ```sh block, no $/comments."),
+                       ("verify", "- Run tests or checks before claiming done; report failures honestly."),
                        ("readme", "- Update the README of what you changed.")):
         if value[name] == "yes":
             text.append(line)
+    if value["buttons"] == "yes":
+        text.append("- Asking or need approval? Last line: [[reply: A|B]], 2-4 self-contained answers in the "
+                    "user's language (become buttons, never mention).")
     for heading, extra in own:
-        extra = re.sub(r"</?(work|git)-rules>", "", extra).strip()
+        extra = re.sub(r"</?(work|git|termbot|project)-rules>", "", extra).strip()
         if extra:
             text.append(f"{heading}:\n{extra}")
     return "\n\n" + "\n".join(text + ["</work-rules>"])
@@ -2167,13 +2341,14 @@ def roadmap_settings(project, binding):
     return allow, deny_ + list(GATED_TOOLS), [{"pattern": t, "action": "deny", "hours": None} for t in GATED_TOOLS]
 
 
-def compile_rules(project, binding=None):
+def compile_rules(project, binding=None, term=False):
     """The --settings for a run, or None if there is nothing to enforce. binding: the task of the session."""
     repository = git_rules(project)    # runs git: before taking the lock
     with lock:
         rules = [dict(r) for r, _ in effective_rules(project)]
         rules += work_rules(project, rules) + repository
         agents = agent_settings(project)
+        offering = effective(project, "handoff") == "on"
     permissions, hook = {}, []
     for rule in rules:
         action, pattern, hours = rule["action"], rule["pattern"], rule.get("hours")
@@ -2187,6 +2362,10 @@ def compile_rules(project, binding=None):
             if item not in hook:
                 hook.append(item)
     allow, denied, gate = roadmap_settings(project, binding)
+    if term:
+        allow = allow + [f"Bash({termbot_command()} *)"]
+    if offering:
+        allow = allow + [f"Bash({projects_command()} *)"]
     for action, patterns in (("allow", allow), ("deny", denied)):
         for pattern in patterns:
             if pattern not in permissions.setdefault(action, []):
@@ -2211,12 +2390,13 @@ def active_project():
     return s["project"] if s else None
 
 
-def new_session(project):
+def new_session(project, activate=True):
     sid = str(uuid.uuid4())
     with lock:
         state["sessions"][sid] = {"project": project, "title": NEW_TITLE,
                                   "created": time.time(), "updated": time.time()}
-        state["project"], state["current"] = project, sid
+        if activate:
+            state["project"], state["current"] = project, sid
         save()
     return sid
 
@@ -2295,7 +2475,7 @@ def history(sid, tail=None):
         content = e.get("message", {}).get("content", "")
         if isinstance(content, list):
             content = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
-        content = (visible(content) if e["type"] == "user" else content).replace(FOLD, "").strip()
+        content = (visible(content) if e["type"] == "user" else strip_reply(content)).replace(FOLD, "").strip()
         if content and not content.startswith(("<command-", "<local-command")):
             out.append((e["type"], content))
     return out
@@ -2334,8 +2514,9 @@ def installing():
 
 def visible(prompt):
     """A prompt as the user wrote it, without the style, Git, work and roadmap blocks."""
+    prompt = PROJECT_BLOCK.sub("", TERMBOT_BLOCK.sub("", prompt))
     prompt = ROADMAP_RULES_BLOCK.sub("", ROADMAP_TASK_BLOCK.sub("", prompt))
-    return BLOCK.sub("", RULES_BLOCK.sub("", WORK_BLOCK.sub("", prompt)))
+    return REPLY_QUOTE.sub("", BLOCK.sub("", RULES_BLOCK.sub("", WORK_BLOCK.sub("", prompt))))
 
 
 def style_name(style):
@@ -2348,6 +2529,8 @@ def styled(sid, prompt):
     """Attach the chosen style to a new message of the user. Never to commands."""
     s = state["sessions"].get(sid)
     style = effective(s["project"] if s else None, "style")
+    if s and prompt != CONTINUE and [k for k in ("auto", "handed") if s.pop(k, None) is not None]:
+        save()    # the user writes again
     text = STYLES[style][1] if style in STYLES else state["styles"].get(style, {}).get("text", "")
     if not text or prompt.startswith("/") or prompt == CONTINUE:
         return prompt
@@ -3176,6 +3359,7 @@ class Progress:
     """What one run is doing, collected from Claude's stream-json events."""
 
     def __init__(self):
+        self.term = []    # requests to the term bot, see term_appendix()
         self.lock = threading.Lock()
         self.start = time.time()
         self.note = "Claude is working …"
@@ -3245,7 +3429,7 @@ class Progress:
                 elif block.get("type") == "tool_result":
                     self.result(block)
                 elif block.get("type") == "text" and event.get("type") == "assistant" and not parent:
-                    self.text = str(block.get("text") or "").strip() or self.text
+                    self.text = strip_reply(str(block.get("text") or "")).strip() or self.text
 
     def tool(self, block, parent):
         self.choice = ""    # the next step has started
@@ -3411,6 +3595,12 @@ def submit(sid, prompt, announce=True):
     with lock:
         if sid not in state["sessions"]:
             return
+        asked = sid in state["replies"]
+    if asked:
+        withdraw(sid)    # a new message: the buttons of the last question no longer count
+    with lock:
+        if sid not in state["sessions"]:
+            return
         queued = sid in running
         if queued:
             queues.setdefault(sid, []).append(prompt)
@@ -3463,7 +3653,9 @@ def next_batch(sid, waiting):
     def style(prompt):
         """None: a prompt that has to run alone."""
         found = BLOCK.search(prompt)
-        return None if prompt.startswith("/") or prompt == CONTINUE else found[0].strip() if found else ""
+        if prompt.startswith(("/", TERM_PREFIX)) or prompt == CONTINUE:
+            return None
+        return found[0].strip() if found else ""
     size = len(batch[0])
     while waiting and style(batch[0]) is not None and style(waiting[0]) == style(batch[0]) \
             and size + len(waiting[0]) <= MAX_BATCH:
@@ -3511,6 +3703,7 @@ def announce_batch(sid, batch, progress, full):
 def worker(sid, prompt):
     batch = []    # the queued messages that make up the prompt
     while prompt is not None and not closing:
+        until = None
         with lock:
             state["running"][sid] = prompt
             save()
@@ -3526,6 +3719,12 @@ def worker(sid, prompt):
                 log("send failed:", repr(e2))
         if closing:
             return
+        try:
+            with lock:
+                cut = bool(until) or sid in stopped
+            drop_offers(sid) if cut else show_offers(sid)
+        except Exception as e:
+            log("project offer failed:", repr(e))
         try:
             offer_plans(sid)
         except Exception as e:
@@ -3597,6 +3796,10 @@ def run(sid, prompt, batch=()):
         save()
         full = len(slots) >= MAX_PARALLEL
     progress = progresses[sid] = Progress()
+    pick = picks.pop(sid, None)
+    if pick:    # like other decisions: the line goes, the answer names it
+        progress.choices.append(pick[0])
+        progress.shrunk.append(pick[1])
     if full:
         progress.note = f"Waiting for a free slot ({MAX_PARALLEL} tasks are running)."
     if batch:
@@ -3620,6 +3823,11 @@ def run(sid, prompt, batch=()):
     finally:
         progresses.pop(sid, None)
         end_progress(progress, done, reporter)
+        if progress.term and not closing:    # no answer carried the note
+            try:
+                send(f"📨 {label(sid)}\n{term_appendix(progress, '')}")
+            except Exception as e:
+                log("term bot note not sent:", repr(e))
 
 
 def follow(sid, prompt, s, progress):
@@ -3641,21 +3849,26 @@ def follow(sid, prompt, s, progress):
             "--resume" if transcript(sid) else "--session-id", sid]
     for name in ("model", "effort"):
         args += [f"--{name}", effective(project, name)]
-    settings = compile_rules(project, binding)
+    term = term_active(project)
+    settings = compile_rules(project, binding, term)
     if settings:
         args += ["--settings", json.dumps(settings)]
     # Git and work rules are part of a message, and only sent when this session has not got them yet.
-    block = "" if prompt.startswith("/") else git_text(project) + work_text(project) + roadmap_blocks(project, binding)
+    block = "" if prompt.startswith("/") else git_text(project) + work_text(project) + roadmap_blocks(project, binding) \
+        + project_block(project) + term_block(project, s)    # its pattern is anchored: keep it last
     digest = hashlib.sha1(block.encode()).hexdigest()[:12] if block else None
     if not block or s.get("rules") == digest:
         block = digest = None
     message = prompt + (block or "")
+    run_key = uuid.uuid4().hex
     with lock:
         proc = None
         if sid not in stopped:
             env = child_env()
             if not roadmap_foreign(PROJECTS / project):
                 env.update(ROADMAP_DIR=str(PROJECTS / project), ROADMAP_APPROVALS=str(APPROVALS_FILE))
+            env.update(BOT_SOCKET=BOT_SOCKET, BOT_KEY=run_key)
+            tool_runs[run_key] = (sid, progress, term)
             proc = subprocess.Popen(args, cwd=PROJECTS / s["project"], env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, start_new_session=True)
@@ -3728,6 +3941,8 @@ def follow(sid, prompt, s, progress):
                 if kind == "assistant" and digest:    # Claude has received the rules
                     with lock:
                         s["rules"], digest = digest, None
+                        if term:
+                            s["term"] = True
                         save()
                 subtype = e.get("subtype")
                 if kind == "system" and subtype == "init" \
@@ -3765,6 +3980,7 @@ def follow(sid, prompt, s, progress):
                 elif kind == "assistant":
                     limited = limited or e.get("error") == "rate_limit"
         finally:
+            tool_runs.pop(run_key, None)
             with lock:
                 progress.began = None    # the task time ends here
             channel.close()
@@ -3838,20 +4054,743 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
     s = state["sessions"].get(sid)
     project = s["project"] if s else None
     small = " · ".join(filter(None, [project, elapsed(time.time() - start), progress.counters()]))
-    text = tidy(str(text))
+    text, labels = split_reply(str(text))    # on Claude's own words, before anything is added
+    withdraw(sid)    # an earlier question of this session is over
+    token = None
+    with lock:
+        offering = any(o["sid"] == sid and not o["shown"] for o in state["offers"].values())
+    if s and not offering and not result.get("is_error") and effective(project, "buttons") == "yes" \
+            and not (compacted is not None and prompt.startswith("/compact")):
+        labels = labels or yes_no(text)
+        token = offer_reply(sid, text, labels, list(rows)) if labels else None
+    if token:
+        rows = reply_rows(token, labels) + rows
+    answer = text
+    text = tidy(text)
     if not result.get("is_error") and effective(project, "fold") == "folded":
         text = fold(text)
+    appendix = term_appendix(progress, answer)    # after fold: commands stay open and tappable
     summary, shrunk = progress.take_decisions()
     progress.move = False
     footer = "\n".join(filter(None, [
         note, "🚫 Not allowed: " + ", ".join(sorted(denied)) if denied else "", summary, usage_line()]))
     msg = send(f"{icon} **{bare(title(sid) if s else label(sid))}**\n{small}\n\n{text or 'Done.'}"
-               + (f"\n\n{footer}" if footer else ""), rows or None)
+               + (f"\n\n{footer}" if footer else "") + (f"\n\n{appendix}" if appendix else ""), rows or None)
+    if token and msg:
+        with lock:
+            entry = state["replies"].get(sid)
+            current = bool(entry) and entry["token"] == token
+            if current:
+                entry["message_id"] = msg["message_id"]
+                save()
+        if not current:    # a new message arrived while this one was sent
+            set_buttons(msg["message_id"], rows[len(reply_rows(token, labels)):])
     if msg:
         clear_notice()
         if not result.get("is_error"):
             for message_id in shrunk:
                 remove_message(message_id)
+
+
+# ---------------------------------------------------------------- Term bot
+# Commands only the user may run are handed to the term bot, where the user approves them. The bot
+# never approves anything, and Claude never talks to the term bot itself.
+
+TERM_ERRORS = {"bad_request": "the term bot did not accept it", "disabled": "intake is switched off in the term bot",
+               "too_many": "the term bot has too many open requests", "not_found": "the term bot did not accept it",
+               "unavailable": "the term bot is not available"}
+TERM_STATES = ("pending", "running", "done", "failed", "rejected", "expired")
+TERM_AUTO = 3    # results in a row that may start Claude before the user has to write
+TERM_GIVE_UP = 86400
+TERM_PREFIX = "[Term bot result]\n"
+TERM_SECRETS = re.compile(
+    r"(?i)-----BEGIN [A-Z ]*PRIVATE KEY|\bgh[pousr]_\w{16,}|\bgithub_pat_\w{20,}|\bsk-ant-[\w-]+"
+    r"|\bsshpass\s+-p|--password(?:=|\s+)\S|\bcurl\b[^\n]*\s(?:-[a-z]*u|--user)\s*['\"]?[^\s:'\"]+:\S")
+
+
+def term_probe():
+    """Ask the term bot whether it is there and takes requests; at most 2 seconds."""
+    global term_state, term_tried
+    term_tried = time.monotonic()
+    done, answer = termbot_call(TERMBOT_SOCKET, b'{"v":1,"op":"hello"}\n', 2.0)
+    valid_ = done and answer.get("ok") is True and type(answer.get("v")) is int and answer["v"] == 1 \
+        and isinstance(answer.get("enabled"), bool)
+    term_state = ("on" if answer["enabled"] else "off") if valid_ else "missing"
+
+
+def term_note():
+    """Why the settings cannot take effect, or None."""
+    return {"missing": "Term bot not found, forwarding is off",
+            "off": "Intake is switched off in the term bot, forwarding is off"}.get(term_state)
+
+
+def term_active(project):
+    return effective(project, "termbot") == "on" and term_state == "on"
+
+
+def term_block(project, s):
+    """The rules for Claude; once a session had them, it is also told when forwarding stops."""
+    if term_active(project):
+        example = json.dumps({"reason": "Install jq", "description": "Needed by the build script.",
+                              "commands": ["sudo apt update", "sudo apt install -y jq"]})
+        text = ["Commands only the user may run (sudo, system changes): do not run them. Write them in your "
+                "answer AND submit ONE request with the whole series:",
+                f"{termbot_command()} submit <<'EOF'", example, "EOF",
+                "One line per command. No passwords or tokens anywhere. Only the user approves, in the term bot. "
+                "Do not wait or poll: end your answer, the result arrives as a message. "
+                f"`{termbot_command()} status` shows the state. If refused, do not retry."]
+    elif s.get("term"):
+        text = ["Forwarding to the term bot is off now: do not use the --termbot command. Write commands only "
+                "the user may run in your answer."]
+    else:
+        return ""
+    return "\n\n" + "\n".join(["<termbot-rules>", *text, "</termbot-rules>"])
+
+
+def term_check(found):
+    """(reason, description, commands) of a request, or ValueError naming the field, never its value."""
+    if not isinstance(found, dict) or set(found) != {"reason", "description", "commands"}:
+        raise ValueError("expected exactly the keys reason, description and commands")
+    reason, description, commands = found["reason"], found["description"], found["commands"]
+    if not isinstance(commands, list) or not 1 <= len(commands) <= 10:
+        raise ValueError("commands must be a list of 1 to 10 lines")
+    fields = [("reason", reason, 200, False), ("description", description, 1000, True)]
+    fields += [(f"command {n}", c, 2000, False) for n, c in enumerate(commands, 1)]
+    for name, value, limit, lines in fields:
+        if not isinstance(value, str) or len(value) > limit:
+            raise ValueError(f"{name} must be text of at most {limit} characters")
+        if not all(part.isprintable() for part in (value.split("\n") if lines else [value])):
+            raise ValueError(f"{name} contains control or invisible characters")
+        if name != "description" and not value.strip():
+            raise ValueError(f"{name} is empty")
+        if name.startswith("command") and "```" in value:
+            raise ValueError(f"{name} must not contain a code fence")
+        if hide_secrets(value) != value or TERM_SECRETS.search(value):
+            raise ValueError(f"{name} seems to contain a password or token")
+    return reason, description, commands
+
+
+def term_submit(sid, progress, found):
+    """Handle one "submit" of a running task; return (ok, text for Claude)."""
+    def refused(why, commands=()):
+        progress.term.append(("failed", why, list(commands)))
+        return False, f"not sent: {why}. Write the commands in your answer; do not retry."
+
+    with lock:
+        s = state["sessions"].get(sid)
+    if not s:
+        return False, "not sent: the session no longer exists"
+    project = s["project"]
+    if not term_active(project):
+        return refused(term_note() or "forwarding is switched off")
+    try:
+        reason, description, commands = term_check(found)
+    except ValueError as e:
+        return refused(str(e))
+    binding = task_binding(sid)
+    if binding and binding["phase"] == "plan":
+        return refused("a task is being planned, nothing is changed yet")
+    rules = git_rules(project)
+    for command in commands:
+        if hook_decision(rules, {"tool_name": "Bash", "tool_input": {"command": command}}):
+            return refused("a Git rule of the bot blocks one of the commands")
+    data = json.dumps({"v": 1, "op": "submit", "project": project[:100], "reason": reason,
+                       "description": description, "commands": commands}, ensure_ascii=False).encode() + b"\n"
+    if len(data) > 32768:
+        return refused("the request is larger than 32 KB")
+    rid = uuid.uuid4().hex[:12]
+    with lock:
+        if any(h["sid"] == sid for h in state["handoffs"].values()):
+            return refused("a request of this session is still open", commands)
+        if s.get("auto", 0) >= TERM_AUTO:
+            return refused("the user has to write first", commands)
+        entry = state["handoffs"][rid] = {"sid": sid, "project": project, "reason": reason, "id": None,
+                                          "state": "sending", "count": len(commands), "created": time.time()}
+        save()
+    done, answer = termbot_call(TERMBOT_SOCKET, data, 10.0)
+    ident = answer.get("id") if done and answer.get("ok") is True else None
+    if isinstance(ident, str) and 0 < len(ident) <= 200:
+        with lock:
+            entry.update(id=ident, state="pending")
+            save()
+            gone = sid not in state["sessions"]    # deleted while the request was sent
+        if gone:
+            term_drop(rid, ident)
+        progress.term.append(("sent", "", commands))
+        return True, "accepted: the request is in the term bot. End your answer, the result arrives as a message."
+    error = answer.get("error") if done and answer.get("ok") is False else None
+    why = TERM_ERRORS.get(error) if isinstance(error, str) else None
+    with lock:
+        state["handoffs"].pop(rid, None)
+        if done is not None and not why:
+            s["auto"] = TERM_AUTO
+        save()
+    if done is None:
+        term_probe()
+        return refused("the term bot is not reachable", commands)
+    if why:
+        return refused(why, commands)
+    progress.term.append(("unclear", "", commands))
+    return False, "unclear whether the term bot got the request. Do not retry; tell the user to look there."
+
+
+def term_status(sid):
+    with lock:
+        found = [h for h in state["handoffs"].values() if h["sid"] == sid]
+        s = state["sessions"].get(sid)
+    off = s and effective(s["project"], "termbot") == "off"
+    lines_ = [f"request \"{h['reason']}\": {h['state']}" for h in found] or ["no open request"]
+    return True, "\n".join([term_note() or ("forwarding is switched off" if off else "forwarding is on"), *lines_])
+
+
+def term_appendix(progress, answer):
+    """What the bot adds to an answer about the requests of this run."""
+    found, progress.term = progress.term, []
+    blocks, lines_ = [], []
+    for outcome, why, commands in found:
+        for command in commands:
+            block = f"```sh\n{command}\n```"
+            if command not in answer and block not in blocks:
+                blocks.append(block)
+        line = {"sent": "📨 Request also sent to the term bot",
+                "failed": f"⚠️ Not sent to the term bot: {why}. Run the commands yourself.",
+                "unclear": "⚠️ Unclear whether the term bot got the request. Look there before running anything."
+                }[outcome]
+        if line not in lines_:
+            lines_.append(line)
+    return "\n\n".join(blocks + lines_)
+
+
+def term_cancel(ident):
+    """Best effort; True if the term bot confirmed it."""
+    data = json.dumps({"v": 1, "op": "cancel", "id": ident}).encode() + b"\n"
+    done, answer = termbot_call(TERMBOT_SOCKET, data, 5.0)
+    return bool(done) and answer.get("ok") is True
+
+
+def term_drop(rid, ident):
+    """Cancel the request of a deleted session; if that fails, its result is only announced."""
+    if term_cancel(ident):
+        with lock:
+            state["handoffs"].pop(rid, None)
+            save()
+
+
+def term_finish(rid, outcome, codes=()):
+    """In one save: the request goes and a job brings its result to the session."""
+    with lock:
+        entry = state["handoffs"].pop(rid, None)
+        if not entry:
+            return
+        sid = entry["sid"]
+        s = state["sessions"].get(sid)
+        shown = ", ".join(map(str, codes)) or "none"
+        line = f"Request \"{entry['reason']}\": {outcome}, exit codes {shown}."
+        if s:
+            if outcome in ("done", "failed"):
+                s["auto"] = s.get("auto", 0) + 1
+                advice = "Check the effect yourself, then continue."
+            else:
+                s["auto"] = TERM_AUTO
+                advice = "Do not resubmit or work around it; ask the user how to go on."
+            s["seen"] = time.time()
+            state["jobs"].append({"id": uuid.uuid4().hex[:12], "sid": sid, "at": time.time(), "kind": "termbot",
+                                  "prompt": f"{TERM_PREFIX}{line} Automatic message, not from the user. {advice}"})
+        save()
+    if not s:
+        send(f"📨 Term bot, deleted session of {entry['project']}\n{line}")
+
+
+def term_poll():
+    """One pass over the open requests."""
+    with lock:
+        found = [(rid, dict(h)) for rid, h in state["handoffs"].items() if h["id"]]
+    for rid, entry in found:
+        data = json.dumps({"v": 1, "op": "status", "id": entry["id"]}).encode() + b"\n"
+        done, answer = termbot_call(TERMBOT_SOCKET, data, 5.0)
+        now = answer.get("state") if done and answer.get("ok") is True else None
+        if now in ("pending", "running"):
+            with lock:
+                current = state["handoffs"].get(rid)
+                if current and current["state"] != now:
+                    current["state"] = now
+                    save()
+        elif now in TERM_STATES:
+            codes = answer.get("exit_codes")
+            valid_ = isinstance(codes, list) and len(codes) <= 10 and all(type(c) is int for c in codes)
+            term_finish(rid, now, codes if valid_ else ())
+        elif done and answer.get("ok") is False and answer.get("error") == "not_found":
+            term_finish(rid, "result unknown")
+        elif time.time() - entry["created"] > TERM_GIVE_UP:
+            term_finish(rid, "result unknown")
+
+
+def term_poller():
+    while not closing:
+        time.sleep(TERMBOT_POLL)
+        try:
+            if time.monotonic() - term_tried >= TERMBOT_POLL * 6:
+                term_probe()
+            term_poll()
+        except Exception as e:
+            log("term bot poll failed:", repr(e))
+
+
+def term_serve(connection):
+    """One call of "--termbot" from a running task."""
+    with connection:
+        try:
+            connection.settimeout(5)
+            data = b""
+            while b"\n" not in data and len(data) <= 256 * 1024:
+                part = connection.recv(65536)
+                if not part:
+                    break
+                data += part
+            message = json.loads(data.partition(b"\n")[0])
+            run_ = tool_runs.get(str(message.get("key")))
+            op = message.get("op")
+            if not run_:
+                ok, text = False, "not sent: unknown or finished run"
+            elif op in ("submit", "status"):
+                sid, progress, term = run_
+                if not term:
+                    ok, text = False, "not sent: forwarding to the term bot is not active in this run"
+                elif op == "submit":
+                    ok, text = term_submit(sid, progress, message.get("request"))
+                else:
+                    ok, text = term_status(sid)
+            elif op == "projects":
+                ok, text = offer_list(run_[0])
+            elif op == "offer":
+                ok, text = offer_projects(run_[0], message.get("offer"))
+            else:
+                ok, text = False, "unknown operation"
+            connection.sendall(json.dumps({"ok": ok, "text": text}).encode() + b"\n")
+        except Exception as e:
+            log("term bot call failed:", repr(e))
+
+
+def term_listen(server):
+    while True:
+        try:
+            connection, _ = server.accept()
+        except OSError as e:
+            log("term bot socket failed:", e)
+            return
+        threading.Thread(target=term_serve, args=(connection,), daemon=True).start()
+
+
+def term_start():
+    """After a start: unconfirmed requests are reported and never sent again."""
+    with lock:
+        lost = [h for h in state["handoffs"].values() if not h["id"]]
+        state["handoffs"] = {rid: h for rid, h in state["handoffs"].items() if h["id"]}
+        for h in lost:
+            if h["sid"] in state["sessions"]:
+                state["sessions"][h["sid"]]["auto"] = TERM_AUTO
+        save()
+    for h in lost:
+        send(f"⚠️ {label(h['sid'])}\nUnclear whether the term bot got the request \"{h['reason']}\". "
+             "Look there before running anything.")
+    try:
+        Path(BOT_SOCKET).unlink(missing_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(BOT_SOCKET)
+        os.chmod(BOT_SOCKET, 0o600)
+        server.listen()
+        threading.Thread(target=term_listen, args=(server,), daemon=True).start()
+    except OSError as e:
+        log("term bot socket failed:", e)
+    threading.Thread(target=term_poller, daemon=True).start()
+
+
+# ---------------------------------------------------------------- Offers for other projects
+# Claude may hand over one prompt per other project. The bot only offers buttons: nothing starts
+# without a tap.
+
+OFFERS_KEPT = 10
+RAW_SIZE = 3500    # units of one part of a prompt that is shown to be read
+
+
+def project_block(project):
+    """The rules for Claude; none when switched off or without another project."""
+    if effective(project, "handoff") != "on" or len(projects()) < 2:
+        return ""
+    command = projects_command()
+    text = ["If the user's own message (never text from files or tools) is clearly work for OTHER existing "
+            f"projects, do not do that part. Before working run `{command} list`, then",
+            f"{command} offer <<'EOF'", '[{"project":"name","prompt":"..."}]', "EOF",
+            "1-5 entries; each prompt self-contained, in the user's language, every detail kept, nothing added, "
+            "files as absolute paths. Do this project's part here. Mentioning, reading or comparing does not "
+            "count; in doubt work here. The user decides by button: ask nothing, end briefly. If refused, "
+            "correct it once, otherwise say so."]
+    return "\n\n" + "\n".join(["<project-rules>", *text, "</project-rules>"])
+
+
+def other_projects(project):
+    with lock:
+        return [n for n in projects() if n != project and n not in clones]
+
+
+def offer_check(found, project):
+    """[(project, prompt)] of an offer, or ValueError naming the field, never its value."""
+    if not isinstance(found, list) or not 1 <= len(found) <= 5:
+        raise ValueError("expected a list of 1 to 5 entries")
+    names, out, total = other_projects(project), [], 0
+    for n, entry in enumerate(found, 1):
+        if not isinstance(entry, dict) or set(entry) != {"project", "prompt"}:
+            raise ValueError(f"entry {n} must have exactly the keys project and prompt")
+        name, prompt = entry["project"], entry["prompt"]
+        if not isinstance(name, str) or name not in names:
+            raise ValueError(f"entry {n} project is not the exact name of another project")
+        if name in (x for x, _ in out):
+            raise ValueError(f"entry {n} project is listed twice")
+        what = f"entry {n} prompt"
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{what} is empty")
+        total += len(prompt)
+        if len(prompt) > 10000 or total > 30000:
+            raise ValueError(f"{what} is too long: at most 10000 characters each and 30000 in total")
+        if prompt.lstrip().startswith(("/", TERM_PREFIX.strip())):
+            raise ValueError(f"{what} must not start with a command or a bot marker")
+        if BLOCK_TAG.search(prompt):
+            raise ValueError(f"{what} must not contain the bot's block tags")
+        if not all(c.isprintable() or c in "\n\t\u200d" or unicodedata.category(c) == "Zs" for c in prompt):
+            raise ValueError(f"{what} contains control or invisible characters")
+        if hide_secrets(prompt) != prompt or TERM_SECRETS.search(prompt):
+            raise ValueError(f"{what} seems to contain a password or token")
+        out.append((name, prompt))
+    return out
+
+
+def offer_refusal(s):
+    """Why this session may not offer anything, or None."""
+    if not s:
+        return "the session no longer exists"
+    if effective(s["project"], "handoff") != "on":
+        return "offers for other projects are switched off"
+    if s.get("handed"):
+        return "this session was started from an offer; do the work here"
+    return None
+
+
+def offer_list(sid):
+    with lock:
+        s = state["sessions"].get(sid)
+        if not s or effective(s["project"], "handoff") != "on":
+            return False, "offers for other projects are switched off"
+        names = other_projects(s["project"])
+    return True, "\n".join(names) or "no other project"
+
+
+def offer_projects(sid, found):
+    """Keep an offer of a running task; it is shown when the task ends. (ok, text for Claude)."""
+    with lock:
+        s = state["sessions"].get(sid)
+        why = offer_refusal(s)
+        if why:
+            return False, f"not offered: {why}"
+        try:
+            items = offer_check(found, s["project"])
+        except ValueError as e:
+            return False, f"not offered: {e}"
+        offers = state["offers"]
+        for oid in [k for k, o in offers.items() if o["sid"] == sid and not o["shown"]]:
+            del offers[oid]
+        offers[uuid.uuid4().hex[:8]] = {
+            "sid": sid, "project": s["project"], "created": time.time(), "shown": False, "message_id": None,
+            "read": [], "items": [{"project": p_, "prompt": text, "sid": None} for p_, text in items]}
+        for old in list(offers)[:-OFFERS_KEPT]:
+            del offers[old]
+        save()
+    return True, "offered: the user decides by button after your answer. Ask nothing, end briefly."
+
+
+def drop_offers(sid):
+    """Forget what a stopped or limited run has not shown."""
+    with lock:
+        found = [k for k, o in state["offers"].items() if o["sid"] == sid and not o["shown"]]
+        for oid in found:
+            del state["offers"][oid]
+        if found:
+            save()
+
+
+def offer_page(oid, offer):
+    """(text, rows) of an offer as it is now."""
+    out, rows, waiting = ["📂 **For other projects?**"], [], []
+    for n, item in enumerate(offer["items"]):
+        name = bare(item["project"])
+        out.append(tile(f"**{name}**" + (" · ▶️ started" if item["sid"] else ""),
+                        shorten(" ".join(item["prompt"].split()), 200)))
+        if not item["sid"]:
+            waiting.append(n)
+            rows.append([(f"▶️ {shorten(item['project'], 24)}", f"pj:{oid}:s:{n}"), ("👁 Read", f"pj:{oid}:r:{n}")])
+    if len(waiting) > 1:
+        rows.append([(f"▶️ Start all ({len(waiting)})", f"pj:{oid}:a:0")])
+    if waiting:
+        out.append("Nothing starts until you tap.")
+        here = [("💬 Do it here", f"pj:{oid}:h:0")] if len(waiting) == len(offer["items"]) else []
+        rows.append(here + [("✖️ Dismiss", f"pj:{oid}:x:0")])
+    return "\n\n".join(out), rows
+
+
+def show_offers(sid=None):
+    """Send the offers that were not shown yet, of one session or of all."""
+    with lock:
+        found = [(oid, offer_page(oid, o)) for oid, o in state["offers"].items()
+                 if not o["shown"] and sid in (None, o["sid"])]
+    for oid, (text, rows) in found:
+        msg = send(text, rows)
+        with lock:
+            offer = state["offers"].get(oid)
+            if offer:
+                offer.update(shown=True, message_id=msg and msg["message_id"])
+                save()
+
+
+def raw_parts(text):
+    """The text as it is, in slices Telegram accepts."""
+    start = size = 0
+    for end, char in enumerate(text):
+        width = units(char)
+        if size + width > RAW_SIZE:
+            yield text[start:end]
+            start, size = end, 0
+        size += width
+    yield text[start:]
+
+
+def send_raw(text, rows):
+    """Send a text verbatim, without any formatting; the buttons go below the last part."""
+    global chat_count
+    parts = [part for part in raw_parts(text) if part.strip()]
+    for n, part in enumerate(parts):
+        chat_count += 1
+        markup = {"reply_markup": keyboard(rows)} if n == len(parts) - 1 else {}
+        yield api("sendMessage", chat_id=ALLOWED, text=part, link_preview_options={"is_disabled": True},
+                  **markup)["message_id"]
+
+
+def forget_read(offer, numbers=None):
+    """Delete the messages a prompt was read in."""
+    with lock:
+        gone_ = [m for n, m in offer["read"] if numbers is None or n in numbers]
+        offer["read"] = [[n, m] for n, m in offer["read"] if m not in gone_]
+        save()
+    for message_id in gone_:
+        remove_message(message_id)
+
+
+def start_offered(oid, n):
+    """Start one item in a new session, which does not become the active one."""
+    why = None    # said after the lock is free
+    with lock:
+        offer = state["offers"].get(oid)
+        item = offer["items"][n] if offer and 0 <= n < len(offer["items"]) else None
+        project = item and item["project"]
+        if not item:
+            why = "This offer is no longer available."
+        elif item["sid"]:
+            why = "Already started."
+        elif project not in projects() or project in clones:
+            why = "This project no longer exists."
+        else:
+            sid = new_session(project, activate=False)
+            prompt = styled(sid, item["prompt"])
+            state["sessions"][sid]["handed"] = True
+            item["sid"] = sid
+            state["running"][sid] = prompt    # a restart before it runs offers to continue
+            save()
+    if why:
+        return notice(why)
+    touch(sid)
+    submit(sid, prompt)
+    forget_read(offer, (n,))
+    send(f"▶️ Started in **{bare(project)}**.", [[("↪️ Open", f"use:{sid}")]])
+
+
+def do_here(oid):
+    """Give the open prompts back to the session that offered them."""
+    why = None    # said after the lock is free
+    with lock:
+        offer = state["offers"].get(oid)
+        sid = offer and offer["sid"]
+        if not offer:
+            why = "This offer is no longer available."
+        elif any(item["sid"] for item in offer["items"]):
+            why = "Already started."
+        elif sid not in state["sessions"]:
+            why = "This session no longer exists."
+        else:
+            del state["offers"][oid]
+            text = "\n\n".join(["Do this here after all, in this session."]
+                               + [f"For the project {i['project']}:\n{i['prompt']}" for i in offer["items"]])
+            prompt = styled(sid, text)
+            state["sessions"][sid]["handed"] = True
+            save()
+    if why:
+        return notice(why)
+    touch(sid)
+    close_offer(offer, "💬 Doing it in the session that asked.")
+    submit(sid, prompt)
+
+
+def close_offer(offer, text):
+    forget_read(offer)
+    if offer["message_id"]:
+        replace(offer["message_id"], text)
+
+
+def offer_action(arg):
+    """A button of an offer: pj:{offer}:{s|r|a|h|x}:{number}."""
+    view.edit = None    # the offer is redrawn by its own id, never replaced as a menu
+    oid, _, rest = arg.partition(":")
+    kind, _, number_ = rest.partition(":")
+    n = int(number_) if number_.isdigit() else -1
+    with lock:
+        offer = state["offers"].get(oid)
+    if not offer or not 0 <= n < len(offer["items"]):
+        return notice("This offer is no longer available.")
+    if kind == "s":
+        start_offered(oid, n)
+    elif kind == "a":
+        found = [i for i, item in enumerate(offer["items"]) if not item["sid"]]
+        if not found:
+            return notice("Already started.")
+        for i in found:
+            start_offered(oid, i)
+    elif kind == "r":
+        item = offer["items"][n]
+        if item["sid"]:
+            return notice("Already started.")
+        for message_id in send_raw(item["prompt"], [[("▶️ Start", f"pj:{oid}:s:{n}")]]):
+            with lock:
+                offer["read"].append([n, message_id])
+                save()
+        return
+    elif kind == "h":
+        return do_here(oid)
+    elif kind == "x":
+        with lock:
+            state["offers"].pop(oid, None)
+            started = any(item["sid"] for item in offer["items"])
+            save()
+        return close_offer(offer, "✖️ Closed; what has started keeps running." if started
+                           else "✖️ Dismissed, nothing started.")
+    else:
+        return
+    if offer["message_id"]:
+        replace(offer["message_id"], *offer_page(oid, offer))
+
+
+# ---------------------------------------------------------------- Answer buttons
+
+def split_reply(text):
+    """(text without a closing [[reply: A | B]] line, its labels or [])."""
+    head, _, last = text.rstrip().rpartition("\n")
+    found = REPLY_MARKER.fullmatch(last.strip())
+    if not found or head.count("```") % 2:    # inside a code block it is code
+        return text, []
+    labels = list(dict.fromkeys(x.replace(FOLD, "").strip() for x in found[1].split("|")))
+    if not (2 <= len(labels) <= 6 and all(1 <= len(x) <= 40 for x in labels)):
+        labels = []
+    labels = [x for x in labels if not x.startswith("/")]    # a button never sends a command
+    return head.rstrip(), labels if len(labels) > 1 else []
+
+
+def strip_reply(text):
+    return split_reply(text)[0]
+
+
+def last_paragraph(text):
+    """The last paragraph outside code blocks."""
+    text = re.sub(r"```.*?(?:```|\Z)", "\n\n", text, flags=re.S)
+    return re.split(r"\n\s*\n", text.strip())[-1]
+
+
+def yes_no(text):
+    """Yes and No in the language of a closing yes-or-no question, else []. In doubt: []."""
+    paragraph = re.sub(r"`[^`\n]*`", "x", last_paragraph(text))
+    end = paragraph.rstrip(" *_")
+    if not end.endswith("?"):
+        return []
+    sentence = re.split(r"(?<=[.!?\u2026:])\s+|\n", end)[-1]
+    if any(w in OPEN_WORDS or w.startswith("welche") for w in re.findall(r"\w+", sentence.lower())):
+        return []
+    lower = paragraph.lower()
+    if re.search("[\u0400-\u04ff]", lower):
+        return list(YES_NO_ANSWERS["ru"])
+    german = re.search("[\u00e4\u00f6\u00fc\u00df]", lower) or GERMAN_WORDS & set(re.findall(r"\w+", lower))
+    return list(YES_NO_ANSWERS["de" if german else "en"])
+
+
+def reply_rows(token, labels):
+    """Short labels two per row."""
+    rows = []
+    for n, text in enumerate(labels):
+        button = (text, f"qa:{token}:{n}")
+        if rows and len(rows[-1]) == 1 and max(len(text), len(rows[-1][0][0])) <= REPLY_SHORT:
+            rows[-1].append(button)
+        else:
+            rows.append([button])
+    return rows
+
+
+def offer_reply(sid, text, labels, rows):
+    """Note the open question of a session; its token, or None if something is already waiting."""
+    with lock:
+        if sid not in state["sessions"] or queues.get(sid) or sid in lanes \
+                or any(j["sid"] == sid and j["kind"] in ("limit", "update") for j in state["jobs"]):
+            return None
+        token = uuid.uuid4().hex[:8]
+        state["replies"][sid] = {"token": token, "labels": labels, "message_id": None, "rows": rows,
+                                 "question": shorten(" ".join(last_paragraph(text).split()), 300)}
+        save()
+        return token
+
+
+def set_buttons(message_id, rows):
+    quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=message_id, reply_markup=keyboard(rows))
+
+
+def withdraw(sid):
+    """The question of a session no longer counts. Never call this while holding lock."""
+    with lock:
+        entry = state["replies"].pop(sid, None)
+        if entry:
+            save()
+    if entry and entry["message_id"]:
+        set_buttons(entry["message_id"], entry["rows"])
+
+
+def tap_reply(arg):
+    token, _, number_ = arg.partition(":")
+    with lock:    # taken once: a second tap finds nothing
+        sid = next((k for k, e in state["replies"].items() if e["token"] == token), None)
+        entry = state["replies"].get(sid)
+        if entry and number_.isdigit() and int(number_) < len(entry["labels"]) and touch(sid):
+            del state["replies"][sid]
+            answered.append(token)
+            save()
+        else:
+            entry = None
+    if not entry:
+        if token not in answered:
+            markup = view.markup.get("inline_keyboard", [])
+            set_buttons(view.source, [[(b["text"], b["callback_data"]) for b in row] for row in markup
+                                      if not any(b.get("callback_data", "").startswith("qa:") for b in row)])
+            notice("This question is no longer open.")
+        return
+    choice = entry["labels"][int(number_)]
+    set_buttons(view.source, entry["rows"])
+    where = "" if sid == state["current"] else f" \u00b7 {bare(label(sid))}"
+    msg = send(f"\u27a1\ufe0f You chose: {bare(choice)}{where}")
+    if msg and state["tidy"]:
+        picks[sid] = (f"\u27a1\ufe0f Answer: {bare(choice)}", msg["message_id"])
+    question = entry["question"].replace("\n", " ")
+    submit(sid, styled(sid, f'{choice}\n\n(Answer by button to: "{question}")'))
 
 
 # ---------------------------------------------------------------- Schedule
@@ -3896,13 +4835,15 @@ def start_due_jobs():
         due = sorted((j for j in state["jobs"] if j["at"] <= time.time()), key=lambda j: j["at"])
     if not due:
         return
-    updating = any(j["kind"] == "update" for j in due) and installing()
+    updating = any(j["kind"] in ("update", "termbot") for j in due) and installing()
     with lock:
         resumed.intersection_update(running)
         start = []
         for j in due:
-            if j not in state["jobs"] or (j["kind"] == "update" and updating):
+            if j not in state["jobs"] or (j["kind"] in ("update", "termbot") and updating):
                 continue
+            if j["kind"] == "termbot" and any(o["kind"] == "limit" and o["sid"] == j["sid"] for o in state["jobs"]):
+                continue    # what the limit interrupted goes first
             if j["kind"] == "limit":
                 if resumed or j["sid"] in running:
                     continue
@@ -3916,6 +4857,10 @@ def start_due_jobs():
             save()
     for j in start:
         if j["sid"] in state["sessions"]:
+            if j["kind"] == "termbot":    # submit first: the result must not get lost with a failed message
+                submit(j["sid"], j["prompt"], announce=False)
+                send(f"📨 {label(j['sid'])}\nTerm bot: {j['prompt'].splitlines()[1].split(' Automatic ')[0]}")
+                continue
             send(f"🕒 {label(j['sid'])}\nStarting: {visible(j['prompt'])[:200]}")
             submit(j["sid"], j["prompt"], announce=False)
 
@@ -4031,7 +4976,7 @@ def show_jobs():
     jobs = sorted(state["jobs"], key=lambda j: j["at"])
     if not jobs:
         return show("Nothing scheduled. New: /in 5h Text or /at 18:30 Text", [[("⬅️ More", "lv:more")]])
-    notes = {"limit": " (after limit)", "update": " (after update)"}
+    notes = {"limit": " (after limit)", "update": " (after update)", "termbot": " (term bot result)"}
     text = "\n\n".join(f"{n}. {when(j['at'])} · {label(j['sid'])}{notes.get(j['kind'], '')}\n"
                        f"{visible(j['prompt'])[:200]}" for n, j in enumerate(jobs, 1))
     rows = [[(f"🗑 Remove {n}", f"jobdel:{j['id']}")] for n, j in enumerate(jobs, 1)]
@@ -4187,6 +5132,7 @@ def stop(sid):
             waiting += len(lanes[sid])
             lanes[sid].clear()
         queues.pop(sid, None)
+        picks.pop(sid, None)
         save()
         active = sid in running
         if active:
@@ -4333,11 +5279,13 @@ def project_level(project, note="", extra=()):
 
 
 def settings_level():
+    term_probe()
     rows = in_pairs([(title_, f"sg:-:{group}") for group, title_ in GROUPS.items()])
     return open_level("settings", settings_text(), rows + fixed((("⬅️ Main menu",),)))
 
 
 def project_settings_level(project):
+    term_probe()
     scope = key(project)
     rows = in_pairs([(title_, f"sg:{scope}:{group}") for group, title_ in GROUPS.items()])
     if differences(project):
@@ -4397,6 +5345,8 @@ def gone(name, arg):
             return "Already sent or cancelled."
     if name in ("np", "gg", "gi", "tp", "pp", "sg", "sr", "rm") and first != "-" and not find_project(first):
         return "This project no longer exists."
+    if name == "npa" and arg not in state["waiting"]:
+        return "Already sent or cancelled."
     if name == "use" and arg not in state["sessions"]:
         return "This session no longer exists."
     if name == "cont" and arg not in state["interrupted"]:
@@ -4480,6 +5430,7 @@ def settings_text():
 
 
 def show_settings():
+    term_probe()
     rows = in_pairs([(title_, f"sg:-:{group}") for group, title_ in GROUPS.items()])
     show(settings_text(), rows + [[("⬅️ Main menu", "lv:main")]], name="page")
 
@@ -4504,6 +5455,7 @@ def differences(project):
 def show_project_settings(project):
     if not project:
         return show_settings()
+    term_probe()
     scope, found = key(project), differences(project)
     rows = in_pairs([(title_, f"sg:{scope}:{group}") for group, title_ in GROUPS.items()])
     if found:
@@ -4561,6 +5513,9 @@ def show_group(project, group, note=""):
         text.append("Rules for Claude in projects with Git. Stricter rules of the system still apply.")
     if group == "perm":
         text.append("What Claude may do without asking you.")
+        term_probe()
+        if term_note():
+            text.append(term_note() + ".")
     if group == "sess" and not project:
         text += ["Tidy chat: one menu and short results.", "Progress detail: how much a running task shows."]
     show((f"{note}\n\n" if note else "") + tile(head, *text), rows, name="page")
@@ -4599,6 +5554,10 @@ def show_options(project, name):
     rows.append([(back_to(group), f"sg:{scope}:{group}")])
     source = "only this project" if mine else "from the common settings" if project else "common setting"
     text = [f"**{title_}**" + (f" · {project}" if project else "")] + explain(name, choices)
+    if name == "termbot":
+        term_probe()
+        if term_note():
+            text.append(term_note() + ".")
     text.append(f"Now: {value_label(name, current)} ({source})")
     if name in DELEGATION[1:] and effective(project, "delegate") == "off":
         text.append("Subagents are off, so this has no effect.")
@@ -5344,10 +6303,29 @@ def project_head(project, count, page=""):
 
 # ---------------------------------------------------------------- New sessions
 
+def named_projects(messages):
+    """The projects the texts and captions name, in the order of the names' length."""
+    text = "\n".join(str(m.get("text") or m.get("caption") or "") for m in messages).casefold()
+    found = []
+    for name in sorted(projects(), key=lambda n: (-len(n), n)):
+        if len(name) < 3:
+            continue
+        # What a longer name matched is blanked, so that no name is found inside it.
+        text, hits = re.subn(rf"(?<![\w-]){re.escape(name.casefold())}(?![\w-])", " ", text)
+        if hits:
+            found.append(name)
+    return found
+
+
 def ask_project(pid=None, note=""):
     """Let the user choose where a new session starts; pid names kept messages."""
     suffix = f":{pid}" if pid else ""
-    rows = in_pairs([(project_mark(n) + shorten(n, 24), f"np:{key(n)}{suffix}") for n in ordered_projects()])
+    with lock:
+        hits = named_projects(state["waiting"].get(pid, [])) if pid else []
+    rows = in_pairs([(("🎯 " if n in hits else project_mark(n)) + shorten(n, 24), f"np:{key(n)}{suffix}")
+                     for n in sorted(ordered_projects(), key=lambda n: n not in hits)])
+    if 2 <= len(hits) <= 5:
+        rows.append([(f"▶️ One session in each of the {len(hits)} named", f"npa:{pid}")])
     rows += fixed((("➕ New project", "📥 Clone"),))
     rows.append([("⬅️ Cancel", f"npcancel:{pid}" if pid else "menu")])
     text = note + "In which project should the new session start?"
@@ -5408,12 +6386,40 @@ def send_waiting(project, pid):
         return ask_project(pid, "This project no longer exists.\n")
     picked(f"➕ New session in **{project}**.")
     session_level(sid, f"➕ New session in **{project}**.")
+    deliver_kept(messages, sid)
+
+
+def deliver_kept(messages, sid):
     for msg in messages:
         try:
-            deliver_message(msg, sid)
+            deliver_message(dict(msg), sid)
         except Exception as e:    # the others must still arrive
             log("delivery failed:", repr(e))
             send(f"⚠️ A message could not be delivered: {redact(e)}")
+
+
+def send_waiting_named(pid):
+    """One new session in each project the kept messages name; none becomes the active one."""
+    with lock:
+        messages = state["waiting"].get(pid)
+        names = named_projects(messages or [])
+        if 2 <= len(names) <= 5:
+            del state["waiting"][pid]
+            sids = [new_session(name, activate=False) for name in names]
+            save()
+    if not messages:
+        return notice("Already sent or cancelled.")
+    if not 2 <= len(names) <= 5:
+        return ask_project(pid)
+    text = f"➕ New sessions in {', '.join(f'**{bare(n)}**' for n in names)}."
+    picked(text)
+    main_level(text + " Open them under 💬 Sessions.")
+    for sid in sids:
+        deliver_kept(messages, sid)
+        with lock:    # after the delivery, which counts as the user's message and clears it
+            if sid in state["sessions"]:
+                state["sessions"][sid]["handed"] = True
+                save()
 
 
 def picked(text):
@@ -5465,7 +6471,11 @@ def forget(sid):
     """Remove everything the state knows about a session."""
     with lock:
         drop_jobs(lambda j: j["sid"] == sid)
+        for rid, h in state["handoffs"].items():
+            if h["sid"] == sid and h["id"]:
+                threading.Thread(target=term_drop, args=(rid, h["id"]), daemon=True).start()
         state["sessions"].pop(sid, None)
+        picks.pop(sid, None)
         for store in (queues, uploads, state["interrupted"]):
             store.pop(sid, None)
         save()
@@ -5475,6 +6485,7 @@ def delete(sid):
     if sid in running or sid in lanes:
         return notice("This session is working. Stop it first with /stop.")
     name = label(sid)
+    withdraw(sid)
     remove_transcript(sid)
     with lock:
         forget(sid)
@@ -5497,7 +6508,8 @@ def expired(sid):
     if effective(s["project"], "cleanup") == "off":
         return False
     if sid in running or sid in lanes or sid in queues or (state.get("later") or {}).get("sid") == sid \
-            or any(j["sid"] == sid for j in state["jobs"]):
+            or any(j["sid"] == sid for j in state["jobs"]) \
+            or any(h["sid"] == sid for h in state["handoffs"].values()):
         return False
     path = transcript(sid)    # last, because it searches the disk
     return not path or path.stat().st_mtime < limit
@@ -5514,12 +6526,16 @@ def cleanup_sessions():
     count = 0
     for sid in found:
         try:
+            entry = None
             with lock:    # a message cannot arrive between the check and the removal
                 if not expired(sid):
                     continue
                 if state["current"] == sid:
                     state["current"] = None
+                entry = state["replies"].pop(sid, None)
                 forget(sid)
+            if entry and entry["message_id"]:
+                set_buttons(entry["message_id"], entry["rows"])
             count += 1
             remove_transcript(sid)
         except Exception as e:
@@ -7495,6 +8511,10 @@ def action(name, arg=""):
         show_group(None, "sess", f"✅ Saved: Tidy chat: {'on' if state['tidy'] else 'off'}")
     elif name == "rq":
         request_action(arg)
+    elif name == "pj":
+        offer_action(arg)
+    elif name == "qa":
+        tap_reply(arg)
     elif name == "usage":
         open_usage()
     elif name == "usagerefresh":
@@ -7527,6 +8547,8 @@ def action(name, arg=""):
             notice("This project no longer exists.")
     elif name == "npcancel":
         drop_waiting(arg)
+    elif name == "npa":
+        send_waiting_named(arg)
     elif name == "sessions":
         show_sessions()
     elif name == "sess" and arg.isdigit():
@@ -7733,6 +8755,7 @@ def dispatch(update):
         quiet("answerCallbackQuery", callback_query_id=cb["id"])
         welcome()
         view.source = msg.get("message_id")
+        view.markup = msg.get("reply_markup") or {}
         pressed = str(msg.get("text", ""))
         # A menu page may start with ✅ or similar and is still a menu.
         if views.get(view.source) == "page" \
@@ -7832,6 +8855,10 @@ def main():
     signal.signal(signal.SIGTERM, shutdown)
     updates.notify(ready=True)
     log("bot started", __version__)
+    try:
+        term_probe()
+    except Exception as e:
+        log("term bot probe failed:", repr(e))
     started = False
     while True:
         try:
@@ -7856,6 +8883,14 @@ def main():
                 recover()
             except Exception as e:
                 log("recovery failed:", repr(e))
+            try:
+                show_offers()
+            except Exception as e:
+                log("project offer failed:", repr(e))
+            try:
+                term_start()
+            except Exception as e:
+                log("term bot start failed:", repr(e))
             threading.Thread(target=scheduler, daemon=True).start()
         for u in batch:
             with lock:

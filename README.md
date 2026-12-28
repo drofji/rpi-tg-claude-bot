@@ -5,6 +5,10 @@ Telegram chat. The bot serves exactly one Telegram user.
 
 ## Features
 
+- Commands only you may run can go to a term bot for your approval
+  ([Commands to the term bot](#commands-to-the-term-bot))
+- A message meant for other projects: Claude can offer to start sessions there
+  ([Prompts for other projects](#prompts-for-other-projects))
 - Projects (folders under `~/projects`: new local folder, new Git repository or
   clone) and several
   sessions per project; history, export, rename, compact, delete.
@@ -123,9 +127,25 @@ they fit a phone. An answer starts with its status, the session title and one
 line with project, time and counters. An answer of more than 900 characters or
 22 lines shows its beginning; the rest is in parts that open with a tap, one per
 heading. Code stays outside them, so it can be copied, and a closing question
-stays visible. Errors are never folded. Settings → Chat & sessions → `Long
+stays visible. Shell commands arrive as monospace text that copies with a tap,
+without a final newline or a leading `$`. Errors are never folded. Settings → Chat & sessions → `Long
 answers` → `full` shows everything open. Claude's lists and tables are shown as
 readable lines.
+
+## Answer buttons
+
+When an answer ends with a question, buttons below it let you reply with one
+tap. Claude is asked to name the answers in a last line
+`[[reply: Yes | No | Only commit]]` (2 to 6 answers of up to 40 characters);
+the bot hides that line and shows the buttons. Without it, a closing yes-or-no
+question gets `Yes` / `No` (also in Russian or German). Open questions and "or"
+questions get none.
+
+A tap sends the answer, with the question quoted, to the session that asked,
+also if another one is active. The buttons stop counting as soon as that session
+gets a new message or answer or is deleted, and none are shown while messages
+are still waiting. Switch: Settings → Working habits → `Answer buttons` (on by
+default, can differ per project).
 
 ## Sessions
 
@@ -216,7 +236,7 @@ one:
   (Opus, medium); `Like the main session` sets nothing.
 - Subagents at once (2), subagents of subagents (no), plan big tasks first
   (yes), short answers for the phone (yes: Claude is asked to answer on one screen), check work before finishing (yes),
-  keep READMEs current (no).
+  keep READMEs current (no), [answer buttons](#answer-buttons) (yes).
 - **Claude inside Claude** (`claude` run in the shell): ask (default), allow or
   deny. An own command rule for `claude *` wins.
 - **Own instructions**: free text, up to 1500 characters. The common and the
@@ -335,6 +355,68 @@ Without an answer a request is denied after the `Answer time limit` (default
 `Longest task time` stops a task that works too long (waiting does not count);
 queued messages still run. Background work keeps a task open and is ended after
 1 h of silence, or soon if messages are queued and only shell commands are left.
+
+## Prompts for other projects
+
+When your message is clearly work for other projects that exist already, Claude
+leaves that part alone and hands the bot one prompt per project. After the
+answer the bot shows them. **Nothing starts until you tap.**
+
+- `▶️ name` starts a new session in that project, `▶️ Start all` all open ones.
+  Your active session does not change; `↪️ Open` switches to the new one.
+- `👁 Read` shows the whole prompt exactly as it will be sent.
+- `💬 Do it here` gives the prompts back to the session that asked, `✖️ Dismiss`
+  drops them.
+- A stopped task or one that hit the usage limit offers nothing. Offers stay
+  usable after new messages and restarts; the newest 10 are kept.
+
+Without a session, projects your message names are listed first (marked 🎯) when
+the bot asks where to start. With 2 to 5 of them one button sends the message to
+a new session in each.
+
+Setting: Settings -> Chat & sessions -> `Prompts for other projects` (`on` by
+default, per project). It controls Claude's offers only.
+
+## Commands to the term bot
+
+Commands only you may run (`sudo`, system changes) can also be sent to a separate
+terminal bot, where you approve them. It needs a term bot on the same machine
+that offers the approval socket, with intake switched on. Without one, nothing
+changes.
+
+- Setting: Settings -> Permissions -> `Commands to term bot` (`on` by default, per
+  project). Your choice is kept while the term bot is away; the page says if it
+  is not found or its intake is off.
+- Claude writes the commands in the chat as always and submits one request with
+  the whole series. The bot adds whether it was sent, and appends commands that
+  are missing from the answer. Claude cannot approve anything.
+- When the request is done, failed, rejected or expired, the result goes into the
+  same session and Claude continues. After three results in a row, or a rejected,
+  expired or unclear one, Claude can submit again only after you write. One open
+  request per session.
+- Refused: more than 10 commands, more than 32 KB, control or invisible
+  characters, apparent passwords or tokens, commands your Git rules block, and
+  requests while a roadmap task is being planned. The secret filter is best
+  effort.
+- Same-user caveat: processes of the bot's user (also Claude's shell) can read
+  the key of a run. The worst case is a request assigned to the wrong session,
+  never an approval.
+
+Protocol (v1): Unix socket `/run/termbot-approval.sock`, one JSON line per
+connection in each direction, at most 32 KB per request.
+
+```
+{"v":1,"op":"hello"}                  -> {"ok":true,"v":1,"enabled":true}
+{"v":1,"op":"submit","project":"...","reason":"...","description":"...","commands":["..."]}
+                                      -> {"ok":true,"id":"..."}
+{"v":1,"op":"status","id":"..."}      -> {"ok":true,"state":"pending","exit_codes":[]}
+{"v":1,"op":"cancel","id":"..."}      -> {"ok":true}     (only while pending)
+error                                 -> {"ok":false,"error":"unavailable"}
+```
+
+States: `pending`, `running`, `done`, `failed`, `rejected`, `expired`. Errors:
+`bad_request`, `disabled`, `too_many`, `not_found`, `unavailable`. Limits:
+project 100, reason 200, description 1000 characters, 10 commands of 2000.
 
 ## Usage limits
 

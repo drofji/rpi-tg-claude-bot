@@ -17,7 +17,12 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `roadmap_offered` (plans and finished versions already
+  `usage`, `warned`, `handoffs` (open requests to the term bot: session, project,
+  reason, id, state, count; never commands), `offers` (prompts Claude offered
+  for other projects: session, message ids, per project the prompt and the new
+  session; the newest 10), `replies` (session id to the open question behind answer
+  buttons: `token`, `labels`, `question`, `message_id`, `rows` of the other
+  buttons), `roadmap_offered` (plans and finished versions already
   announced), `styles`, `style`, `progress`, `input`, `whatsnew`,
   `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level`, `keys` (the
   keyboard menu), `menu` and `notice` (message ids of the only
@@ -30,7 +35,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `style` and `cleanup` keep their common value in the top-level keys). A session
   may have `seen`, its last use, which does not affect the order, and `rules`,
   the hash of the Git, work and roadmap blocks Claude last received, and `task`
-  (`id`, `phase` `plan` or `work`), the roadmap task it is bound to.
+  (`id`, `phase` `plan` or `work`), the roadmap task it is bound to, `term` (it got
+  the term bot rules), `auto` (result rounds since your last message) and `handed`
+  (got its prompt from an offer: it may not offer until your next message).
 - `roadmap.json` (mode 0600): the plans the user approved,
   `{uid: {task id: digest}}`.
 - `outbox.json`: messages that could not be delivered, sent again later.
@@ -52,11 +59,12 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
 - Formatting: `tidy` turns Claude's Markdown into lines before `chunks`; fenced
-  code is not touched. Lines starting with `> ` become a quote, lines starting
+  code only loses its list indentation. Lines starting with `> ` become a quote, lines starting
   with `FOLD` (a private-use character, removed from all incoming text) an
   expandable one; `pieces` keeps the prefix. `fold` shortens long answers
   (setting `fold`), `tile` and `fact` build the screens. If Telegram refuses the
-  HTML, `post_html` tries without quotes, then as plain text.
+  HTML, `post_html` tries without quotes, then as plain text. Fenced code and
+  whole-line commands (`bare_command`) become monospace that copies with a tap.
 - The active session determines the active project. Looking at a project changes
   nothing. A new session is always created in a chosen project; with only one
   project folder it is chosen without asking.
@@ -85,6 +93,10 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - The prompt style is appended to the user message as a
   `<prompt-style name="…">` block, not as a system prompt, to keep the session's
   prompt cache. `visible()` removes it wherever a prompt is shown.
+- Answer buttons (`qa:TOKEN:INDEX`): `split_reply` takes the closing
+  `[[reply: …]]` line out of Claude's text (also in history), `yes_no` is the
+  fallback. An entry in `replies` is taken once under the lock; `submit`,
+  `deliver` and deleting a session remove it and the buttons.
 - Command rules reach Claude as `permissions` in `--settings`. Rules with hours
   and deny rules for Bash are also checked by a `PreToolUse` hook,
   `bot.py --hook <base64 JSON>`, which reads no environment and no state. The
@@ -117,6 +129,18 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   memory only and count as denied after a restart.
 - Stdin is closed after a result once nothing more is expected; with background
   tasks every result is sent as it arrives.
+- Tools of a run: `bot.py --termbot submit|status` and `bot.py --projects
+  list|offer` talk to `bot.sock` (0600) in the state folder, with `BOT_SOCKET`
+  and a per-run `BOT_KEY`.
+- Offers: `<project-rules>` is added when the setting is on and there is another
+  project. An offer is saved when the tool is called and shown after the run
+  (buttons `pj:`); `npa:` starts one session per project named in a waiting
+  message.
+- Term bot: only the running bot
+  opens the term bot's socket. `hello` (2 s) at start, when settings open and every
+  sixth poll. A request is saved as `sending` before it is sent and never sent
+  again. Results become jobs of kind `termbot`; they run alone, after a `limit`
+  job of the session. `<termbot-rules>` is appended last, only while active.
 - Usage comes from `rate_limit_event` in the stream and from
   `claude -p /usage` (in an empty directory, at most every 5 minutes, or every
   30 s with Refresh).
@@ -135,6 +159,8 @@ Optional:
   "Commit/push: blocked"
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
+- `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
+  (default 10 s between status checks; lower only for tests)
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
   `EXIT_GRACE` (30), `CLONE_TIMEOUT` (900), `PROGRESS_EVERY` (4),
   `PROGRESS_IDLE` (15), `IDLE_CLOSE` (0.3), `BACKGROUND_TIME` (3600),
@@ -142,4 +168,4 @@ Optional:
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
-`COMMIT_CHECK` or `MAX_PARALLEL`.
+`COMMIT_CHECK`, `MAX_PARALLEL`, `TERMBOT_SOCKET` or `TERMBOT_POLL`.

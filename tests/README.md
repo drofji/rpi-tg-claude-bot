@@ -12,7 +12,10 @@ python3 -m unittest discover -s tests
   and non-English text.
 - `fake_*.py` and the other tests: the bot itself, against local stand-ins. In a
   prompt, `roadmapplan:ID` and `roadmapdone:ID` make `fake_claude.py` call the
-  real `bot.py --roadmap`.
+  real `bot.py --roadmap`, `termsubmit` the real `bot.py --termbot submit`,
+  `offerprojects` the real `bot.py --projects offer`.
+- `fake_termbot.py`: a fake approval socket (off, hanging, invalid, refusing or
+  dropping). The real term bot and the real Claude CLI are not covered.
 
 Only a real installation can show: the socket, the service restart from inside the
 sandbox, and the automatic rollback.
