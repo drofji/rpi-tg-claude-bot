@@ -1,9 +1,11 @@
 """The Claude bot as a subprocess against a fake Telegram and a fake claude."""
+import atexit
 import base64
 import hashlib
 import importlib.util
 import html
 import json
+import marshal
 import os
 import re
 import shutil
@@ -34,7 +36,7 @@ PROJECT_BLOCK = re.compile(r"\n\n<project-rules>\n.*?\n</project-rules>", re.S)
 
 # Runs bot.py with an "updates" module controlled by files of the test.
 LAUNCHER = r"""
-import json, os, runpy, sys, types
+import json, marshal, os, sys, types
 from pathlib import Path
 box = Path(os.environ["FAKE_UPDATES"])
 def record(*line):
@@ -52,12 +54,106 @@ fake.read_status = read
 fake.request = lambda name, line: record("request", name, line) or {"ok": True}
 fake.diff_path = lambda name: str(box / "diff") if (box / "diff").exists() else None
 sys.modules["updates"] = fake
-runpy.run_path(sys.argv[1], run_name="__main__")
+sys.argv[0] = __file__ = sys.argv[1]
+sys.path.insert(0, os.path.dirname(__file__))
+with open(sys.argv[2], "rb") as f:
+    code = marshal.load(f)
+exec(code, {"__name__": "__main__", "__file__": __file__, "__builtins__": __builtins__})
 """
+CODE = Path(tempfile.mkdtemp(prefix="claudebot-code-")) / "bot"    # compiled once, not at every start
+CODE.write_bytes(marshal.dumps(compile(BOT.read_text(), str(BOT), "exec")))
+atexit.register(shutil.rmtree, CODE.parent, True)
+RUN_CODE = re.search(r'RUN_CODE = """(.*?)"""', (TESTS / "fake_claude.py").read_text(), re.S)[1]
+
+
+# What every message of the bot must keep, checked after each test (BotCase.check_chat).
+COLOURS = {None, "success", "primary", "danger"}
+ICONS = set("\U0001f4ac\u2795\u2630\U0001f5fa\U0001f319\U0001f4ca\u2139\u23f3\u2753\u2705\u26a0\U0001f440\U0001f4c2"
+            "\U0001f4cd\u21aa\u25b6\U0001f5d1\U0001f4be\U0001f4ce\U0001f4dc\U0001f512\U0001f4c1\U0001f514\u2b05\U0001f4cb"
+            "\u23f0\u2699\u26d4\u23f8\U0001f510\u274c\U0001f50e\U0001f4a1\U0001f4e8\u21a9\U0001f501\u270f\u2716\U0001f33f"
+            "\U0001f399\U0001f6ab\U0001f7e2\U0001f7e1\U0001f534")
+FORBIDDEN = re.compile(r"\b(sessions?|subagents?|tokens?|exit codes?|roadmaps?|callbacks?|digests?|transcripts?|prompts?)\b",
+                       re.I)
+DELETES = ("del:", "delyes", "std:", "stdy", "rd:", "wc:", "wcy", "sr:", "sry", "rmk", "ir:", "iry", "id:", "idy")
+
+
+def paging(button):
+    return button["text"].startswith("\u2039") or button["text"].endswith("\u203a")
+
+
+def uncounted(button):
+    data = button.get("callback_data", "")
+    parts = data.split(":")
+    return (data.startswith(("qa:", "rt:", "np")) or parts[0] == "rq" and parts[2] in ("o", "d", "w", "s")
+            or paging(button))
+
+
+def spoken(text):
+    """A text without code, which may say anything."""
+    text = re.sub(r"<(pre|code)\b.*?</\1>", " ", text, flags=re.S)
+    return html.unescape(re.sub(r"<[^>]*>", "", text))
+
+
+def faults(method, params, quoted=()):
+    """The broken rules of one sent or edited message, as (number, what)."""
+    if method == "sendDocument":
+        if 'name="disable_notification"\r\n\r\ntrue' not in params.get("body", ""):
+            yield 3, "a file that rings"
+        return
+    if method == "answerCallbackQuery":
+        markup, text = {}, params.get("text", "")
+    elif method in ("sendMessage", "editMessageText", "editMessageReplyMarkup"):
+        markup, text = params.get("reply_markup", {}), params.get("text", "")
+    else:
+        return
+    rows = markup.get("inline_keyboard", [])
+    buttons = [b for row in rows for b in row]
+    menu = any(b.get("callback_data", "").startswith("bk:") for b in buttons)
+    if len([b for b in buttons if not uncounted(b)]) > (10 if menu else 4):
+        yield 1, "too many buttons"
+    colours = [b.get("style") for b in buttons]
+    if not set(colours) <= COLOURS or len([c for c in colours if c in ("success", "primary")]) > 1:
+        yield 2, "button colours"
+    if any(len(row) > 1 and any(b.get("callback_data", "").startswith(DELETES)
+                                and not b["callback_data"].startswith("jobdel") for b in row) for row in rows):
+        yield 2, "a delete button not alone"
+    if method == "sendMessage" and not params.get("disable_notification"):
+        if menu or "keyboard" in markup or text.startswith("\u23f3"):
+            yield 3, "a menu, work message or keyboard that rings"
+    whole = html.unescape(re.sub(r"<[^>]*>", "", text))    # code too: our own results must not say it
+    text = spoken(text)
+    for words in quoted:
+        whole = whole.replace(words, " ")    # what the user wrote or Claude echoes is not the bot's wording
+        text = text.replace(words, " ")
+    said = [text, *(b["text"] for b in buttons)]
+    said = [x.replace("Prompt style", "").replace("prompt style", "") for x in said]    # the setting's name
+    if re.search(r"\bexit codes?\b", whole, re.I):
+        yield 5, f"exit codes in {whole!r}"
+    for line in (x for part in said for x in part.split("\n")):
+        if sum(c in ICONS for c in line) > 1:
+            yield 4, f"two icons in {line!r}"
+        if FORBIDDEN.search(line):
+            yield 5, f"forbidden word in {line!r}"
+    if "keyboard" in markup and [[b["text"] for b in row] for row in markup["keyboard"]] != KEYS:
+        yield 6, "another reply keyboard"
 
 
 class BotCase(unittest.TestCase):
     env = {}
+    unchecked = ()    # numbers of the rules a test may break; say why where this is set
+
+    def check_chat(self):
+        with self.tg.cond:
+            history = list(self.tg.history)
+            typed = [m["text"] for m in self.tg.chat.values() if m["from"] == "user"]
+        echoes = [f"answer to {c['prompt']}" for c in self.claude_calls()]    # the fake claude repeats it
+        quoted = sorted(echoes + [x for x in typed if len(x) > 10], key=len, reverse=True)
+        found = {f"rule {n}: {what}\n    {method} {params.get('text', '')[:300]!r}"
+                 for method, params in history for n, what in faults(method, params, quoted) if n not in self.unchecked}
+        self.assertFalse(found, "\n".join(sorted(found)[:12]))
+
+    def tearDown(self):
+        self.check_chat()
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
@@ -80,12 +176,12 @@ class BotCase(unittest.TestCase):
                "ALLOWED_USER": str(USER), "TELEGRAM_API": self.tg.url,
                "CLAUDE_BIN": str(TESTS / "fake_claude.py"),
                "FAKE_CLAUDE_LOG": str(self.tmp / "claude.log"),
-               "FAKE_UPDATES": str(self.tmp / "updates"),
+               "FAKE_UPDATES": str(self.tmp / "updates"), "FAKE_BOT_CODE": str(CODE),
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
                "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", "TAP_GUARD": "0.05", **self.env}
         self.output = open(self.tmp / "bot.log", "a")
-        self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT)], env=env,
+        self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT), str(CODE)], env=env,
                                      stdout=self.output, stderr=subprocess.STDOUT)
         self.wait(lambda: self.tg.of("deleteMyCommands"), "bot start")
 
@@ -179,7 +275,7 @@ class TaskTests(BotCase):
     def test_answer_arguments_environment_and_busy(self):
         self.start()
         self.press("p:" + __import__("hashlib").sha1(b"demo").hexdigest()[:12])
-        self.said("No sessions yet")
+        self.said("No chats yet")
         self.message("hello there")
         self.said("answer to hello there")
         self.said("demo · hello there")
@@ -199,7 +295,7 @@ class TaskTests(BotCase):
         self.message("slow one")
         self.wait(self.claude_calls, "claude")
         self.message("two")
-        self.said("queued")
+        self.said("1 message waiting")
         self.message("⛔ Stopp")
         self.said("Stopped.")
         self.message("three")
@@ -226,7 +322,7 @@ class TaskTests(BotCase):
     def test_usage_limit_is_held(self):
         self.start(old_state())
         self.message("limit")
-        self.said("Usage limit reached")
+        self.said("The usage limit is reached")
         job = self.state()["jobs"][0]
         self.assertEqual((job["kind"], job["prompt"]), ("limit", "Continue the last task exactly where you left off."))
 
@@ -249,14 +345,14 @@ class CompactTests(BotCase):
         self.message("autocompact")
         self.said("answer to autocompact")
         self.message("/compact")
-        self.said("Session compacted.")
+        self.said("Chat compacted.")
 
     def test_button_of_an_older_keyboard_still_compacts(self):
         self.start(old_state())
         self.message("one")
         self.said("answer to one")
         self.message("\U0001f5dc Compact")
-        self.said("Session compacted.")
+        self.said("Chat compacted.")
         self.assertEqual([c["prompt"] for c in self.claude_calls()][1:], ["/compact"])
 
 
@@ -268,9 +364,9 @@ class SlotTests(BotCase):
         self.message("slow one")
         self.wait(self.claude_calls, "claude")
         self.message("➕ Neue Session")
-        self.said("New session in")
+        self.said("New chat in")
         self.message("two")
-        self.said("Waiting for a free slot")
+        self.said("Waiting until another task is done")
         self.assertEqual(len(self.claude_calls()), 1)
         (self.tmp / "release").touch()
         self.said("answer to two")
@@ -282,9 +378,9 @@ class RestartTests(BotCase):
         self.message("slow one")
         self.wait(self.claude_calls, "claude")
         self.message("two")
-        self.said("queued")
+        self.said("1 message waiting")
         self.restart()
-        self.said("Interrupted by a restart")
+        self.said("A restart interrupted this chat")
         self.assertEqual(len(self.claude_calls()), 1)
         (self.tmp / "release").touch()
         self.press(f"cont:{SID}", text="⚠️ x")
@@ -295,7 +391,7 @@ class RestartTests(BotCase):
     def test_damaged_state_uses_backup(self):
         self.start(old_state())
         self.press("m:plan")
-        self.said("Saved: Work mode: 📋")
+        self.said("Saved: Work mode: Plan only")
         self.sync()
         self.kill()
         (self.tmp / "state" / "state.json").write_text("{ broken")
@@ -311,7 +407,7 @@ class NetworkTests(BotCase):
         self.tg.faults["sendMessage"] = ["429", "502", "drop"]
         self.start(old_state())
         self.message("/status")
-        self.said(f"<b>Version:</b> {VERSION}")
+        self.said("Menu</b>")
         self.assertNotIn(TOKEN, (self.tmp / "bot.log").read_text())
 
     def test_undelivered_answer_goes_to_outbox(self):
@@ -352,16 +448,21 @@ class CompatibilityTests(BotCase):
         self.assertEqual(self.state()["mode"], "acceptEdits")
         keyboard = [p["reply_markup"] for p in self.tg.of("sendMessage")
                     if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
-        self.assertEqual(keyboard[0][0]["text"], "🗺 Tasks")
+        self.assertEqual([[b["text"] for b in row] for row in keyboard], KEYS)
 
     def test_menus_edit_and_answers_stay(self):
         self.start(old_state())
-        self.press("sessions")
+        self.press("sessions")    # an unknown old message is not overwritten: a new menu opens
+        self.wait(lambda: self.state().get("menu"), "menu")
+        self.assertEqual(self.tg.of("editMessageText"), [])
+        menu = self.state()["menu"]
+        self.press("sessions", message_id=menu)    # the menu itself is redrawn
         self.wait(lambda: self.tg.of("editMessageText"), "edit")
         page = self.tg.of("editMessageText")[0]
+        self.assertEqual(page["message_id"], menu)
         self.assertIn("(1/2)", page["text"])
-        self.assertEqual(len(page["reply_markup"]["inline_keyboard"]), 11)
-        self.assertIn("New session", json.dumps(page["reply_markup"]))
+        self.assertEqual(len(page["reply_markup"]["inline_keyboard"]), 9)    # 6 chats, paging, New, Back
+        self.assertIn("New chat", json.dumps(page["reply_markup"]))
         self.press(f"use:{SID}", text="✅ demo · answer")
         self.said("💬 <b>demo · ")
         self.assertEqual(len(self.tg.of("editMessageText")), 1)
@@ -386,7 +487,7 @@ class ScheduleTests(BotCase):
         self.start(old_state())
         for bad in ("/in 99999999999999h x", "/in 400d x", "/at 31.02. 10:00 x", "/at 25:00"):
             self.message(bad)
-        self.said("Usage", 4)
+        self.said("Write it like this", 4)
         self.assertEqual(self.state().get("jobs", []), [])
         self.message("/in 1std 30min a")
         self.message("/at 24.12. 09:00 b")
@@ -398,7 +499,7 @@ class ScheduleTests(BotCase):
     def test_send_later_and_due_job(self):
         self.start(old_state())
         self.press("in")
-        self.said("Send later")
+        self.said("Choose a time, then write the message.")
         self.press("later:3h")
         self.said("write the message now")
         self.message("do it then")
@@ -417,7 +518,7 @@ class FileTests(BotCase):
         self.message(document={"file_id": "f1", "file_name": "a b.txt", "file_size": 4})
         self.message("read it")
         self.message("/status")
-        self.said("<b>Version:</b>")
+        self.said("Menu</b>")
         self.assertEqual(self.claude_calls(), [])
         self.said("answer to read it")
         self.assertIn("Uploaded files: uploads/a_b.txt", self.claude_calls()[0]["prompt"])
@@ -439,22 +540,35 @@ class FileTests(BotCase):
 
 
 class FeatureCase(BotCase):
-    def carrier(self, part):
-        """The text of the newest keyboard message with this part, once the client shows it."""
+    def menu(self):
+        """(text, rows of (label, data)) of the live menu."""
+        with self.tg.cond:
+            state = self.state()
+            message = self.tg.chat.get(state.get("nav", {}).get("id") or state.get("menu"))
+            if not message or message["deleted"]:
+                return "", []
+            return message["text"], [[(b["text"], b["callback_data"]) for b in row] for row in message["buttons"]]
+
+    def page(self, part):
+        """The text of the live menu, once it has this part."""
         def found():
-            with self.tg.cond:
-                if self.tg.keyboard:
-                    text = self.tg.chat[self.tg.keyboard[0]]["text"]
-                    return part in text and text
-        return self.wait(found, f"keyboard with {part!r}")
+            text = self.menu()[0]
+            return part in text and text
+        return self.wait(found, f"menu with {part!r}")
 
     def keys(self):
-        return self.tg.keyboard[1]
+        """The labels of the buttons of the live menu."""
+        return [[label for label, _ in row] for row in self.menu()[1]]
 
     def data(self):
-        """What the buttons of the present keyboard mean; None for the fixed ones."""
-        known = self.state()["keys"]
-        return [[known.get(text) for text in row] for row in self.keys()]
+        return [[data for _, data in row] for row in self.menu()[1]]
+
+    def tap_menu(self, part):
+        """Press the button of the live menu whose label has this part."""
+        found = self.wait(lambda: next((d for row in self.menu()[1] for t, d in row if part in t), None),
+                          f"button {part!r}")
+        self.press(found, message_id=self.state()["nav"]["id"])
+        self.sync()
 
     def buttons(self, params):
         return [b["callback_data"] for row in params.get("reply_markup", {}).get("inline_keyboard", [])
@@ -472,16 +586,17 @@ class UsageTests(FeatureCase):
         self.start(old_state())
         self.message("tools")
         answer = self.last("answer to tools")["text"]
-        self.assertTrue(answer.endswith("\n\n🟢 5h 25% · 3 h 10 min left | week 8% · 3 d 8 h left"), answer)
-        self.assertIn("files 1 · commands 3 · agents 1", answer)
+        self.assertTrue(answer.endswith("\n\n<i>demo · tools · 0 s</i>"), answer)
+        self.assertNotIn("25%", answer)    # below 80 % only in Details
         self.message("usage80")
-        self.said("🟡 5-hour window: 85% used")
+        self.said("🟡 5-hour limit: 85% used")
         self.message("usage80 again")
         self.said("answer to usage80 again")
         self.message("usage96")
-        self.said("🔴 5-hour window: 96% used")
+        self.said("🔴 5-hour limit: 96% used")
         self.said("answer to usage96")
-        self.assertEqual(len([t for t in self.tg.texts() if "5-hour window: " in t]), 2)
+        warnings = [t for t in self.tg.texts() if t.startswith(("🟡 5-hour limit: ", "🔴 5-hour limit: "))]
+        self.assertEqual(len(warnings), 2)    # each level warns once; the answers only repeat the line
 
     def test_view_refresh_and_past_reset(self):
         self.start(old_state(usage={"five_hour": {"utilization": 0.9, "resetsAt": 1000}, "at": 1000}))
@@ -517,30 +632,34 @@ class ProgressTests(FeatureCase):
     def test_content_detail_steps_and_no_late_edit(self):
         self.start(old_state())
         self.message("slow tools")
+        self.said("1 of 2 steps done")
+        closed = self.tg.texts()[-1]
+        self.assertNotIn("Running: ls", closed)
+        self.press(f"progress:{SID}", text="⏳ x")
         text = self.last("🤖 Search the code")["text"]
-        for part in ("⏳ <b>demo · slow tools</b> · ", "✓ 🔧 Bash: ls", "✗ 🔧 Bash: curl", "📋 1/2 Fix the bug",
-                     "files 1 · commands 3 · agents 1", "grep sub-step", "▶ 🔧 Agent: Search", "🟢 5h 25%"):
+        for part in ("demo · slow tools · ", "✓ Running: ls", "✗ Running: curl", "📋 1/2 Fix the bug",
+                     "files 1 · commands 3 · agents 1", "grep sub-step", "<b>Helper: Search", "🟢 5h 25%"):
             self.assertIn(part, text)
-        for secret in ("abc123", "hunter2", "pw1", "✓ 🔧 Bash: grep"):
+        for secret in ("abc123", "hunter2", "pw1", "✓ Running: grep"):
             self.assertNotIn(secret, text)
         self.message("second")
-        self.said("📨 1 queued")
+        self.said("1 message waiting")
+        self.said("• second")
         self.press(f"progress:{SID}", text="⏳ x")
-        self.said("Interim thought.")
-        self.assertEqual(self.state()["progress"], "detailed")
-        self.press(f"progress:{SID}", text="⏳ x")
-        self.wait(lambda: "✓" not in self.tg.texts()[-1], "compact")
+        self.wait(lambda: "✓" not in self.tg.texts()[-1], "closed again")
+        self.assertEqual(self.state()["progress"], "normal")    # only this run, not the setting
         (self.tmp / "release").touch()
         self.said("answer to second")
         edits = len(self.tg.of("editMessageText"))
         time.sleep(0.6)
         self.assertEqual(len(self.tg.of("editMessageText")), edits)
         answer = [p for p in self.tg.of("sendMessage") if "answer to slow tools" in p["text"]][0]
-        data = [d for d in self.buttons(answer) if d.startswith("steps:")][0]
-        self.press(data, text="✅ x")
-        self.said("✗ 🔧 Bash: curl", 2)
-        self.press("steps:gone", text="✅ x")
-        self.said("no longer available")
+        data = [d for d in self.buttons(answer) if d.startswith("dt:")][0]
+        before = len([t for t in self.tg.texts() if "✗ Running: curl" in t])
+        self.press(data, text="x", message_id=answer["message_id_sent"])
+        self.said("✗ Running: curl", before + 1)
+        self.press("steps:gone", text="x")
+        self.said("These details are gone.")
 
     def test_hanging_telegram_never_blocks(self):
         self.tg.delays["editMessageText"] = 5
@@ -552,6 +671,107 @@ class ProgressTests(FeatureCase):
         (self.tmp / "release").touch()
         self.said("answer to slow")
         self.assertLess(time.time() - began, 3)
+
+
+class DetailsTests(FeatureCase):
+    def answered(self, prompt, part=None, **state):
+        if not self.proc:
+            self.start(old_state(**state))
+        self.message(prompt)
+        part = part or f"answer to {prompt}"
+        return self.wait(lambda: next((p for p in self.tg.of("sendMessage") if part in p["text"]
+                                       and self.details(p)), None), part)
+
+    def details(self, params):
+        return next((d for d in self.buttons(params) if d.startswith("dt:")), None)
+
+    def toggle(self, answer, data=None):
+        """The message as it is after a tap on Details."""
+        ident = answer["message_id_sent"]
+        edits = lambda: [p for p in self.tg.of("editMessageText") if p["message_id"] == ident]
+        count = len(edits())
+        self.press(data or self.details(answer), text="x", message_id=ident)
+        return self.wait(lambda: edits()[count:], "details")[-1]
+
+    def test_answer_first_and_open_and_close_restore_it(self):
+        answer = self.answered("tools")
+        self.assertTrue(answer["text"].startswith("answer to tools\n\n<i>demo · tools · "), answer["text"])
+        self.assertEqual(self.buttons(answer), [self.details(answer)])
+        opened = self.toggle(answer)["text"]
+        for part in ("answer to tools\n\n<blockquote expandable>", "a.py", "Commands: 3", "Helpers: 1", "✗ Running: curl",
+                     "Time:</b> ", "Limits:</b> 🟢 5h 25%"):
+            self.assertIn(part, opened)
+        for secret in ("abc123", "hunter2", "pw1"):
+            self.assertNotIn(secret, opened)
+        self.assertRegex(opened, "</blockquote>\n\n<i>demo · tools · [^\n]*</i>$")
+        self.assertEqual(self.toggle(answer)["text"], answer["text"])
+        stored = self.tmp / "state" / "details.json"
+        self.assertEqual(stored.stat().st_mode & 0o777, 0o600)
+
+    def test_answer_of_several_messages(self):
+        (self.tmp / "answer.txt").write_text("\n".join(f"line {n} " + "z" * 90 for n in range(90)))
+        answer = self.answered("scripted", "line 89", )
+        parts = [p for p in self.tg.of("sendMessage") if "zzz" in p["text"]]
+        self.assertGreater(len(parts), 2)
+        self.assertEqual([bool(self.details(p)) for p in parts], [False] * (len(parts) - 1) + [True])
+        opened = self.toggle(answer)["text"]
+        self.assertIn("line 89", opened)
+        self.assertIn("Time:", opened)
+        self.assertEqual(self.toggle(answer)["text"], answer["text"])
+
+    def test_many_steps_stay_within_a_message(self):
+        answer = self.answered("manysteps")
+        opened = self.toggle(answer)["text"]
+        self.assertLess(len(opened.encode("utf-16-le")) // 2, 4096)
+        self.assertIn("earlier steps", opened)
+        self.assertIn("step number 299 ", opened)
+        self.assertNotIn("step number 10 ", opened)
+
+    def test_survives_a_restart_and_old_ones_are_gone(self):
+        answer = self.answered("hello")
+        data = self.details(answer)
+        self.restart()
+        self.assertIn("Time:", self.toggle(answer, data)["text"])
+        for gone in ("dt:nothing", "steps:old"):
+            self.tg.calls.clear()
+            self.press(gone, text="x")
+            self.said("These details are gone.")
+
+    def test_reply_buttons_stay_while_the_question_is_open(self):
+        (self.tmp / "answer.txt").write_text("Done so far. Shall I continue?")
+        answer = self.answered("scripted", "Shall I continue?")
+        answers = [d for d in self.buttons(answer) if d.startswith("qa:")]
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(self.buttons(self.toggle(answer))[:2], answers)
+        self.assertEqual(self.buttons(self.toggle(answer))[:2], answers)
+        self.answered("something else")
+        self.wait(lambda: any(p["message_id"] == answer["message_id_sent"]
+                              for p in self.tg.of("editMessageReplyMarkup")), "withdrawn")
+        for _ in range(2):
+            self.assertEqual(self.buttons(self.toggle(answer)), [self.details(answer)])
+
+    def test_tidy_off_and_open_chat(self):
+        answer = self.answered("hello", tidy=False)
+        self.press("use:00000009-0000-0000-0000-000000000000", text="x")
+        self.said("💬 <b>demo")
+        deleted = len(self.tg.of("deleteMessage"))    # only the progress message
+        opened = self.toggle(answer)
+        self.assertIn(f"use:{SID}", self.buttons(opened))
+        self.assertEqual(self.toggle(answer)["text"], answer["text"])
+        self.assertEqual(len(self.tg.of("deleteMessage")), deleted)
+
+    def test_refusal_error_and_high_limit_need_no_tap(self):
+        answer = self.answered("denials usage80")["text"]
+        self.assertIn("\n\n🚫 Not allowed: Bash\n🟡 5-hour limit: 85% used, resets in ", answer)
+        self.message("fail")
+        failed = self.wait(lambda: next((p for p in self.tg.of("sendMessage")
+                                         if p["text"].startswith("⚠️ it failed")), None), "error")
+        self.assertEqual([d.split(":")[0] for d in self.buttons(failed)], ["retry", "dt"])
+        self.message("noresult")
+        broken = self.wait(lambda: next((p for p in self.tg.of("sendMessage")
+                                         if p["text"].startswith("⚠️ Claude stopped before")), None), "no result")
+        self.assertIn("<pre>something broke</pre>", broken["text"])
+        self.assertEqual([d.split(":")[0] for d in self.buttons(broken)], ["retry", "dt"])
 
 
 class StyleTests(FeatureCase):
@@ -566,6 +786,7 @@ class StyleTests(FeatureCase):
         for text in ("/compact", "/unknown x", "/in 1h later", "/jobs", "/history"):
             self.message(text)
         self.said("Scheduled for")
+        self.said("answer to tools please")    # exported below: the transcript must have it
         self.sync()
         self.press(f"export:{SID}")
         self.wait(lambda: self.tg.of("sendDocument"), "export")
@@ -627,10 +848,10 @@ class InterfaceTests(FeatureCase):
         self.message("slow")
         self.wait(self.claude_calls, "claude")
         self.message("☰ Menu")
-        self.carrier("<b>Prompt style:</b> Standard")
-        self.assertEqual(self.keys(), MAIN)
+        self.page("☰ <b>Menu</b>")
+        self.assertEqual(self.tg.keyboard[1], KEYS)
         self.message("🎛 Settings")
-        self.carrier("Settings</b>")
+        self.page("Settings</b>")
         self.assertEqual(self.data()[:3], [["sg:-:claude", "sg:-:work"], ["sg:-:habits", "sg:-:git"],
                                            ["sg:-:perm", "sg:-:sess"]])
         self.message("/help")
@@ -641,10 +862,10 @@ class InterfaceTests(FeatureCase):
     def test_state_of_0_1_0(self):
         self.start(old_state(queues={}, uploads={}, running={}, interrupted={}, retry={}, skipped={}, jobs=[]))
         self.message("➕ New session")
-        self.said("New session in")    # one project: no question
+        self.said("New chat in")    # one project: no question
         demo = hashlib.sha1(b"demo").hexdigest()[:12]
         self.press("p:" + demo)
-        self.assertIn(f"np:{demo}", self.buttons(self.last("Tap a session")))
+        self.assertIn(f"np:{demo}", self.buttons(self.last("Tap a chat")))
         self.assertEqual(self.state().get("style"), "std")
 
 
@@ -678,16 +899,16 @@ class SessionListTests(BotCase):
             return rows([p for m in ("sendMessage", "editMessageText") for p in self.tg.of(m)
                          if part in p["text"]][-1])
 
-        def used(n):
-            return [f"use:{sid_of(n)}", f"del:{sid_of(n)}"]
+        def used(*found):
+            return [[f"use:{sid_of(n)}"] for n in found]
 
         first = view("sessions", "(1/2)")
-        self.assertEqual(first[:4], [[other], used(20), used(0), [demo]])
-        self.assertEqual(first[4:10], [used(n) for n in range(10, 4, -1)])
-        second = view("sess:1", "(2/2)")
-        self.assertEqual(second[:5], [[demo]] + [used(n) for n in range(4, 0, -1)][:4])
-        opened = view(demo, "Tap a session")
-        self.assertIn(used(10), opened)
+        # groups by project, the most recently used first: other (20, 0.5), then demo (10 down to 1)
+        self.assertEqual(first, used(20, 0, 10, 9, 8, 7) + [["sess:1"], ["new"], ["bk:menu"]])
+        self.assertEqual(view("sess:1", "(2/2)")[:7], used(6, 5, 4, 3, 2, 1) + [["sess:0"]])
+        opened = view(demo, "Tap a chat")
+        self.assertEqual(opened[:3], used(10, 9, 8))
+        self.assertNotIn(other, sum(first, []))
 
     def test_project_page_pages_and_changes_nothing(self):
         (self.tmp / "home/projects/other").mkdir()
@@ -696,16 +917,20 @@ class SessionListTests(BotCase):
         self.start(old_state(sessions=sessions, current=sid_of(20), project="other"))
         demo = hashlib.sha1(b"demo").hexdigest()[:12]
         self.press("p:" + demo)
-        self.said("10 sessions (1/2)")
-        first = rows(self.tg.of("editMessageText")[-1])
-        self.assertEqual(first[0], [f"use:{sid_of(10)}", f"del:{sid_of(10)}"])
-        self.assertEqual(first[8:], [[f"pp:{demo}:1"], [f"np:{demo}"], [f"gg:{demo}", f"sg:{demo}", f"rm:{demo}"], [f"tp:{demo}"],
-                                      ["sessions", "projects"]])
-        self.press(f"pp:{demo}:1")
+        self.said("10 chats")
+        self.sync()
+        menu = self.state()["menu"]
+        first = rows(next(p for p in self.tg.of("sendMessage") if "10 chats" in p["text"]))
+        self.assertEqual(first, [[f"use:{sid_of(n)}"] for n in (10, 9, 8)]
+                         + [[f"pp:{demo}:0"], [f"np:{demo}", f"rm:{demo}"], [f"gg:{demo}", f"sg:{demo}"],
+                            [f"tp:{demo}"], ["bk:projects"]])
+        self.press(f"pp:{demo}:0", message_id=menu)
+        self.said("(1/2)")
+        self.press(f"pp:{demo}:1", message_id=menu)
         self.said("(2/2)")
-        self.assertEqual(rows(self.tg.of("editMessageText")[-1])[:3],
-                         [[f"use:{sid_of(2)}", f"del:{sid_of(2)}"], [f"use:{sid_of(1)}", f"del:{sid_of(1)}"],
-                          [f"pp:{demo}:0"]])
+        self.assertEqual(rows(self.tg.of("editMessageText")[-1]),
+                         [[f"use:{sid_of(n)}"] for n in (4, 3, 2, 1)]
+                         + [[f"pp:{demo}:0"], [f"np:{demo}"], [f"bk:p:{demo}"]])
         self.sync()
         state = self.state()
         self.assertEqual((state["current"], state["project"]), (sid_of(20), "other"))
@@ -737,9 +962,9 @@ class ProjectChoiceTests(FeatureCase):
         sessions = {sid_of(1): session("demo", 10), sid_of(2): session("other", 20)}
         self.start(old_state(sessions=sessions, current=sid_of(1)))
         self.message("➕ New")
-        self.carrier("In which project")
+        self.page("In which project?")
         self.assertEqual(self.data(), [[self.np("other"), self.np("demo")], [self.np("alpha"), self.np("zulu")],
-                                       [None, None], ["menu"]])
+                                       ["newproj"], ["bk:menu"]])
         self.assertEqual(self.keys()[0][1], "✅ demo")
         self.press(self.np("zulu"))
         self.said("What should Claude do?")
@@ -748,7 +973,7 @@ class ProjectChoiceTests(FeatureCase):
         self.assertEqual(state["sessions"][state["current"]]["project"], "zulu")
         self.assertEqual(state["project"], "zulu")
         self.press("np:gone")
-        self.said("no longer exists")
+        self.said("is gone")
         self.press("projects")
         view = self.last("Tap a project")
         self.assertEqual([r[0]["text"] for r in view["reply_markup"]["inline_keyboard"][:4]],
@@ -757,16 +982,18 @@ class ProjectChoiceTests(FeatureCase):
     def test_message_is_kept_and_sent_once(self):
         self.start(self.empty())
         self.message("first")
-        self.carrier("In which project")
+        self.said("Which project")
         pid = self.pid()
-        self.assertIn(self.np("demo", pid), sum(self.data(), []))
-        self.assertEqual(self.data()[-1], [f"npcancel:{pid}"])
+        asked = self.last("Which project")
+        self.assertIn(self.np("demo", pid), self.buttons(asked))
+        self.assertEqual(self.buttons(asked)[-1], f"npcancel:{pid}")
+        self.assertFalse(asked.get("disable_notification"))
         self.message("second")
         self.said("Your 2 messages")
         self.assertEqual((self.state()["sessions"], self.claude_calls()), ({}, []))
         self.press(self.np("demo", pid))
         self.press(self.np("demo", pid))
-        self.said("Already sent or cancelled.")
+        self.said("That is already settled.")
         self.said("answer to second")
         self.assertEqual(self.prompts(2), ["first", "second"])
         self.assertEqual(len(self.state()["sessions"]), 1)
@@ -801,13 +1028,13 @@ class ProjectChoiceTests(FeatureCase):
         self.message("never mind")
         pid = self.pid()
         self.press(self.np("gone", pid))
-        self.said("This project no longer exists.")
+        self.said("This project is gone.")
         self.sync()
         self.assertIn(pid, self.state()["waiting"])
         self.press(f"npcancel:{pid}")
-        self.said("not sent")
+        self.said("Not sent")
         self.press(self.np("demo", pid))
-        self.said("Already sent or cancelled.")
+        self.said("That is already settled.")
         self.assertEqual((self.state()["waiting"], self.state()["sessions"]), ({}, {}))
         self.assertEqual(self.claude_calls(), [])
 
@@ -824,7 +1051,7 @@ class ProjectChoiceTests(FeatureCase):
         self.start(old_state(sessions={sid_of(1): session("demo", 1)}, current=sid_of(1), cleanup_since=1))
         self.wait(lambda: not self.state()["sessions"], "cleanup")
         self.message("fresh start")
-        self.said("In which project")
+        self.said("Which project")
         self.assertEqual((self.state()["sessions"], self.claude_calls()), ({}, []))
 
 
@@ -919,6 +1146,103 @@ class CleanupProtectionTests(InProcess, unittest.TestCase):
         log.assert_called_with("unused sessions deleted:", 2)
 
 
+class ReviewFixTests(InProcess, unittest.TestCase):
+    A, B = sid_of(1), sid_of(2)
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        bot.state.update(sessions={self.A: session("demo", 1), self.B: session("demo", 2)}, current=self.B,
+                         jobs=[], moves={}, routes={})
+        self.calls = []
+        for name in ("set_buttons", "remove_message", "replace", "notice"):
+            self.patch(name, lambda *a, _n=name, **_: self.calls.append((_n, *a)) or True)
+
+    def patch(self, name, value):
+        patcher = mock.patch.object(self.bot, name, value)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def job(self, ident, prompt, kind="limit", **extra):
+        return {"id": ident, "sid": self.A, "at": 0, "prompt": prompt, "kind": kind, **extra}
+
+    def test_wrong_chat_takes_a_message_back_from_held_jobs(self):
+        bot = self.bot
+        style = '\n\n<prompt-style name="x">\nbrief\n</prompt-style>'
+        batch = [f"one{style}", f"two{style}", f"three{style}"]
+        bot.state["jobs"] = [self.job("a", bot.CONTINUE, note=5), self.job("b", bot.joined(batch))]
+        self.assertEqual(bot.undo_route(self.A, [{"text": "two"}]), "")
+        self.assertEqual(bot.state["jobs"][1]["prompt"], bot.joined([batch[0], batch[2]]))
+        for kind in ("update", "limit"):
+            bot.state["jobs"] = [self.job("c", "alone", kind, note=9)]
+            self.assertEqual(bot.undo_route(self.A, [{"text": "alone"}]), "")
+            self.assertEqual(bot.state["jobs"], [])
+        self.assertIn(("remove_message", 9), self.calls)
+        bot.state["jobs"] = [self.job("a", bot.CONTINUE)]
+        self.assertIn("already worked", bot.undo_route(self.A, [{"text": "started"}]))
+        self.assertEqual(len(bot.state["jobs"]), 1)
+
+    def test_a_batch_that_runs_again_holds_each_message_once(self):
+        bot = self.bot
+        a, b = ({"message_id": n, "text": "same"} for n in (1, 2))
+        bot.state["moves"] = {"m1": {"msgs": [a]}, "m2": {"msgs": [dict(a), b]}}
+        bot.arrivals[self.A] = [{"prompt": p, "move": m} for p, m in (("x", "m1"), ("y", "m2"))]
+        bot.take_arrivals(self.A, ["x", "y"])
+        self.assertEqual([m["message_id"] for m in bot.state["moves"]["m2"]["msgs"]], [1, 2])
+
+    def test_retry_and_continue_leave_the_other_buttons(self):
+        bot = self.bot
+        self.patch("submit", lambda *a, **k: None)
+        for name, arg in (("retry", "r1"), ("cont", self.A)):
+            used, other = f"{name}:{arg}", [["Details", "dt:d"]]
+            bot.state.update(retry={"r1": {"sid": self.A, "prompt": "p"}}, interrupted={self.A: ["p"]})
+            bot.kept_details["d"] = {"base": [[["Again", used]], *other]}
+            bot.view.source, bot.view.edit = 4, None
+            bot.view.markup = {"inline_keyboard": [[{"text": "Again", "callback_data": used}],
+                                                   [{"text": "Details", "callback_data": "dt:d"}]]}
+            self.calls.clear()
+            bot.action(name, arg)
+            self.assertIn(("set_buttons", 4, [[("Details", "dt:d")]]), self.calls)
+            self.assertEqual(bot.kept_details["d"]["base"], other)
+
+    def test_rename_stays_with_the_chat_of_its_button(self):
+        bot = self.bot
+        shown = []
+        self.patch("show", lambda text, *a, **k: shown.append(text))
+        self.assertIn(f"retitle:{self.A}", [d for row in bot.chat_rows(self.A) for _, d in row])
+        bot.action("retitle", self.A)
+        self.assertEqual(bot.state["input"]["sid"], self.A)
+        self.assertIn('the chat "T1"', shown[-1])
+        bot.action("retitle")
+        self.assertEqual(bot.state["input"]["sid"], self.B)
+
+    def test_offers_are_capped_oldest_first(self):
+        bot = self.bot
+        self.patch("offer_refusal", lambda s: None)
+        self.patch("offer_check", lambda found, project: [("shop", "p")])
+
+        def offer(**extra):
+            return {"sid": self.B, "shown": True, "message_id": None, "items": [{"sid": None}], **extra}
+        offers = {f"u{n}": offer() for n in range(45)}
+        offers.update(sent=offer(sent=True), done=offer(items=[{"sid": "s"}]))
+        bot.state["offers"] = offers
+        bot.offer_projects(self.A, [])
+        self.assertEqual(len(bot.state["offers"]), 40)
+        self.assertFalse({"sent", "done", "u0", "u5"} & set(bot.state["offers"]))
+        self.assertIn("u6", bot.state["offers"])
+
+    def test_asking_again_stores_the_route_before_it_edits(self):
+        bot = self.bot
+        bot.state["routes"] = {"old": {"msgs": [{"text": "x"}], "options": [], "wrong": None, "message_id": 3}}
+        self.patch("send", lambda *a, **k: {"message_id": 8})
+        stored = []
+        self.patch("replace", lambda *a: stored.append(list(bot.state["routes"])))
+        bot.view.edit = None
+        bot.need_action("r:old")
+        self.assertEqual(len(stored[0]), 1)
+        self.assertNotIn("old", stored[0])
+
+
 class UpdateTests(BotCase):
     def test_view_install_skip_and_result(self):
         new = "b" * 40
@@ -942,7 +1266,7 @@ class UpdateTests(BotCase):
         self.status(state="idle", installed=new, installed_version="0.2.0", candidate=new, result="ok")
         self.said("Updated to 0.2.0")
         self.status(state="idle", installed=new, candidate="c" * 40, failed="c" * 40, result="rolled_back")
-        self.said("previous version restored")
+        self.said("The old version is back")
 
     def test_terminal_bot_section(self):
         self.status("termbot", state="idle", installed="a" * 40, candidate="d" * 40)
@@ -1115,8 +1439,8 @@ class ConfigTests(SettingsCase):
         labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
         self.assertIn("📌 Thinking effort: High", labels)
         self.assertIn("Main model: Sonnet", labels)
-        self.message("☰ Menu")
-        self.said("<b>Work mode:</b> 📋 Plan only 📌")
+        self.tap(f"sg:{DEMO}")
+        self.assertIn("Plan only", self.page("demo</b>"))
         # old buttons change the common values, the own ones stay
         self.tap("m:acceptEdits", "st:ask")
         self.said("demo uses its own")
@@ -1128,15 +1452,15 @@ class ConfigTests(SettingsCase):
         self.tap(f"sv:{DEMO}:mode:~")
         self.assertEqual(self.option(self.run_prompt("back"), "--permission-mode"), "acceptEdits")
         self.tap(f"sg:{DEMO}", f"sr:{DEMO}")
-        self.said("Reset 2 settings and 0 command rules")
+        self.said("drops 2 settings and 0 command rules")
         self.tap(f"sry:{DEMO}")
         self.assertEqual(self.state()["config"]["projects"]["demo"]["values"], {})
         self.tap("so:-:model")
         self.said("Main model")
         self.assertNotIn("sv:-:model:default", self.buttons(self.last("Main model")))
         self.tap("sv:-:model:gpt", "sg:gone")
-        self.said("This option no longer exists.")
-        self.said("This project no longer exists.")
+        self.said("This option is gone.")
+        self.said("This project is gone.")
         self.assert_short_buttons()
 
     def cleanup_case(self, common, own):
@@ -1160,7 +1484,7 @@ class ConfigTests(SettingsCase):
         self.message("whenever")
         self.said("Not understood.")
         self.message("sat 9-12")
-        view = self.last("Rules for Claude in projects")
+        view = self.last("Rules for Claude in Git projects")
         self.assertIn("📌 No commit or push during: Sat 09:00-12:00",
                       [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row])
         self.assertEqual(self.state()["config"]["projects"]["demo"]["values"], {"hours": "Sat 09:00-12:00"})
@@ -1281,14 +1605,14 @@ class RuleTests(SettingsCase):
         self.tap(f"rx:{DEMO}:{test}", f"rc:{DEMO}:{remove}")
         own = self.rules("demo")[0]["id"]
         self.tap(f"ra:{DEMO}:{own}:deny", f"ra:{DEMO}:{remove}:allow")
-        self.said("This rule no longer exists.")
+        self.said("This rule is gone.")
         settings = self.settings()
         self.assertEqual(settings["permissions"], {"deny": ["Bash(rm -rf *)"]})
         self.assertIn("--hook", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
         self.tap(f"ru:{DEMO}")
         view = self.last("switched off here")
         labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
-        self.assertEqual(labels[:2], ["📌 ⛔ Bash(rm -rf *)", "🚫 ✅ Bash(npm test *)"])
+        self.assertEqual(labels[:2], ["📌 ⛔ Bash(rm -rf *)", "off · ✅ Bash(npm test *)"])
         self.tap(f"rd:-:{test}")
         self.assertEqual(self.state()["config"]["projects"]["demo"]["off"], [])
         self.assert_short_buttons()
@@ -1313,6 +1637,31 @@ class RequestCase(SettingsCase):
     def answer(self, view, label, icon="🔐"):
         self.press(self.button(view, label), text=f"{icon} x", message_id=view.get("message_id_sent") or view["message_id"])
 
+    def ident(self, view):
+        return view.get("message_id_sent") or view["message_id"]
+
+    def buttons_of(self, view):
+        """The callback data below this message as it is now."""
+        with self.tg.cond:
+            return [b["callback_data"] for row in self.tg.chat[self.ident(view)]["buttons"] for b in row]
+
+    def more(self, view):
+        """Tap "More" below a request; the message as it is then."""
+        self.answer(view, "More \u2026")
+        ident = self.ident(view)
+        return self.wait(lambda: next((p for p in self.tg.of("editMessageText")
+                                       if p["message_id"] == ident and any(
+                                           d.endswith(":b") for d in self.buttons(p))), None), "more")
+
+    def gone(self, view):
+        return self.wait(lambda: self.tg.chat[self.ident(view)]["deleted"], "request removed")
+
+    def toasts(self):
+        return [p.get("text") for p in self.tg.of("answerCallbackQuery") if p.get("text")]
+
+    def toasted(self, text):
+        return self.wait(lambda: text in self.toasts(), f"toast {text!r}, got {self.toasts()}")
+
     def replies(self, count=1):
         path = self.tmp / "replies.log"
 
@@ -1335,38 +1684,45 @@ class RequestCase(SettingsCase):
 class ApprovalTests(RequestCase):
     def test_allow_once_and_double_tap(self):
         self.start(old_state())
-        view = self.ask_for("askperm", "wants to use Bash")
-        for part in ("Make a folder", "<pre>mkdir abc &amp;&amp; touch x", "Bash(mkdir abc *)\nBash(touch x)", "denied at"):
+        view = self.ask_for("askperm", "Run this command?")
+        for part in ("Make a folder", "<pre>mkdir abc &amp;&amp; touch x", " \u00b7 until "):
             self.assertIn(part, view["text"])
-        self.said("🔐 Waiting for your answer")
+        self.assertNotIn("Bash(", view["text"])    # "Always" and what it allows only after "More"
+        self.assertEqual([b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row],
+                         ["\u2705 Allow", "\u274c Deny", "More \u2026"])
+        self.assertEqual(self.tg.chat[self.ident(view)]["styles"], ["success", None, None])
+        self.assertFalse(self.tg.chat[self.ident(view)]["silent"])
+        self.said("Waiting for your answer")
         self.message("another")
-        self.said("waiting for your answer above")
+        self.said("First answer the question above")
         self.message("yes please, allow it")    # text is never an approval
         self.sync()
-        self.press(self.button(view, "✅ Allow once"), sender=999, text="🔐 x")
+        self.press(self.button(view, "✅ Allow"), sender=999, text="🔐 x")
         self.sync()
         self.assertFalse((self.tmp / "replies.log").exists())
-        self.answer(view, "✅ Allow once")
-        self.answer(view, "✅ Allow once")
+        self.answer(view, "✅ Allow")
+        self.answer(view, "✅ Allow")
         self.answer(view, "❌ Deny")
         self.said("answer to askperm")
         self.said("answer to 2 messages")    # both queued ones together
         self.assertEqual([r["response"] for r in self.replies()],
                          [{"behavior": "allow", "updatedInput": {"command": "mkdir abc && touch x",
                                                                 "description": "Make a folder"}}])
-        self.assertEqual(self.closed("Allowed once: <code>mkdir abc")["reply_markup"], {"inline_keyboard": []})
-        self.assertNotIn("No longer open.", self.tg.texts())
+        self.gone(view)
+        self.toasted("Allowed")
+        self.assertNotIn("That is already settled.", self.tg.texts() + self.toasts())
         self.assertEqual(self.state()["config"]["projects"].get("demo", {}).get("rules", []), [])
         self.assert_short_buttons()
 
     def test_deny_and_deny_with_a_reason(self):
         self.start(old_state())
-        self.answer(self.ask_for("askperm", "wants to use"), "❌ Deny")
+        self.answer(self.ask_for("askperm", "Run this command?"), "❌ Deny")
         self.said("answer to askperm")
         self.assertEqual(self.reply()["behavior"], "deny")
         self.idle()
         view = self.ask_for("askrule", "rm -rf build")
-        self.assertNotIn("✅ Always in this project", json.dumps(view, ensure_ascii=False))
+        view = self.more(view)
+        self.assertNotIn("Always", json.dumps(view, ensure_ascii=False))
         self.answer(view, "✏️ Deny and say why")
         self.said("Send the reason.")
         self.message("keep that folder")
@@ -1376,7 +1732,23 @@ class ApprovalTests(RequestCase):
 
     def test_always_stores_the_shown_rules(self):
         self.start(old_state())
-        self.answer(self.ask_for("askperm", "wants to use"), "✅ Always in this project")
+        view = self.ask_for("askperm", "Run this command?")
+        rid = self.buttons(view)[0].split(":")[1]
+        self.press(f"rq:{rid}:a", text="x", message_id=self.ident(view))    # nothing was shown yet
+        self.sync()
+        self.assertFalse((self.tmp / "replies.log").exists())
+        first, view = view, self.more(view)
+        self.assertIn("Always allows in demo:\n<pre>Bash(mkdir abc *)\nBash(touch x)</pre>", view["text"])
+        self.answer(view, "\u2b05\ufe0f Back")
+        self.wait(lambda: f"rq:{rid}:m" in self.buttons_of(view), "back")
+        self.assertNotIn("Bash(", self.tg.chat[self.ident(view)]["text"])
+        self.press(f"rq:{rid}:a", text="x", message_id=self.ident(view))    # closed again, so not offered
+        self.sync()
+        self.assertFalse((self.tmp / "replies.log").exists())
+        self.tg.calls.clear()
+        self.answer(first, "More \u2026")
+        self.wait(lambda: f"rq:{rid}:a" in self.buttons_of(view), "more again")
+        self.press(f"rq:{rid}:a", text="x", message_id=self.ident(view))
         self.said("answer to askperm")
         self.assertEqual(self.reply()["updatedPermissions"], [{
             "type": "addRules", "behavior": "allow", "destination": "session",
@@ -1405,7 +1777,7 @@ class ApprovalTests(RequestCase):
         self.tap(f"sv:{DEMO}:approvals:deny")
         self.run_prompt("askperm")
         self.assertIn("Approvals are switched off", self.reply()["message"])
-        self.assertNotIn("wants to use", " ".join(self.tg.texts("sendMessage")))
+        self.assertNotIn("Run this command?", " ".join(self.tg.texts("sendMessage")))
 
     def test_two_at_once_are_answered_in_turn(self):
         self.start(old_state())
@@ -1414,29 +1786,29 @@ class ApprovalTests(RequestCase):
         self.assertIn("first one", first["text"])
         self.answer(first, "❌ Deny")
         second = self.shown("second one")
-        self.assertIn("(subagent)", second["text"])
+        self.assertIn("(a helper asks)", second["text"])
         time.sleep(0.2)
-        self.answer(second, "✅ Allow once")
+        self.answer(second, "✅ Allow")
         self.said("answer to asktwice")
         self.assertEqual([(r["request_id"], r["response"]["behavior"]) for r in self.replies(2)],
                          [("r1", "deny"), ("r2", "allow")])
 
     def test_stop_closes_the_request(self):
         self.start(old_state())
-        view = self.ask_for("askperm", "wants to use")
+        view = self.ask_for("askperm", "Run this command?")
         self.message("/stop")
         self.said("Stopped.")
-        self.closed("Closed, the task was stopped.")
-        self.answer(view, "✅ Allow once")
+        self.gone(view)
+        self.answer(view, "✅ Allow")
         self.sync()
-        self.assertNotIn("No longer open.", self.tg.texts())
+        self.assertNotIn("That is already settled.", self.tg.texts() + self.toasts())
 
     def test_old_button_after_a_restart(self):
         self.start(old_state())
-        view = self.ask_for("askperm", "wants to use")
+        view = self.ask_for("askperm", "Run this command?")
         self.restart()
-        self.answer(view, "✅ Allow once")
-        self.said("No longer open.")
+        self.answer(view, "✅ Allow")
+        self.toasted("That is already settled.")
         self.assertFalse((self.tmp / "replies.log").exists())
 
     def test_unknown_and_cancelled_requests(self):
@@ -1445,10 +1817,32 @@ class ApprovalTests(RequestCase):
         self.said("answer to oddrequest")
         self.assertEqual(self.replies()[0]["subtype"], "error")
         self.idle()
-        self.ask_for("cancelled", "never mind")
+        view = self.ask_for("cancelled", "never mind")
         (self.tmp / "cancel").touch()
-        self.closed("No longer needed.")
+        self.gone(view)
         self.said("answer to cancelled")
+
+
+class MoreFailsTests(RequestCase):
+    def test_a_failed_edit_keeps_the_old_view_and_never_offers_always(self):
+        self.start(old_state())
+        view = self.ask_for("askperm", "Run this command?")
+        before = self.buttons_of(view)
+        more = next(d for d in before if d.endswith(":m"))
+        self.tg.reject_edit = "Always allows"
+        self.press(more, message_id=self.ident(view))
+        self.wait(lambda: any(m == "editMessageText" for m, _ in self.tg.refused), "edit refused")
+        self.sync()
+        self.assertEqual(self.buttons_of(view), before)
+        self.press(more[:-1] + "a", message_id=self.ident(view))
+        self.sync()
+        time.sleep(0.2)
+        self.assertFalse((self.tmp / "replies.log").exists())
+        self.assertFalse(self.tg.chat[self.ident(view)]["deleted"])
+        self.answer(view, next(b["text"] for b in view["reply_markup"]["inline_keyboard"][0]
+                               if b["callback_data"].endswith(":y")))
+        self.assertEqual(self.reply()["behavior"], "allow")
+        self.assertNotIn("updatedPermissions", self.reply())
 
 
 class TimeoutTests(RequestCase):
@@ -1456,34 +1850,35 @@ class TimeoutTests(RequestCase):
 
     def test_no_answer_is_a_denial(self):
         self.start(old_state())
-        view = self.ask_for("askperm", "wants to use")
+        view = self.ask_for("askperm", "Run this command?")
         self.said("answer to askperm")
         self.assertIn("No answer in time", self.reply()["message"])
-        self.closed("No answer in time, denied.")
-        self.answer(view, "✅ Allow once")
+        self.closed("No answer in time, so it was not allowed.")
+        self.said("\U0001f6ab Not allowed: Bash")    # visible in the answer, without a tap
+        self.answer(view, "✅ Allow")
         self.sync()
         self.assertEqual(len(self.replies()), 1)
 
     def test_reason_after_the_request_has_closed(self):
         self.start(old_state())
-        self.answer(self.ask_for("askperm", "wants to use"), "✏️ Deny and say why")
+        self.answer(self.more(self.ask_for("askperm", "Run this command?")), "✏️ Deny and say why")
         self.said("answer to askperm")
         self.idle()
         self.message("too late")
-        self.said("no longer open, your text goes to Claude")
+        self.said("already settled. Your text goes to Claude")
         self.said("answer to too late")
 
 
 class QuestionTests(RequestCase):
     def test_three_in_turn(self):
         self.start(old_state())
-        view = self.ask_for("askmany", "(1/3) · One")
+        view = self.ask_for("askmany", "(1/3)")
         self.assertIn("• A: about A", view["text"])
         self.answer(view, "B", "❓")
         second = self.shown("(2/3)")
         self.answer(view, "A", "❓")    # a second tap on the old question
         self.answer(second, "Done", "❓")
-        self.said("Choose something")
+        self.toasted("Choose something, or tap Skip.")
         self.answer(second, "E", "❓")
         self.answer(second, "C", "❓")
         markup = self.wait(lambda: len(self.tg.of("editMessageReplyMarkup")) == 2
@@ -1511,7 +1906,7 @@ class QuestionTests(RequestCase):
         self.wait(lambda: len([p for p in self.tg.of("sendMessage") if "Which colour?" in p["text"]]) == 2, "second")
         time.sleep(0.2)
         self.message("/x")    # commands are queued, never an answer
-        self.said("waiting for your answer above")
+        self.said("First answer the question above")
         self.message("yellow")
         self.said("answer to askone again")
         self.assertNotIn("yellow", [m["text"] for _, m in self.tg.visible("user")])
@@ -1541,14 +1936,14 @@ class QuestionTests(RequestCase):
 
 class PlanTests(RequestCase):
     def plan(self, label):
-        view = self.ask_for("askplan", "has a plan")
+        view = self.ask_for("askplan", "Claude has a plan")
         self.assertIn("Do the thing.", view["text"])
         self.answer(view, label, "📋")
 
     def test_approve(self):
         self.start(old_state())
-        for label, mode in (("✅ Approve, continue in Auto", "auto"),
-                            ("✏️ Approve, ask before commands", "acceptEdits")):
+        for label, mode in (("✅ Approve", "auto"),
+                            ("✅ Approve, ask before commands", "acceptEdits")):
             (self.tmp / "replies.log").unlink(missing_ok=True)
             self.plan(label)
             self.assertEqual(self.reply()["updatedPermissions"],
@@ -1574,6 +1969,140 @@ class PlanTests(RequestCase):
         self.assertEqual(self.reply()["behavior"], "deny")
 
 
+def colours(markup):
+    return [b.get("style") for row in markup["inline_keyboard"] for b in row]
+
+
+class BaseStyleTests(InProcess, unittest.TestCase):
+    def test_colours_by_callback(self):
+        for data, style in (("rq:ab:y", "success"), ("rq:ab:n", None), ("rq:ab:e", None), ("tk:c1:c", "success"),
+                            ("tk:c1:r", "primary"), ("su:i1:y", "success"), ("su:i1:n", None),
+                            ("pj:o1:s:0", "success"), ("pj:o1:r:0", None), ("ap:c:ab", "success"),
+                            ("ap:p", None), ("retry:ab", "primary"), ("stop:x", "danger"), ("rmky:a:b", "danger"),
+                            ("cont:x", "success"), ("use:x", None), ("rq", None), ("ap", None)):
+            self.assertEqual(self.bot.button_style(data), style, data)
+
+    def test_one_main_colour_per_message(self):
+        found = self.bot.keyboard([[("a", "use:x"), ("b", "cont:x")], [("c", "retry:x"), ("d", "stop:x")],
+                                   [("e", "rq:r:y"), ("f", "delyes:x")]])
+        self.assertEqual(colours(found), [None, "success", None, "danger", None, "danger"])
+
+    def test_the_footer_is_italic_and_escaped(self):
+        bot = self.bot
+        sid = bot.new_session("a<b")
+        bot.state["sessions"][sid]["title"] = "x & *y* `z`"
+        line = bot.footer(sid, "2 min")
+        self.assertTrue(line.startswith(bot.QUIET))
+        self.assertEqual(bot.to_html("text\n\n" + line),
+                         "text\n\n<i>a&lt;b \u00b7 x &amp; y 'z' \u00b7 2 min</i>")
+        self.assertEqual(bot.footer("gone"), bot.QUIET + "deleted chat")
+        self.assertNotIn(bot.QUIET, bot.tidy(line) + bot.bare(line) + bot.plain_line(line))
+        self.assertTrue(all(x.startswith(bot.QUIET) for x in bot.pieces(bot.QUIET + "word " * 100, 100)))
+
+
+class BaseTests(FeatureCase):
+    """Sound, colours and which messages are menus."""
+
+    def styles_of(self, part):
+        return [m["styles"] for _, m in self.tg.visible("bot") if part in m["text"]]
+
+    def interrupted(self):
+        """A start that sends a message with a coloured button."""
+        return old_state(whatsnew=VERSION, running={SID: "work"})
+
+    def test_a_refused_colour_is_repeated_once_and_remembered(self):
+        self.tg.no_style = True
+        self.start(self.interrupted())
+        self.said("A restart interrupted this chat")
+        self.wait(lambda: self.state()["nostyle"] == VERSION, "remembered")
+        self.assertEqual(self.styles_of("restart interrupted"), [[None]])
+        self.assertEqual(len(self.tg.refused), 1)
+        self.restart()
+        self.press("cont:" + SID, message_id=1)
+        self.said("answer to")
+        self.assertEqual(len(self.tg.refused), 1)
+
+    def test_an_accepted_colour_is_sent(self):
+        self.start(self.interrupted())
+        self.said("A restart interrupted this chat")
+        self.assertEqual(self.styles_of("restart interrupted"), [["success"]])
+        self.assertEqual(self.state()["nostyle"], "")
+
+    def test_silent_by_default_and_the_answer_rings(self):
+        self.start(old_state(whatsnew=VERSION))
+        self.message("hello")
+        self.said("answer to hello")
+        self.message("/status")
+        self.said("Menu</b>")
+        self.sync()
+        rings = [m["text"] for _, m in self.tg.visible("bot") if not m["silent"]]
+        self.assertEqual(len(rings), 1, rings)
+        self.assertIn("answer to hello", rings[0])
+        progress = [p for p in self.tg.of("sendMessage") if "\u23f3" in p["text"]]
+        self.assertTrue(progress)
+        self.assertTrue(all(p["disable_notification"] for p in progress))
+
+    def test_an_outbox_entry_keeps_its_silence(self):
+        self.start(old_state(whatsnew=VERSION))
+        (self.tmp / "state" / "outbox.json").write_text(json.dumps(
+            [["quiet one", {"disable_notification": True}], ["loud one", {}]]))
+        self.said("loud one")
+        self.wait(lambda: len(self.tg.visible("bot")) >= 2, "both")
+        found = {m["text"]: m["silent"] for _, m in self.tg.visible("bot")}
+        self.assertEqual((found["quiet one"], found["loud one"]), (True, False))
+
+    def test_an_answer_is_never_overwritten_by_a_menu_button(self):
+        self.start(old_state(whatsnew=VERSION))
+        self.message("hello")
+        self.said("answer to hello")
+        answer = next(i for i, m in self.tg.visible("bot") if "answer to hello" in m["text"])
+        self.press("sessions", text="answer to hello", message_id=answer)
+        self.wait(lambda: self.state().get("menu"), "a new menu")
+        self.assertNotEqual(self.state()["menu"], answer)
+        self.assertIn(self.state()["menu"], self.state()["pages"])
+        self.assertIn("answer to hello", dict(self.tg.visible("bot"))[answer]["text"])
+        self.assertNotIn(answer, [p["message_id"] for p in self.tg.of("editMessageText")])
+
+
+class BaseApiTests(InProcess, unittest.TestCase):
+    """The fallback for colours, call by call."""
+
+    def calls(self, *answers):
+        bot, found, todo = self.bot, [], list(answers)
+
+        def api_call(method, _timeout, _attempts, params):
+            found.append(colours(params["reply_markup"]))
+            answer = todo.pop(0)
+            if answer:
+                raise bot.TelegramError(f"{method}: 400 {answer}", code=400)
+            return True
+        bot.api_call = api_call
+        bot.state["nostyle"] = ""
+        return found
+
+    def send(self, method="sendMessage"):
+        return self.bot.api(method, reply_markup=self.bot.keyboard([[("go", "cont:x")]]))
+
+    def test_edits_fall_back_too(self):
+        for method in ("editMessageText", "editMessageReplyMarkup"):
+            found = self.calls("BUTTON_STYLE_INVALID", None, None)
+            self.send(method)
+            self.send(method)
+            self.assertEqual(found, [["success"], [None], [None]])
+            self.assertEqual(self.bot.state["nostyle"], self.bot.__version__)
+
+    def test_an_unrelated_refusal_raises_the_first_error(self):
+        found = self.calls("first", "second")
+        with self.assertRaisesRegex(self.bot.TelegramError, "first"):
+            self.send()
+        self.assertEqual(len(found), 2)
+        self.assertEqual(self.bot.state["nostyle"], "")
+        found = self.calls("Bad Request: message is not modified")
+        with self.assertRaises(self.bot.TelegramError):
+            self.send()
+        self.assertEqual(len(found), 1)
+
+
 class BackgroundTests(RequestCase):
     def test_answers_arrive_one_by_one(self):
         self.start(old_state())
@@ -1583,7 +2112,7 @@ class BackgroundTests(RequestCase):
         (self.tmp / "task-done").touch()
         self.said("background finished")
         self.idle()
-        answers = [t for t in self.tg.texts("sendMessage") if t.startswith("✅")]
+        answers = [t for t in self.tg.texts("sendMessage") if "\n\n<i>demo \u00b7 " in t]
         self.assertEqual(len(answers), 2, answers)
         self.assertNotIn("Done.", answers[1])
 
@@ -1592,7 +2121,7 @@ class BackgroundTests(RequestCase):
         self.message("endless")
         self.said("Still running")
         self.message("next")
-        self.said("Background tasks were ended: sleep forever")
+        self.said("Background work was ended: sleep forever")
         self.said("answer to next")
 
 
@@ -1602,7 +2131,7 @@ class BackgroundLimitTests(RequestCase):
     def test_silent_background_work_is_ended(self):
         self.start(old_state())
         self.message("endless")
-        self.said("Background tasks were ended")
+        self.said("Background work was ended")
         self.idle()
 
 
@@ -1615,7 +2144,7 @@ class TaskTimeTests(RequestCase):
         self.message("slow")
         self.wait(self.claude_calls, "claude")
         self.message("next")
-        self.said("Stopped after 30 min (longest task time).")
+        self.said("Stopped after 30 min, your longest task time.")
         self.said("answer to next")
         stop = [p for p in self.tg.of("sendMessage") if "longest task time" in p["text"]][0]
         data = stop["reply_markup"]["inline_keyboard"][0][0]
@@ -1626,9 +2155,9 @@ class TaskTimeTests(RequestCase):
     def test_waiting_for_the_user_does_not_count(self):
         self.start(old_state())
         self.tap(f"sv:{DEMO}:tasktime:30m")
-        view = self.ask_for("askperm", "wants to use")
+        view = self.ask_for("askperm", "Run this command?")
         time.sleep(2)
-        self.answer(view, "✅ Allow once")
+        self.answer(view, "✅ Allow")
         self.said("answer to askperm")
         self.assertNotIn("longest task time", " ".join(self.tg.texts()))
 
@@ -1696,7 +2225,7 @@ class ProjectTests(ProjectCase):
         self.tap("projects")
         self.assertIn("newproj", self.buttons(self.last("Tap a project")))
         self.tap("newproj")
-        self.assertEqual(self.buttons(self.last("New project</b>")), ["nk:local", "nk:git", "nk:clone", "projects"])
+        self.assertEqual(self.buttons(self.last("New project</b>")), ["nk:local", "nk:git", "nk:clone", "bk:projects"])
         self.tap("nk:local")
         for count, bad in enumerate(("../x", ".x", "-x", "a/b", "x" * 65, "demo"), 2):
             self.message(bad)
@@ -1723,13 +2252,13 @@ class ProjectTests(ProjectCase):
         self.start(old_state(sessions={}, current=None, project=None,
                              config={"projects": {"delta": {"values": {"mode": "plan"}}}}))
         self.message("keep me")
-        self.carrier("In which project")
-        self.assertIn("➕ New project", sum(self.keys(), []))
+        self.said("Which project")
+        self.assertIn("newproj", self.buttons(self.last("Which project")))
         self.tap("newproj", "nk:local")
         self.message("delta")
-        self.carrier("Created.")
+        self.page("Created.")
         self.assertNotIn("delta", self.state()["config"]["projects"])
-        self.message("📨 Send the waiting message here")
+        self.tap_menu("Send the waiting message here")
         self.said("answer to keep me")
 
     def test_clone_asks_for_the_url(self):
@@ -1755,6 +2284,8 @@ class GitPageTests(ProjectCase):
         self.assertEqual(self.buttons(self.last("<b>Branch:</b> main"))[:1], [f"gr:{DEMO}"])
         (self.demo / "a.txt").write_text("a")
         (self.demo / ".env").write_text("x")
+        self.tap(f"gg:{DEMO}")
+        self.assertIn("?? a.txt", self.last("2 changed files")["text"])
         self.tap(f"gc:{DEMO}")
         view = self.last("Commit all in demo")["text"]
         self.assertIn("?? a.txt", view)
@@ -1793,6 +2324,7 @@ class GitPageTests(ProjectCase):
         self.assertFalse({"add", "commit", "push"} & {c[0] for c in self.calls()})
 
     def test_commit_push_pull_with_remote(self):
+        self.unchecked = {3}    # a failed Git job rings, also when it comes as a new menu message
         box = self.use_stub()
         (self.demo / ".git").mkdir()
         self.start(old_state())
@@ -1834,7 +2366,7 @@ class WorkTests(SettingsCase):
         self.assertTrue(first.startswith("one\n\n<work-rules>\n"), first)
         for part in ("subagents (Agent tool)", "model sonnet, effort low", "model opus, effort high",
                      "first let a planner", "At most 2 subagents", "start no subagents", "no tables",
-                     "report failures honestly"):
+                     "report failures honestly", "Asking? One short sentence, no preamble"):
             self.assertIn(part, first)
         self.assertNotIn("README", first)
         self.assertLess(len(ROADMAP_BLOCK.sub("", first).split()), 160)
@@ -1898,7 +2430,7 @@ class WorkTests(SettingsCase):
         labels = [b["text"] for row in view["reply_markup"]["inline_keyboard"] for b in row]
         self.assertEqual(labels[0], "✅ 💸 Sparing")
         self.tap(f"wp:{DEMO}:2")
-        self.said("Subagent model: Opus")
+        self.said("Helper model: Opus")
         self.assertEqual(self.state()["config"]["projects"], {})
         self.tap(f"wy:{DEMO}:2")
         values = self.state()["config"]["projects"]["demo"]["values"]
@@ -2031,8 +2563,8 @@ class IgnoreTests(ProjectCase):
         page = self.view(f"gi:{DEMO}", "Now in the file (3 rules)")
         self.assertIn("<pre>!.github/\n*.log\n__pycache__/</pre>", page["text"])
         self.assertIn("File: demo/.gitignore", page["text"])
-        self.assertEqual(self.labels(page), ["💡 Add recommended (9 lines)", "◐ Python 1/10 · 💡 recommended",
-                                             "More templates", "⬅️ Git"])
+        self.assertEqual(self.labels(page), ["💡 Add recommended (9 lines)", "◐ Python 1/10 · recommended",
+                                             "More templates", "⬅️ Back"])
         preview = self.view(f"ip:{DEMO}", "nothing is removed")
         self.assertIn(f"iy:{DEMO}", self.buttons(preview))
         self.assertEqual(self.ignore(), before)
@@ -2067,7 +2599,7 @@ class IgnoreTests(ProjectCase):
         self.assertIn("<pre>__pycache__/\nvenv/\n# Python\n*.py[cod]</pre>", preview["text"])
         yes = next(d for d in self.buttons(preview) if d.startswith("iry:"))
         path.write_text(path.read_text() + "later\n")
-        changed = self.view(yes, "The file changed meanwhile")
+        changed = self.view(yes, "the file changed meanwhile")
         self.assertIn("venv/", path.read_text())
         self.view(next(d for d in self.buttons(changed) if d.startswith("iry:")), "✅ Removed 3 lines (Python)")
         self.assertEqual(path.read_text(), "dist/\n# Python\nmine\nbuild/\n\n\nvenv/\nlater\n")
@@ -2162,7 +2694,7 @@ class TipTests(ProjectCase):
         (self.demo / "package.json").write_text("{}")
         self.start(old_state())
         self.tap(f"p:{DEMO}")
-        self.assertIn(f"tp:{DEMO}", self.buttons(self.last("Tap a session")))
+        self.assertIn(f"tp:{DEMO}", self.buttons(self.last("Tap a chat")))
         self.tap(f"tp:{DEMO}")
         view = self.buttons(self.last("· tips"))
         self.assertEqual([d for d in view if d.startswith("ta:")],
@@ -2222,8 +2754,10 @@ class SessionViewTests(RequestCase):
         self.press(f"use:{sid}")
         return self.last("💬 <b>demo")
 
-    SESSION = [["📜 History", "✏️ Rename"], ["🗑 Delete", "➕ New here", "⛔ Stop"],
-               ["⬅️ Sessions", "🗺 Roadmap", "🏠 Main menu"]]
+    CHAT = [["📜 History"], ["✏️ Rename"], ["📁 Project"], ["🗑 Delete"], ["⬅️ Back"]]
+
+    def buttons_of(self, view):
+        return [[b["text"] for b in row] for row in view["reply_markup"]["inline_keyboard"]]
 
     def test_idle_empty_limit_and_interrupted(self):
         other, held = sid_of(1), sid_of(2)
@@ -2233,16 +2767,16 @@ class SessionViewTests(RequestCase):
                                     "kind": "limit"}],
                              interrupted={other: ["go"]}))
         view = self.open()
-        self.assertIn("💤 Idle, last used", view["text"])
+        self.assertIn("💤 Nothing running. Last used", view["text"])
         self.assertIn("No messages yet. Write what Claude should do.", view["text"])
-        self.assertEqual(self.keys(), self.SESSION)
+        self.assertEqual(self.buttons_of(view), self.CHAT)
         view = self.open(held)
-        self.assertIn("⏸ Continues at ", view["text"])
-        self.assertIn("(usage limit)\n📨 1 queued", view["text"])
+        self.assertIn("⏸ Goes on ", view["text"])
+        self.assertIn("(usage limit)\n📨 1 waiting", view["text"])
         view = self.open(other)
         self.assertIn("⚠️ Interrupted", view["text"])
-        self.assertIn(["▶️ Continue"], self.keys())
-        self.assertIn([f"cont:{other}"], self.data())
+        self.assertIn(["▶️ Continue"], self.buttons_of(view))
+        self.assertIn(f"cont:{other}", self.buttons(view))
 
     def test_big_transcript_is_read_at_its_end_and_cut(self):
         self.transcript(SID, ("user", "u" * 400), ("assistant", "```\n" + "a" * 2000), junk=2_100_000)
@@ -2250,7 +2784,7 @@ class SessionViewTests(RequestCase):
         text = self.open()["text"]
         self.assertIn("<b>👤 You</b>\n<blockquote>" + "u" * 299 + "…</blockquote>", text)
         self.assertIn("<b>🤖 Claude</b>\n<blockquote expandable>'''\n" + "a" * 100, text)
-        self.assertTrue(text.rstrip().endswith("'''</blockquote>"), text[-50:])
+        self.assertIn("'''</blockquote>\n<i>demo \u00b7 ", text)
         self.assertNotIn("ancient", text)
         self.assertLess(len(text), 1900)
         self.tap(f"hist:{SID}")
@@ -2264,33 +2798,33 @@ class SessionViewTests(RequestCase):
         self.message("next")
         view = self.open()
         self.assertIn("⏳ Working for", view["text"])
-        self.assertIn("📨 1 queued", view["text"])
+        self.assertIn("📨 1 waiting", view["text"])
         self.assertIn("<b>🤖 Claude (earlier)</b>\n<blockquote>old answer</blockquote>\n"
                       "<b>👤 You</b>\n<blockquote>slow now</blockquote>", view["text"])
-        self.assertEqual(self.keys(), self.SESSION)
-        self.wait(lambda: any("⏳ <b>demo" in p["text"] for p in self.tg.of("sendMessage")), "moved progress")
+        self.assertEqual(self.buttons_of(view), [["⛔ Stop"]] + self.CHAT)
+        self.wait(lambda: any("⏳ <b>" in p["text"] for p in self.tg.of("sendMessage")), "moved progress")
         self.tg.calls.clear()
         self.press("sessions")
-        listing = self.last("Sessions of all projects")
+        listing = self.last("💬 <b>Chats</b>")
         self.assertIn("⏳ working", listing["text"])
         labels = [b["text"] for row in listing["reply_markup"]["inline_keyboard"] for b in row]
-        self.assertTrue(any(t.startswith("✅⏳ ") for t in labels), labels)
+        self.assertTrue(any(t.startswith("⏳ ") for t in labels), labels)
 
     def test_waiting_shows_the_request_again_and_it_is_answered_once(self):
         self.start(old_state())
-        first = self.ask_for("askperm", "wants to use")
+        first = self.ask_for("askperm", "Run this command?")
         old = first["message_id_sent"]
         view = self.open(self.state()["current"])
         self.assertIn("❓ Waiting for your answer", view["text"])
-        again = self.wait(lambda: next((p for p in self.tg.of("sendMessage") if "wants to use" in p["text"]),
+        again = self.wait(lambda: next((p for p in self.tg.of("sendMessage") if "Run this command?" in p["text"]),
                                        None), "shown again")
         self.wait(lambda: self.tg.chat[old]["deleted"], "old one gone")
         self.assertEqual(self.buttons(again), self.buttons(first))
         self.press("sessions")
         labels = [b["text"] for row in self.last("needs your answer")["reply_markup"]["inline_keyboard"]
                   for b in row]
-        self.assertTrue(any(t.startswith("✅❓ ") for t in labels), labels)
-        self.answer(again, "✅ Allow once")
+        self.assertTrue(any(t.startswith("❓ ") for t in labels), labels)
+        self.answer(again, "✅ Allow")
         self.answer(first, "❌ Deny")
         self.assertEqual(self.reply()["behavior"], "allow")
         self.idle()
@@ -2339,9 +2873,9 @@ class SettingsPageTests(SettingsCase):
         self.start(old_state())
         self.tap("settings")
         text = self.last("Settings</b>")["text"]
-        for line in ("Model &amp; style:</b> Opus, medium, Auto", "Subagents:</b> Sonnet low, planner Opus high",
+        for line in ("Model &amp; style:</b> Opus, medium, Auto", "Helpers:</b> Sonnet low, planner Opus high",
                      "Working habits:</b> short answers, checks work", "Git:</b> commit and push: when I ask",
-                     "Permissions:</b> asks me, 0 rules", "sessions:</b> auto-delete on"):
+                     "Permissions:</b> asks me, 0 rules", "Chats:</b> delete unused: on"):
             self.assertIn(line, text)
         self.tap(f"sg:{DEMO}")
         self.said("Nothing, this project uses the common settings.")
@@ -2381,6 +2915,64 @@ class LayoutTests(ProjectCase):
         self.assert_short_buttons()
 
 
+class ListPageTests(FeatureCase):
+    def many(self):
+        names = [f"p{n:02d}" for n in range(19)]
+        for name in names:
+            (self.tmp / "home/projects" / name).mkdir()
+        sessions = {sid_of(n): session("demo", time.time() - n) for n in range(1, 21)}
+        jobs = [{"id": f"j{n:02d}", "sid": sid_of(1), "at": time.time() + 3600 + n, "prompt": f"job {n}",
+                 "kind": "user"} for n in range(12)]
+        waiting = {f"w{n}": [{"text": "kept", "date": int(time.time())}] for n in range(10)}
+        ideas = {f"s{n}": {"project": "demo", "title": f"idea {n}", "text": "x", "status": "open",
+                           "at": time.time(), "sid": None, "source": None} for n in range(4)}
+        self.start(old_state(sessions=sessions, current=sid_of(1), jobs=jobs, waiting=waiting,
+                             suggestions=ideas, whatsnew=VERSION))
+        self.message("/menu")
+        self.page("Menu</b>")
+
+    def show(self, data, part):
+        self.press(data, message_id=self.state()["nav"]["id"])
+        self.sync()
+        self.page(part)
+        return [d for row in self.data() for d in row]
+
+    def test_ten_buttons_besides_paging(self):
+        self.many()
+        paging = re.compile(r"(sess|projs|pp:\w+|tasks|jobs|needs):\d+$")
+        for data, part in (("menu", "Menu</b>"), ("sessions", "Chats</b>"), ("projects", "Projects</b>"),
+                           ("projs:1", "(2/4)"), (f"p:{DEMO}", "20 chats"), (f"pp:{DEMO}:1", "(2/4)"),
+                           ("lv:tasks", "No tasks yet"), ("jobs", "Later</b>"), ("needs", "Needs you</b>"),
+                           ("needs:1", "(2/3)"), ("settings", "Settings</b>"), (f"sg:{DEMO}", "common settings"),
+                           ("sg:-:claude", "Model"), (f"sg:{DEMO}:git", "Git"), ("newproj", "New project</b>")):
+            buttons = self.show(data, part)
+            self.assertLessEqual(len([d for d in buttons if not paging.match(d)]), 10, (data, buttons))
+            self.assertTrue(data == "lv:tasks" or buttons[-1].startswith("bk:"), (data, buttons))
+        self.assertIn(f"sg:{DEMO}", self.show(f"p:{DEMO}", "20 chats"))
+
+    def test_a_job_removed_on_the_second_page(self):
+        self.many()
+        self.assertIn("jobs:1", self.show("jobs", "(1/2)"))
+        self.assertIn("jobdel:j07", self.show("jobs:1", "(2/2)"))
+        self.show("jobdel:j07", "Removed.")
+        self.page("(2/2)")
+        self.assertEqual([d for row in self.data() for d in row if d.startswith("jobdel:")],
+                         [f"jobdel:j{n:02d}" for n in (6, 8, 9, 10, 11)])
+        self.assertNotIn("j07", [j["id"] for j in self.state()["jobs"]])
+
+    def test_every_level_button_of_earlier_versions(self):
+        self.start(old_state(whatsnew=VERSION))
+        self.message("/menu")
+        self.page("Menu</b>")
+        for data, part in (("lv:main", "Menu</b>"), ("lv:more", "Menu</b>"), ("lv:sessions", "Chats</b>"),
+                           ("lv:projects", "Projects</b>"), ("lv:settings", "Settings</b>"),
+                           ("lv:tasks", "No tasks yet"), (f"lv:project:{DEMO}", "📁 <b>demo"),
+                           (f"lv:psettings:{DEMO}", "common settings"), (f"lv:session:{SID}", "💬 <b>demo"),
+                           ("lv:pick:gone", "Menu</b>"), ("status", "Menu</b>"), ("lv:project:gone", "Projects</b>")):
+            self.show(data, part)
+        self.assertNotIn("handler failed", (self.tmp / "bot.log").read_text())
+
+
 class TidyCase(RequestCase):
     def begin(self):
         self.start(old_state(whatsnew=VERSION))
@@ -2397,6 +2989,15 @@ class TidyCase(RequestCase):
 
     def done(self):
         self.until(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+    def opened(self, part=""):
+        """The newest message with this part and Details, after a tap on it."""
+        def newest():
+            return next(((i, m, b["callback_data"]) for i, m in reversed(self.tg.visible()) for row in m["buttons"]
+                         for b in row if b["callback_data"].startswith("dt:") and part in m["text"]), None)
+        ident, _, data = self.until(newest, "a message with Details")
+        self.press(data, text="x", message_id=ident)
+        return self.until(lambda: "Time:</b>" in self.tg.chat[ident]["text"] and self.tg.chat[ident]["text"], "open")
 
 
 def asked(command, *rules):
@@ -2425,9 +3026,6 @@ class SeriesCase(TidyCase):
     def results(self, count):
         return [(r["request_id"], r["response"]["behavior"]) for r in self.replies(count)]
 
-    def ident(self, view):
-        return view.get("message_id_sent") or view["message_id"]
-
     def asking(self):
         """The messages that carry buttons of a request."""
         return [i for i, m in self.tg.visible() if any(str(b).startswith("rq:") for b in self.data(m))]
@@ -2443,9 +3041,9 @@ class SeriesTests(SeriesCase):
         view = self.shown("Request 1 of 3")
         ident = self.ident(view)
         self.assertIn("one", view["text"])
-        self.assertEqual(len([t for t in self.tg.texts("sendMessage") if "wants to use" in t or "asks" in t]), 1)
+        self.assertEqual(len([t for t in self.tg.texts("sendMessage") if "Run this command?" in t or "asks" in t]), 1)
         time.sleep(0.2)
-        self.answer(view, "✅ Allow once")
+        self.answer(view, "✅ Allow")
         second = self.step("Request 2 of 3", "Blue", "❓")
         self.assertEqual(self.ident(second), ident)
         third = self.step("Request 3 of 3", "❌ Deny")
@@ -2453,8 +3051,11 @@ class SeriesTests(SeriesCase):
         self.said("answer to series")
         self.assertEqual(self.results(3), [("r1", "allow"), ("r2", "allow"), ("r3", "deny")])
         self.assertEqual(self.replies(3)[1]["response"]["updatedInput"]["answers"], {"Which colour?": "Blue"})
-        self.until(lambda: self.having("2 allowed") or self.having("1 allowed, 1 denied"), "summary")
-        self.assertIn("➡️ Which colour?: Blue", self.chat()[-1])
+        self.until(lambda: self.having("answer to series"), "answer")
+        summary = self.opened()
+        self.assertIn("\u2705 Allowed: <code>one</code>", summary)
+        self.assertIn("\u274c Not allowed: <code>three</code>", summary)
+        self.assertIn("➡️ Which colour?: Blue", summary)
 
     def test_the_counter_grows(self):
         self.begin()
@@ -2466,10 +3067,10 @@ class SeriesTests(SeriesCase):
     def test_stop_denies_all_and_shows_no_next(self):
         self.begin()
         self.series(asked("one"), asked("two"), asked("three"))
-        self.shown("Request 1 of 3")
+        view = self.shown("Request 1 of 3")
         self.message("/stop")
         self.until(lambda: self.having("Stopped."), "stopped")
-        self.closed("Closed, the task was stopped.")
+        self.gone(view)
         self.done()
         self.assertEqual(self.asking(), [])
         texts = " ".join(p.get("text", "") for m in ("sendMessage", "editMessageText") for p in self.tg.of(m))
@@ -2483,7 +3084,10 @@ class SeriesTests(SeriesCase):
         self.begin()
         self.series(asked("mkdir a", "mkdir *"), asked("mkdir b", "mkdir *"), asked("mkdir c"),
                     asked("mkdir d && touch e", "mkdir *", "touch e"), asked("touch f", "touch f"))
-        self.step("Request 1 of 5", "✅ Always in this project")
+        first = self.shown("Request 1 of 5")
+        time.sleep(0.2)
+        self.more(first)
+        self.press(self.buttons_of(first)[0], text="x", message_id=self.ident(first))
         self.step("Request 3 of 5", "❌ Deny")
         self.step("Request 4 of 5", "❌ Deny")
         self.step("Request 5 of 5", "❌ Deny")
@@ -2496,10 +3100,10 @@ class SeriesTests(SeriesCase):
     def test_requests_with_files(self):
         self.begin()
         self.series(asked("echo " + "x" * 5000), asked("echo " + "y" * 5000), asked("last"))
-        self.step("Request 1 of 3", "✅ Allow once")
-        self.step("Request 2 of 3", "✅ Allow once")
+        self.step("Request 1 of 3", "✅ Allow")
+        self.step("Request 2 of 3", "✅ Allow")
         self.until(lambda: len(self.having("(file)")) <= 1, "first file gone")
-        self.step("Request 3 of 3", "✅ Allow once")
+        self.step("Request 3 of 3", "✅ Allow")
         self.said("answer to series")
         self.assertEqual(self.results(3), [("r1", "allow"), ("r2", "allow"), ("r3", "allow")])
         self.assertEqual(len(self.tg.of("sendDocument")), 2)
@@ -2508,10 +3112,12 @@ class SeriesTests(SeriesCase):
     def test_without_tidy_every_request_is_a_new_message(self):
         self.start(old_state(whatsnew=VERSION, tidy=False))
         self.series(asked("one"), asked("two"))
-        first = self.step("Request 1 of 2", "✅ Allow once")
+        first = self.step("Request 1 of 2", "✅ Allow")
         second = self.step("Request 2 of 2", "❌ Deny")
         self.assertNotEqual(self.ident(first), self.ident(second))
-        self.closed("Allowed once.")
+        self.closed("Allowed.")
+        self.closed("Not allowed.")
+        self.assertFalse(self.tg.chat[self.ident(first)]["deleted"] or self.tg.chat[self.ident(second)]["deleted"])
         self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "deny")])
 
     def test_sessions_have_their_own_series(self):
@@ -2528,9 +3134,39 @@ class SeriesTests(SeriesCase):
         time.sleep(0.2)
         self.answer(other, "❌ Deny")
         self.assertEqual(self.results(1), [("r1", "deny")])
-        self.step("Request 1 of 2", "✅ Allow once")
-        self.step("Request 2 of 2", "✅ Allow once")
+        self.step("Request 1 of 2", "✅ Allow")
+        self.step("Request 2 of 2", "✅ Allow")
         self.assertEqual(self.results(3)[1:], [("r1", "allow"), ("r2", "allow")])
+
+
+    def test_more_belongs_to_one_request_only(self):
+        self.begin()
+        self.series(asked("one", "one *"), asked("two", "two *"))
+        first = self.shown("Request 1 of 2")
+        time.sleep(0.2)
+        self.more(first)
+        self.press(self.button(first, "\u2705 Allow"), text="x", message_id=self.ident(first))
+        second = self.shown("Request 2 of 2")
+        self.assertEqual(self.ident(second), self.ident(first))
+        self.assertNotIn("Always", second["text"])
+        rid = self.buttons(second)[0].split(":")[1]
+        self.assertEqual(self.buttons_of(second), [f"rq:{rid}:{code}" for code in "ynm"])
+        time.sleep(0.2)
+        self.press(f"rq:{rid}:a", text="x", message_id=self.ident(second))    # never offered for this one
+        self.sync()
+        self.assertEqual(len(self.replies(1)), 1)
+        self.assertEqual(self.state()["config"]["projects"].get("demo", {}).get("rules", []), [])
+        self.answer(second, "\u274c Deny")
+        self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "deny")])
+        self.toasted("Allowed")
+        self.toasted("Not allowed")
+        self.gone(second)
+
+    def test_a_pattern_that_cannot_be_shown_is_not_offered(self):
+        self.begin()
+        self.series(asked("one", "one\u200b *"))
+        view = self.more(self.shown("one"))
+        self.assertNotIn("Always", json.dumps(view))
 
 
 class SeriesTimeTests(SeriesCase):
@@ -2541,10 +3177,10 @@ class SeriesTimeTests(SeriesCase):
         self.series(asked("one"), asked("two"))
         view = self.shown("Request 1 of 2")
         time.sleep(1.6)
-        self.answer(view, "✅ Allow once")
+        self.answer(view, "✅ Allow")
         second = self.shown("Request 2 of 2")
         time.sleep(1.6)    # longer than its time, counted from the start
-        self.answer(second, "✅ Allow once")
+        self.answer(second, "✅ Allow")
         self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "allow")])
 
     def test_timeout_shows_the_next_in_a_new_message(self):
@@ -2554,6 +3190,7 @@ class SeriesTimeTests(SeriesCase):
         second = self.shown("Request 2 of 2")
         self.assertNotEqual(self.ident(first), self.ident(second))
         self.assertEqual(len(self.replies(1)), 1)
+        self.closed("No answer in time, so it was not allowed.")
         began = time.time()
         self.assertEqual(self.results(2), [("r1", "deny"), ("r2", "deny")])
         self.assertGreater(time.time() - began, 1.5)
@@ -2565,9 +3202,9 @@ class SeriesGuardTests(SeriesCase):
     def test_a_double_tap_does_not_decide_the_next(self):
         self.begin()
         self.series(asked("one"), asked("two"))
-        self.answer(self.shown("Request 1 of 2"), "✅ Allow once")
+        self.answer(self.shown("Request 1 of 2"), "✅ Allow")
         second = self.shown("Request 2 of 2")
-        self.answer(second, "✅ Allow once")
+        self.answer(second, "✅ Allow")
         self.answer(second, "❌ Deny")
         self.sync()
         time.sleep(0.3)
@@ -2585,7 +3222,7 @@ class TidyMenuTests(TidyCase):
         self.sync()
         self.assertEqual(self.chat("user"), [])
         self.assertEqual(len(self.chat()), 1)
-        self.assertIn("<b>Version:</b>", self.chat()[0])
+        self.assertIn("☰ <b>Menu</b>", self.chat()[0])
         self.assertEqual(self.state()["menu"], self.tg.visible()[-1][0])
         self.assertEqual([m["keyboard"] for _, m in self.tg.visible()], [True, False])
 
@@ -2601,8 +3238,10 @@ class TidyMenuTests(TidyCase):
         self.sync()
         self.assertEqual((self.state()["carrier"], self.tg.keyboard[0]), (carrier, carrier))
         self.message("🎛 Settings")
+        self.until(lambda: self.having("Settings</b>") and not self.having("Usage</b>"), "one menu")
+        self.assertEqual((self.state()["carrier"], self.tg.keyboard[0]), (carrier, carrier))
+        self.message("/start")    # sent again: the new one first, then the old one goes
         self.until(lambda: carrier not in [i for i, _ in self.tg.visible()], "old keyboard gone")
-        self.assertEqual(len(self.tg.visible()), 1)
         self.assertEqual(self.tg.keyboard[0], self.state()["carrier"])
 
     def test_menu_goes_with_a_prompt_and_messages_for_claude_stay(self):
@@ -2638,13 +3277,13 @@ class TidyMenuTests(TidyCase):
         for data in ("use:nothing", "p:nothing", "steps:nothing"):
             self.press(data)
         self.sync()
-        self.assertEqual(self.chat(), ["The steps of this run are no longer available."])
+        self.assertEqual(self.chat(), ["These details are gone."])
         self.message("⛔ Stop")
         self.sync()
-        self.assertEqual(self.chat(), ["Nothing is running here."])
+        self.assertEqual(self.chat(), ["Nothing is running."])
         self.message("/rename")
         self.sync()
-        self.assertEqual(self.chat(), ["/rename", "Usage: /rename New title"])
+        self.assertEqual(self.chat(), ["/rename", "Write it like this: /rename New title"])
         self.message("hello")
         self.until(lambda: self.having("answer to hello"), "answer")
         self.until(lambda: not self.having("Usage:"), "notice gone")
@@ -2670,8 +3309,12 @@ class TidyMenuTests(TidyCase):
 
 
 class TidyRunTests(TidyCase):
+    def asking_left(self):
+        return [i for i, m in self.tg.visible() if any(b["callback_data"].startswith("rq:")
+                                                       for row in m["buttons"] for b in row)]
+
     def last_is_progress(self):
-        return self.chat()[-1].startswith("⏳ <b>demo")
+        return self.chat()[-1].startswith("⏳ <b>")
 
     def test_questions_share_a_message_and_end_in_the_summary(self):
         self.begin()
@@ -2685,56 +3328,51 @@ class TidyRunTests(TidyCase):
         self.press(self.button(second, "C"), text="✔ x", message_id=ident)
         self.press(self.button(second, "Done"), text="✔ x", message_id=ident)
         self.until(lambda: self.having("(3/3)"), "third")
-        self.assertEqual([i for i, m in self.tg.visible() if "asks" in m["text"]], [ident])
+        self.assertEqual([i for i, m in self.tg.visible() if "\u2753" in m["text"]], [ident])
         self.message("my own")
-        self.until(lambda: self.having("✔ Third?: my own"), "result")
-        self.until(lambda: self.last_is_progress() and "You chose: B, C, my own" in self.chat()[-1], "moved")
-        result = self.tg.chat[ident]
-        self.assertEqual(result["buttons"], [])
-        self.assertEqual(result["text"].split("\n")[1:], ["✔ One: B", "✔ Second?: C", "✔ Third?: my own"])
+        self.until(lambda: "Waiting for your answer" not in "".join(self.chat()), "going on")
+        self.until(lambda: self.tg.chat[ident]["deleted"], "question removed")
         self.assertEqual(self.chat("user"), ["askmany linger"])
         self.assertEqual(self.having("Taken as your answer"), [])
         (self.tmp / "release").touch()
         self.until(lambda: self.having("answer to askmany") and len(self.chat()) == 2, "clean")
-        self.assertIn("➡️ One: B\n➡️ Second?: C\n➡️ Third?: my own", self.chat()[-1])
+        self.assertIn("➡️ One: B\n➡️ Second?: C\n➡️ Third?: my own", self.opened())
 
     def test_permission_shrinks_and_goes_after_the_answer(self):
         self.begin()
-        view = self.ask_for("askperm linger", "wants to use")
+        view = self.ask_for("askperm linger", "Run this command?")
         self.assertIn("mkdir abc &amp;&amp; touch x", view["text"])
-        self.answer(view, "✅ Allow once")
-        self.until(lambda: self.having("✅ Allowed once: <code>mkdir abc"), "shrunk")
-        self.until(self.last_is_progress, "moved")
-        self.assertIn("➡️ You chose: Allow once", self.chat()[-1])
-        self.until(lambda: len(self.having("⏳ <b>demo")) == 1, "old progress gone")    # deleted after the new one came
-        self.assertEqual(self.tg.chat[view["message_id_sent"]]["buttons"], [])
+        self.answer(view, "✅ Allow")
+        self.gone(view)
+        self.until(lambda: len(self.having("⏳ <b>")) == 1, "old progress gone")    # deleted after the new one came
         (self.tmp / "release").touch()
         self.until(lambda: self.having("answer to askperm") and len(self.chat()) == 2, "clean")
-        self.assertIn("🔐 1 allowed", self.chat()[-1])
+        self.assertIn("✅ Allowed: <code>mkdir abc", self.opened())
 
     def test_stopped_run_keeps_the_decisions(self):
         self.begin()
         self.answer(self.ask_for("asklong linger", "complete in the file"), "❌ Deny")
-        self.until(lambda: self.having("❌ Denied: <code>echo"), "shrunk")
+        self.until(lambda: not self.asking_left(), "request removed")
         self.until(lambda: not self.having("(file)"), "file gone")
         self.message("/stop")
         self.until(lambda: self.having("Stopped."), "stopped")
         self.done()
-        self.assertTrue(self.having("❌ Denied"))
-        self.assertEqual(self.having("⏳ <b>demo"), [])
+        self.assertIn("\u274c Not allowed: <code>echo", self.opened("Stopped."))
+        self.assertEqual(self.having("⏳ <b>"), [])
 
     def test_queued_message_moves_the_progress(self):
         self.begin()
         self.message("slow one")
-        self.until(lambda: self.having("⏳ <b>demo"), "progress")
+        self.until(lambda: self.having("⏳ <b>"), "progress")
+        self.until(lambda: self.tg.of("editMessageText"), "progress known")    # only then can it be moved
         self.message("two")
-        self.until(lambda: self.last_is_progress() and "📨 1 queued" in self.chat()[-1], "moved")
-        self.assertEqual(self.having("Your message is queued"), [])
-        self.until(lambda: len(self.having("⏳ <b>demo")) == 1, "old progress gone")    # deleted after the new one came
+        self.until(lambda: self.last_is_progress() and "1 message waiting" in self.chat()[-1], "moved")
+        self.assertEqual(self.having("Saved"), [])
+        self.until(lambda: len(self.having("⏳ <b>")) == 1, "old progress gone")    # deleted after the new one came
         (self.tmp / "release").touch()
         self.until(lambda: self.having("answer to two"), "answers")
         self.done()
-        self.assertEqual(self.having("⏳ <b>demo"), [])
+        self.assertEqual(self.having("⏳ <b>"), [])
         self.assertEqual(self.chat("user"), ["slow one", "two"])
 
     def queue_up(self, *texts, **extra):
@@ -2749,9 +3387,9 @@ class TidyRunTests(TidyCase):
     def go_on(self):
         (self.tmp / "release").touch()
 
-    def test_queued_messages_go_together_and_are_announced(self):
+    def test_queued_messages_go_together_and_are_named(self):
         self.queue_up("second task", "third task", "/compact", "fourth task")
-        self.until(lambda: any("📨 4 queued" in t and "• third task" in t for t in self.chat()), "list")
+        self.until(lambda: self.having("4 messages waiting"), "count")
         self.go_on()
         self.wait(lambda: len(self.claude_calls()) == 4, "all")
         self.until(lambda: self.having("answer to fourth"), "last answer")
@@ -2760,12 +3398,8 @@ class TidyRunTests(TidyCase):
         self.assertTrue(prompts[1].startswith("2 messages from the user"), prompts[1])
         self.assertTrue(prompts[1].endswith("[1/2]\nsecond task\n\n[2/2]\nthird task"), prompts[1])
         self.assertEqual(prompts[2:], ["/compact", "fourth task"])
-        news = [t for t in self.tg.texts("sendMessage") if "taken into work" in t]
-        self.assertEqual(len(news), 3)
-        self.assertRegex(news[0], r"^📨 \d\d:\d\d · ")
-        self.assertIn("2 queued messages taken into work:\n• second task\n• third task\n2 still queued", news[0])
-        self.assertEqual(self.having("taken into work"), [])    # gone with the answers
-        self.assertEqual(len(self.having("📨 Answers 2 messages")), 1)
+        self.assertTrue(any("Answers your 2 messages" in t for t in self.tg.texts("sendMessage")))
+        self.assertEqual(self.opened("answer to 2 messages").count("Answers your 2 messages"), 1)
 
     def test_common_style_is_sent_once(self):
         self.queue_up("b", "c", style="brief")
@@ -2790,7 +3424,7 @@ class TidyRunTests(TidyCase):
         self.sync()
         self.assertEqual([m["buttons"] for _, m in self.tg.visible("bot")][0], [])
         self.tg.faults["editMessageText"] = ["400"] * 3
-        self.answer(self.ask_for("askperm", "wants to use"), "✅ Allow once")
+        self.answer(self.ask_for("askperm", "Run this command?"), "✅ Allow")
         self.until(lambda: self.having("answer to askperm"), "answer")
         self.assertEqual(self.reply()["behavior"], "allow")
 
@@ -2829,14 +3463,17 @@ class TidyJobTests(ProjectCase):
         self.start(old_state(whatsnew=VERSION))
         self.message("/clone https://example.com/me/tool")
         self.said("tool is here")
-        self.tap(f"gl:{DEMO}")
+        self.tap(f"gg:{DEMO}")
+        menu = self.state()["menu"]
+        self.press(f"gl:{DEMO}", message_id=menu)
         self.said("✅ Pull")
         self.sync()
         chat = [m["text"] for _, m in self.tg.visible() if not m["keyboard"]]
-        self.assertEqual(chat, ["✅ tool is here."])    # the clone's message became the result
+        # the clone's result was a notice, the opened menu cleared it; the Git page shows the result of its job
+        self.assertEqual(len(chat), 1)
         self.assertFalse([t for t in self.tg.texts("sendMessage") if "Pull" in t])
         last = [p for p in self.tg.of("editMessageText") if "Pull" in p["text"]]
-        self.assertEqual([(p["message_id"], p["text"][:1]) for p in last], [(7, "⏳"), (7, "✅")])
+        self.assertEqual([(p["message_id"], p["text"][:1]) for p in last], [(menu, "⏳"), (menu, "✅")])
 
 
 class TidyMoveTests(InProcess, unittest.TestCase):
@@ -2864,220 +3501,188 @@ class TidyMoveTests(InProcess, unittest.TestCase):
             self.assertEqual(there, set(), round_)
 
 
-MAIN = [["🗺 Tasks", "📁 Projects"], ["\U0001f514 Needs you", "⛔ Stop"],
-        ["\U0001f319 Autopilot", "⋯ More"]]
-MORE = [["💬 Sessions", "➕ New", "🎛 Settings"], ["⏰ Send later", "🕒 Scheduled", "📊 Usage"],
-        ["🔄 Updates", "ℹ️ Status", "❓ Help"], ["⬅️ Main menu"]]
-IN_SESSION = [["📜 History", "✏️ Rename"], ["🗑 Delete", "➕ New here", "⛔ Stop"],
-              ["⬅️ Sessions", "🗺 Roadmap", "🏠 Main menu"]]
+KEYS = [["\U0001f4ac Chats", "\u2795 New"], ["\U0001f514 Needs you", "\u2630 Menu"]]
 
 
 class MenuCase(TidyCase):
-    """The nested reply keyboard. Every test ends with a keyboard on the screen."""
+    """The fixed keyboard and the one live menu. Every test ends with the keyboard on the screen."""
 
     def setUp(self):
         super().setUp()
         (self.tmp / "home/projects/other").mkdir()
 
     def tearDown(self):
-        self.assertIsNotNone(self.tg.keyboard, self.tg.visible())
+        super().tearDown()
+        self.assertEqual(self.tg.keyboard and self.tg.keyboard[1], KEYS, self.tg.visible())
 
     def begin(self, **extra):
         sessions = {sid_of(1): session("demo", 100), sid_of(2): session("other", 200)}
         self.start(old_state(**{"whatsnew": VERSION, "sessions": sessions, "current": sid_of(1), **extra}))
-        self.say("/menu", "Just write")
+        self.say("/menu", "Menu</b>")
+
+    menu = FeatureCase.menu
+    page = FeatureCase.page
+    keys = FeatureCase.keys
+    data = FeatureCase.data
+    tap_menu = FeatureCase.tap_menu
 
     def say(self, text, part=None):
-        """Type or tap; with part wait until the keyboard's message has it."""
+        """Type or tap; with part wait until the live menu has it."""
         self.message(text)
         self.sync()
-        return self.carrier(part) if part else None
-
-    def key(self, part):
-        """The label of the present keyboard that contains part."""
-        found = [text for row in self.keys() for text in row if part in text]
-        self.assertTrue(found, (part, self.keys()))
-        return part if part in found else found[0]
+        return self.page(part) if part else None
 
     def interface(self):
-        """Messages of the menu: the keyboard's and those with inline buttons."""
+        """Messages that are a menu or carry the keyboard."""
         return [m for _, m in self.tg.visible("bot") if m["keyboard"] or m["buttons"]]
+
+    def keyboards(self):
+        return [p for p in self.tg.of("sendMessage") if "keyboard" in p.get("reply_markup", {})]
 
 
 class KeyboardTests(MenuCase):
-    def test_levels_and_back_targets(self):
+    def test_the_keyboard_is_sent_once(self):
         self.begin()
-        self.assertEqual(self.keys(), MAIN)
-        self.say("💬 Sessions", "choose one")
-        self.assertEqual([len(row) for row in self.keys()], [1, 1, 2, 1])
-        self.assertIn("T200 · other", self.keys()[0][0])
-        self.assertEqual(self.keys()[1][0], "✅ T100 · demo")
-        self.assertEqual(self.keys()[2:], [["📋 All sessions", "➕ New"], ["⬅️ Main menu"]])
-        self.say("📋 All sessions")
-        self.until(lambda: self.having("Sessions of all projects"), "list")
-        self.say(self.key("T200"), "💬 <b>other")
-        self.assertEqual(self.keys(), IN_SESSION)
-        self.assertEqual(self.state()["current"], sid_of(2))
-        self.say("⬅️ Sessions", "choose one")
-        self.say("⬅️ Main menu", "Just write")
-        self.say("📁 Projects", "choose one")
-        self.assertEqual(self.keys(), [["✅ other", "📁 demo"], ["➕ New project", "⬅️ Main menu"]])
-        self.say(self.key("demo"), "📁 <b>demo")
-        self.assertEqual(self.keys()[1:], [["➕ New here", "🌿 Git", "📄 .gitignore"],
-                                           ["⚙️ Project settings", "🗺 Roadmap", self.key("Tips")],
-                                           ["⬅️ Projects", "🏠 Main menu"]])
-        self.say("⚙️ Project settings", "settings")
-        self.assertEqual(self.keys()[-1], ["⬅️ demo"])
-        self.say("👥 Subagents")
-        self.until(lambda: self.having("demo</b> · 👥"), "group")
-        self.assertEqual(self.tg.of("sendMessage")[-1]["reply_markup"]["inline_keyboard"][-1][0]["text"], "⬅️ demo")
-        self.say("⬅️ demo", "📁 <b>demo")
-        self.assertEqual(self.having("👥 Subagents"), [])    # the page went with the level
-        self.say("⬅️ Projects", "choose one")
-        self.say("🏠 Main menu", "Just write")
-        self.say("⋯ More", "More")
-        self.assertEqual(self.keys(), MORE)
-        self.say("⬅️ Main menu", "Just write")
+        for text in ("\U0001f4ac Chats", "\u2795 New", "\U0001f514 Needs you", "\u2630 Menu", "hello"):
+            self.say(text)
+        self.until(lambda: self.having("answer to hello"), "answer")
+        self.done()
+        self.assertEqual(len(self.keyboards()), 1)
+        self.assertTrue(self.keyboards()[0]["disable_notification"])
+        self.assertEqual(self.state()["kb"], 2)
+        self.assertEqual([c["prompt"] for c in self.claude_calls()], ["hello"])
+        self.restart()
+        self.say("\u2630 Menu", "Menu</b>")
+        self.assertEqual(self.keyboards(), [])
 
-    def test_commands_open_the_same_levels(self):
+    def test_commands_open_the_same_pages(self):
         self.begin()
-        for command, level in (("/sessions", "sessions"), ("/projects", "projects"), ("/settings", "settings")):
-            self.message(command)
-            self.sync()
-            self.assertEqual(self.state()["level"], level)
-        self.assertEqual(len(self.tg.visible()), 1)
+        for command, part in (("/sessions", "Chats</b>"), ("/projects", "Tap a project"),
+                              ("/settings", "Settings</b>"), ("/menu", "Menu</b>")):
+            self.say(command, part) if command != "/projects" else self.say(command, "Projects</b>")
+        self.assertEqual(len(self.tg.visible()), 2)
 
-    def test_back_to_settings_shows_the_new_value(self):
+    def test_a_menu_tap_opens_a_new_menu_and_a_button_edits_it(self):
         self.begin()
-        self.say("🎛 Settings", "Opus, medium")
-        self.say("🤖 Model & style")
-        self.wait(lambda: self.state().get("menu"), "page")
-        page = self.state()["menu"]
-        self.press("sv:-:effort:high", message_id=page)
-        self.sync()
-        back = self.tg.of("editMessageText")[-1]["reply_markup"]["inline_keyboard"][-1][0]
-        self.assertEqual(back["text"], "⬅️ Settings")
-        self.press(back["callback_data"], message_id=page)
-        self.sync()
-        self.carrier("Opus, high")
-        self.assertEqual(len(self.tg.visible()), 1)
+        first = self.state()["menu"]
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        second = self.state()["menu"]
+        self.assertGreater(second, first)
+        self.assertTrue(self.tg.chat[first]["deleted"])
+        self.tap_menu("T200")
+        self.page("\U0001f4ac <b>other")
+        self.assertEqual(self.state()["menu"], second)
 
-    def test_stop_offers_a_task_of_another_session(self):
+    def test_stop_in_the_menu_only_while_something_runs(self):
         self.begin()
+        self.assertFalse([d for d in sum(self.data(), []) if d.startswith("stop")])
         self.message("slow one")
         self.wait(lambda: self.state()["running"], "running")
         sid = next(iter(self.state()["running"]))
-        other = next(s for s in self.state()["sessions"] if s != sid)
-        self.press(f"use:{other}")
-        self.message("⛔ Stop")
+        self.say("\u2630 Menu", "Working:</b> 1 chat")
+        self.assertIn(("\u26d4 Stop: T100", f"stop:{sid}"), sum(self.menu()[1], []))
+        self.press(f"use:{sid_of(2)}")
+        self.message("\u26d4 Stop")    # the old button: the active chat is idle
         self.until(lambda: self.having("Stop another one?"), "choice")
-        self.press(f"stop:{sid}")
+        self.press(f"stop:{sid}", message_id=self.state()["menu"])
         self.wait(lambda: not self.state()["running"], "stopped")
 
-    def test_every_button_from_the_main_level(self):
+    def test_stop_of_several_names_the_chats(self):
         self.begin()
-        walk = ["🗺 Tasks", "⬅️ Main", "⋯ More", "💬 Sessions", "➕ New", "⬅️ Cancel", "📁 Projects",
-                "➕ New project", "⬅️ Main", "⋯ More", "➕ New", "⬅️ Cancel", "⋯ More",
-                "🎛 Settings", "🤖 Model", "👥 Sub", "📝 Working", "🌿 Git", "🔐 Perm", "🧹", "⬅️ Main",
-                "⛔ Stop", "⋯ More", "📊 Usage", "⏰ Send later", "🕒 Scheduled", "🔄 Updates",
-                "ℹ️ Status", "❓ Help", "⬅️ Main", "⋯ More", "💬 Sessions", "T100", "📜 History", "✏️ Rename",
-                "🗜 Compact", "⛔ Stop", "➕ New here", "🗑 Delete", "🏠 Main", "📁 Projects", "demo",
-                "➕ New here", "⬅️ Sessions", "⬅️ Main", "📁 Projects", "demo", "🌿 Git", "📄 .gitignore",
-                "💡 Tips", "⚙️ Project", "⬅️ demo", "⬅️ Projects", "⬅️ Main"]
-        for part in walk:
-            label = self.key(part)
-            self.say(label)
-            self.assertIsNotNone(self.tg.keyboard, part)
-            self.assertLessEqual(max(len(row) for row in self.keys()), 3, part)
-            self.assertLessEqual(len([m for m in self.interface() if m["keyboard"]]), 1, part)
+        self.message("slow one")
+        self.wait(lambda: len(self.state()["running"]) == 1, "running")
+        self.press(f"use:{sid_of(2)}")
+        self.message("slow two")
+        self.wait(lambda: len(self.state()["running"]) == 2, "both")
+        self.say("\u2630 Menu", "Working:</b> 2 chats")
+        self.tap_menu("Stop a chat")
+        self.page("Which chat should stop?")
+        self.assertEqual(sorted(d for d in sum(self.data(), []) if d.startswith("stop")),
+                         sorted(f"stop:{s}" for s in self.state()["running"]))
+        (self.tmp / "release").touch()
+
+    def test_every_page_from_the_menu_and_no_button_reaches_claude(self):
+        self.begin()
+        for part in ("Tasks", "Projects", "Autopilot", "Later", "Usage", "Settings", "Help"):
+            self.say("\u2630 Menu", "Menu</b>")
+            self.tap_menu(part)
+            self.tap_menu("Back")
+            self.page("Menu</b>")
+        for text in ("\U0001f4ac Chats", "\u2795 New", "\U0001f514 Needs you", "\u2630 Menu"):
+            self.say(text)
         self.done()
-        log = (self.tmp / "bot.log").read_text()
-        self.assertNotIn("handler failed", log)
+        self.assertNotIn("handler failed", (self.tmp / "bot.log").read_text())
         self.assertEqual(self.claude_calls(), [])
-        self.assertEqual(self.keys(), MAIN)
-        self.assertLessEqual(len(self.having("Claude Code</b>")), 0)
-        buttons = [m for m in self.interface() if m["buttons"] and "History" not in str(m["buttons"])
-                   and "Full history" not in str(m["buttons"])]
-        self.assertLessEqual(len(buttons), 1, buttons)
+        self.assertEqual(len([m for m in self.interface() if m["buttons"]]), 1)
 
-    def test_opening_a_session_is_one_message_and_prompts_send_nothing(self):
-        self.begin()
-        self.say("💬 Sessions", "choose one")
-        self.tg.calls.clear()
-        self.say(self.key("T200"), "💬 <b>other")
-        self.assertEqual(len(self.tg.of("sendMessage")), 1)
-        self.assertEqual(len(self.tg.visible()), 1)
-        before = self.tg.keyboard
-        self.say("hello")
-        self.until(lambda: self.having("answer to hello"), "answer")
+    def test_every_old_label_still_works(self):
+        self.begin(keys={"\U0001f4ac same \u00b7 demo": f"use:{sid_of(1)}",
+                         "\U0001f4c1 demo": "lv:project:" + hashlib.sha1(b"demo").hexdigest()[:12]})
+        for label in ("\U0001f4ac same \u00b7 demo", "\U0001f4c1 demo", "\U0001f4ac Sessions", "\U0001f4c1 Projekte",
+                      "\u22ef More", "\u2b05\ufe0f Main menu", "\U0001f39b Settings", "\u23f0 Later",
+                      "\U0001f552 Scheduled", "\u23f0 Send later", "\u2139\ufe0f Status", "\u2753 Help",
+                      "\u2139\ufe0f Help", "\U0001f5fa Tasks", "\U0001f4dc History", "\U0001f504 Updates"):
+            self.say(label)
         self.done()
-        self.assertEqual(self.tg.keyboard, before)
-        self.assertFalse([p for p in self.tg.of("sendMessage")[1:] if "keyboard" in p.get("reply_markup", {})])
-        self.say("🎛 Settings", "Settings</b>")
-        self.say("👥 Subagents")
-        self.until(lambda: self.having("Profiles") or self.having("Subagents</b>"), "page")
-        self.tap("sv:-:execmodel:opus")
-        self.assertEqual(len(self.interface()), 2)
-        self.assertEqual(len(self.having("answer to hello")), 1)
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(self.chat("user"), [])
 
-    def test_old_keyboard_goes_only_after_the_new_one(self):
+    def test_new_keyboard_before_the_old_one_is_deleted(self):
         self.begin()
+        old = self.tg.keyboard[0]
         self.tg.calls.clear()
-        self.say("💬 Sessions", "choose one")
-        methods = [m for m, _ in self.tg.calls if m in ("sendMessage", "deleteMessage")]
-        self.assertEqual(methods[:2], ["sendMessage", "deleteMessage"])
+        self.say("/start")
+        self.until(lambda: self.tg.of("deleteMessage"), "deleted")
+        found = [(m, p.get("message_id")) for m, p in self.tg.calls
+                 if m == "deleteMessage" and p["message_id"] == old
+                 or m == "sendMessage" and "keyboard" in p.get("reply_markup", {})]
+        self.assertEqual([m for m, _ in found], ["sendMessage", "deleteMessage"])
 
     def test_failed_send_keeps_the_old_keyboard(self):
         self.begin()
         before, keys = self.tg.keyboard, self.state()["keys"]
-        for fault in (["drop"] * 4, ["400"] * 3):    # quotes, no quotes, plain
+        for fault in (["drop"] * 4, ["400"] * 3):
             self.tg.faults["sendMessage"] = list(fault)
-            self.say("💬 Sessions")
+            self.say("/start")
             self.assertEqual(self.tg.keyboard, before)
             self.assertEqual((self.state()["carrier"], self.state()["keys"]), (before[0], keys))
-        self.until(lambda: self.having("choose one"), "the text from the outbox")
-        self.assertEqual(self.tg.keyboard, before)
+        self.assertEqual(len(self.keyboards()), 1)    # no late keyboard from the outbox
+
+    def test_a_keyboard_that_was_not_sent_is_tried_again(self):
+        self.tg.faults["sendMessage"] = ["drop"] * 4
+        self.start(old_state(whatsnew=VERSION))
+        self.message("/status")
+        self.said("Menu</b>")
+        self.assertNotEqual(self.state().get("kb"), 2)
+        self.message("\u2630 Menu")
+        self.wait(lambda: self.state().get("kb") == 2 and self.tg.keyboard, "keyboard")
 
     def test_nothing_else_removes_the_keyboard(self):
         self.begin()
         carrier = self.tg.keyboard[0]
-        for data in ("use:nothing", "steps:nothing", "cancel"):
+        for data in ("use:nothing", "steps:nothing", "cancel", "bk:menu"):
             self.press(data, message_id=carrier)
-        for text in ("/status", "/rename", "⛔ Stop", "slow one"):
+        for text in ("/status", "/rename", "\u26d4 Stop", "slow one"):
             self.say(text)
         self.until(lambda: self.having("answer to slow") or self.claude_calls(), "claude")
         self.say("/stop")
         self.done()
         self.assertEqual(self.tg.keyboard[0], carrier)
 
-    def test_same_titles_and_old_labels(self):
-        self.begin(sessions={sid_of(1): session("demo", 100, title="same"),
-                             sid_of(2): session("demo", 100, title="same")})
-        self.say("💬 Sessions", "choose one")
-        first, second = self.keys()[0][0], self.keys()[1][0]
-        self.assertEqual({first.replace("✅", "💬"), second.replace("✅", "💬")},
-                         {"💬 same · demo", "💬 same · demo (2)"} if first[0] == second[0]
-                         else {"💬 same · demo"})
-        self.assertNotEqual(first, second)
-        self.say(second, "💬 <b>demo")
-        self.assertEqual(self.state()["current"], self.state()["keys"][second].split(":")[1])
-        self.say("📁 Projekte", "choose one")
-
     def test_outdated_and_missing_buttons(self):
-        self.begin()
-        self.say("💬 Sessions", "choose one")
-        gone_label = self.key("T200")
+        self.begin(keys={"\U0001f4ac T200 \u00b7 other": f"use:{sid_of(2)}"})
         self.press(f"delyes:{sid_of(2)}")
         self.sync()
-        self.say(gone_label)
-        self.until(lambda: self.having("This session no longer exists."), "gone")
-        for text in ("💬 lost · demo", "✅⏳ lost · other (2)"):
+        self.say("\U0001f4ac T200 \u00b7 other")
+        self.until(lambda: self.having("This chat is gone."), "gone")
+        for text in ("\U0001f4ac lost \u00b7 demo", "\u2705\u23f3 lost \u00b7 other (2)"):
             self.say(text)
             self.until(lambda: self.having("This button is out of date."), "outdated")
         self.assertEqual(self.claude_calls(), [])
         # an unknown text stays, it might be the user's own
-        self.assertEqual(self.chat("user"), ["💬 lost · demo", "✅⏳ lost · other (2)"])
-        ordinary = ["✅ done · next please " + "x" * 60, "✅ done · next\nplease do it", "done · next", "✅ ok"]
+        self.assertEqual(self.chat("user"), ["\U0001f4ac lost \u00b7 demo", "\u2705\u23f3 lost \u00b7 other (2)"])
+        ordinary = ["\u2705 done \u00b7 next please " + "x" * 60, "\u2705 done \u00b7 next\nplease do it",
+                    "done \u00b7 next", "\u2705 ok"]
         for text in ordinary:
             self.say(text)
             self.done()
@@ -3085,87 +3690,234 @@ class KeyboardTests(MenuCase):
 
     def test_button_during_typed_input(self):
         self.begin()
-        self.say("💬 Sessions", "choose one")
-        self.say(self.key("T100"), "💬 <b>demo")
-        self.say("✏️ Rename")
-        self.until(lambda: self.having("title of the session"), "question")
-        self.say("💬 Sessions", "choose one")
+        self.press(f"use:{sid_of(1)}")
+        self.page("\U0001f4ac <b>demo")
+        self.tap_menu("Rename")
+        self.page("name of the chat")
+        self.say("\U0001f4ac Chats", "Chats</b>")
         self.assertNotIn("input", self.state())
-        self.assertEqual(self.having("title of the session"), [])
-        self.say(self.key("T100"), "💬 <b>demo")
-        self.say("✏️ Rename")
-        self.say("New name", "demo · New name")
+        self.assertEqual(self.having("name of the chat"), [])
+        self.tap_menu("T100")
+        self.tap_menu("Rename")
+        self.page("name of the chat")
+        self.say("New name", "demo \u00b7 New name")
         self.assertEqual(self.state()["sessions"][sid_of(1)]["title"], "New name")
-        self.assertEqual(self.keys(), IN_SESSION)
-        self.assertEqual(len(self.tg.visible()), 1)
+        self.tap_menu("Back")
+        self.page("Chats</b>")
+        self.assertEqual(len(self.tg.visible()), 2)
         self.assertEqual(self.claude_calls(), [])
 
-    def test_delete_returns_to_the_sessions(self):
+    def test_delete_returns_to_the_chats(self):
         self.begin()
-        self.say("💬 Sessions", "choose one")
-        self.say(self.key("T100"), "💬 <b>demo")
-        self.say("🗑 Delete")
-        self.press(f"delyes:{sid_of(1)}", message_id=self.state()["menu"])
-        self.carrier("choose one")
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        self.tap_menu("T100")
+        self.tap_menu("Delete")
+        self.page("This cannot be undone")
+        self.tap_menu("Yes, delete")
+        self.page("Chats</b>")
         self.until(lambda: self.having("Deleted: demo"), "note")
-        self.assertEqual(len(self.keys()), 3)
+        self.assertNotIn(sid_of(1), self.state()["sessions"])
+        self.tap_menu("Back")    # the deleted chat is skipped: nothing is before the list
+        self.until(lambda: not self.having("Chats</b>"), "closed")
 
-    def test_kept_message_picks_a_project_on_the_keyboard(self):
+    def test_kept_message_picks_a_project(self):
         self.begin(current=None)
-        self.say("keep this", "In which project")
-        self.assertEqual(self.keys()[-2:], [["➕ New project", "📥 Clone"], ["⬅️ Cancel"]])
-        label = self.key("demo")
-        self.say(label, "New session in")
+        self.say("keep this")
+        self.until(lambda: self.having("Which project"), "question")
+        asked = next(i for i, m in self.tg.visible() if "Which project" in m["text"])
+        data = next(b["callback_data"] for row in self.tg.chat[asked]["buttons"] for b in row if "demo" in b["text"])
+        self.say("\u2630 Menu", "Menu</b>")    # the menu never overwrites the question
+        self.assertIn("Which project", self.tg.chat[asked]["text"])
+        self.press(data, message_id=asked)
         self.until(lambda: self.having("answer to keep this"), "answer")
-        self.message(label)
-        self.until(lambda: self.having("Already sent or cancelled."), "once")
+        self.until(lambda: not self.having("Which project"), "question gone")
+        self.press(data, message_id=asked)
+        self.until(lambda: self.having("That is already settled."), "once")
         self.done()
         self.assertEqual([c["prompt"] for c in self.claude_calls()], ["keep this"])
+        self.assertEqual(self.state()["asks"], {})
+
+    def test_the_question_is_asked_again_once(self):
+        self.begin(current=None)
+        self.say("first")
+        self.say("second")
+        self.until(lambda: self.having("Your 2 messages"), "both")
+        self.assertEqual(len(self.having("Which project")), 1)
 
     def test_new_delivers_what_waits(self):
         self.begin(current=None)
-        self.say("keep this", "In which project")
-        self.say("➕ New", "will be sent there")
-        self.say(self.key("demo"), "New session in")
+        self.say("keep this")
+        self.until(lambda: self.having("Which project"), "question")
+        self.say("\u2795 New")
+        asked = self.wait(lambda: self.state()["asks"], "asked")
+        message_id = next(iter(asked.values()))
+        data = next(b["callback_data"] for row in self.tg.chat[message_id]["buttons"] for b in row
+                    if "demo" in b["text"])
+        self.press(data, message_id=message_id)
         self.until(lambda: self.having("answer to keep this"), "answer")
 
     def test_new_with_one_project_starts_at_once(self):
         (self.tmp / "home/projects/other").rmdir()
         self.begin(sessions={}, current=None)
         self.tg.calls.clear()
-        self.say("➕ New", "New session in")
-        self.assertEqual((self.keys(), len(self.tg.of("sendMessage"))), (IN_SESSION, 1))
-
-    def test_restart_keeps_the_keyboard(self):
-        self.begin()
-        self.say("📁 Projects", "choose one")
-        before = self.tg.keyboard
-        self.restart()
-        self.say(self.key("demo"), "📁 <b>demo")
-        self.assertTrue(self.tg.chat[before[0]]["deleted"])
+        self.say("\u2795 New", "New chat in")
+        self.assertEqual(len(self.tg.of("sendMessage")), 1)
 
     def test_first_use_after_an_update(self):
         self.start(old_state(whatsnew="0.5.0", menu=55, notice=56))
         self.say("/status")
-        self.carrier("Just write")
-        self.assertEqual(len(self.having(f"new in {VERSION}")), 1)
-        self.assertTrue(self.having("<b>Version:</b>"), "the page asked for stays")
+        self.until(lambda: self.tg.keyboard, "keyboard")
+        self.assertEqual(len([t for t in self.tg.texts() if f"new in {VERSION}" in t]), 1)
+        self.assertIn(f"new in {VERSION}", self.tg.chat[self.tg.keyboard[0]]["text"])
+        self.assertTrue(self.having("☰ <b>Menu</b>"), "the page asked for stays")
         self.say("/status")
-        self.assertEqual(len([p for p in self.tg.of("sendMessage") if "keyboard" in p.get("reply_markup", {})]), 1)
+        self.assertEqual(len(self.keyboards()), 1)
 
     def test_kept_messages_of_earlier_versions_lose_their_keyboard(self):
         (self.tmp / "state" / "outbox.json").write_text(json.dumps(
             [["late answer", {"reply_markup": {"keyboard": [[{"text": "old"}]]}}]]))
         self.begin()
         self.until(lambda: self.having("late answer"), "outbox")
-        self.assertEqual(self.keys(), MAIN)
 
-    def test_tidy_off_keeps_old_keyboards(self):
+    def test_tidy_off_deletes_nothing(self):
         self.begin(tidy=False)
         first = self.tg.keyboard[0]
-        self.say("💬 Sessions", "choose one")
+        self.say("/start")
+        self.say("\U0001f4ac Chats")
         self.assertFalse(self.tg.chat[first]["deleted"])
         self.assertNotEqual(self.tg.keyboard[0], first)
+        self.assertEqual(self.tg.of("deleteMessage"), [])
+
+
+class NavigationTests(MenuCase):
+    def top(self, part):
+        self.say("\u2630 Menu", "Menu</b>")
+        self.tap_menu(part)
+
+    def test_back_returns_where_you_came_from(self):
+        self.begin()
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        self.tap_menu("T100")
+        self.page("\U0001f4ac <b>demo")
+        self.tap_menu("Back")
+        self.page("Chats</b>")
+        self.top("Projects")
+        self.tap_menu("demo")
+        self.page("\U0001f4c1 <b>demo")
+        self.press(f"use:{sid_of(1)}", message_id=self.state()["menu"])
+        self.page("\U0001f4ac <b>demo")
+        self.tap_menu("Back")
+        self.page("\U0001f4c1 <b>demo")
+        self.tap_menu("Back")
+        self.page("Projects</b>")
+        self.tap_menu("Back")
+        self.page("Menu</b>")
+
+    def test_back_closes_at_the_start(self):
+        self.begin()
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        menu = self.state()["menu"]
+        self.tap_menu("Back")
+        self.until(lambda: self.tg.chat[menu]["deleted"], "closed")
+
+    def test_after_a_dialog(self):
+        self.begin()
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        self.tap_menu("T100")
+        self.tap_menu("Rename")
+        self.tap_menu("Back")
+        self.page("\U0001f4ac <b>demo")
+        self.assertNotIn("input", self.state())
+        self.tap_menu("Back")
+        self.page("Chats</b>")
+
+    def test_after_a_restart(self):
+        self.begin()
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        self.tap_menu("T100")
+        self.restart()
+        self.tap_menu("Back")
+        self.page("Chats</b>")
+
+    def test_from_an_old_message(self):
+        self.begin(tidy=False)
+        self.top("Help")
+        old = self.state()["pages"][-1]
+        self.say("\U0001f4ac Chats")
+        self.press("bk:menu", message_id=old)
+        self.sync()
+        self.assertIn("Menu</b>", self.tg.chat[old]["text"])
+        self.assertEqual(self.tg.of("deleteMessage"), [])
+
+    def test_loops_do_not_grow(self):
+        self.begin()
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        for _ in range(3):
+            self.tap_menu("T100")
+            self.press("sessions", message_id=self.state()["menu"])
+            self.page("Chats</b>")
+        self.assertLessEqual(len(self.state()["nav"]["path"]), 2)
+
+    def test_tidy_off_back_takes_the_buttons(self):
+        self.begin(tidy=False)
+        self.say("\U0001f4ac Chats")
+        self.wait(lambda: self.state()["nav"].get("path", [[""]])[0][0] == "sess", "page")
+        menu = self.state()["nav"]["id"]
+        self.press("bk:menu", message_id=menu)
+        self.sync()
+        self.assertEqual(self.tg.chat[menu]["buttons"], [])
+        self.assertFalse(self.tg.chat[menu]["deleted"])
+
+    def test_new_chat_and_switching_take_two_taps(self):
+        self.begin()
+        self.say("\u2795 New", "In which project")
+        self.tap_menu("other")
+        self.page("New chat in")
+        self.assertEqual(self.state()["project"], "other")
+        self.say("\U0001f4ac Chats", "Chats</b>")
+        self.tap_menu("T100")
+        self.page("\U0001f4ac <b>demo")
+        self.assertEqual(self.state()["current"], sid_of(1))
+
+    def test_commit_and_stop_are_on_the_chat_page(self):
+        (self.tmp / "home/projects/demo/.git").mkdir()
+        self.begin()
+        self.press(f"use:{sid_of(1)}")
+        self.page("\U0001f4ac <b>demo")
+        self.assertTrue([d for row in self.data() for d in row if d.startswith("gc:")], self.data())
+        self.message("slow one")
+        stop = f"stop:{sid_of(1)}"
+        self.until(lambda: [m for _, m in self.tg.visible("bot") if m["text"].startswith("\u23f3 ")
+                            and stop in str(m["buttons"])], "Stop on the work message")
+        self.press(f"use:{sid_of(1)}")
+        self.until(lambda: [stop] in self.data(), "Stop on the chat page")
+        (self.tmp / "release").touch()
+        self.done()
+
+    def test_history_and_back(self):
+        folder = self.tmp / "home/.claude/projects/fake"
+        folder.mkdir(parents=True)
+        (folder / f"{sid_of(1)}.jsonl").write_text("".join(
+            json.dumps({"type": "user", "message": {"content": f"line {n} " + "y" * 700}}) + "\n" for n in range(6)))
+        self.begin()
+        self.press(f"use:{sid_of(1)}")
+        self.page("\U0001f4ac <b>demo")
+        self.tap_menu("History")
+        text = self.page("last 4 of 6")
+        self.assertNotIn("line 1 ", text)
+        self.assertLess(len(text), 2800)
+        self.assertEqual(self.data(), [[f"export:{sid_of(1)}"], [f"bk:menu"]])
+        self.tap_menu("Back")
+        self.page("\U0001f4ac <b>demo")
+
+    def test_state_of_0_18_0(self):
+        self.begin(menu=55, carrier=56, level="session", keys={"\u2705 T100 \u00b7 demo": f"use:{sid_of(1)}"},
+                   input={"kind": "session", "until": time.time() + 600, "cancel": "cancel", "sid": sid_of(1)},
+                   pages=[55])
+        self.assertEqual(self.state()["kb"], 2)
+        self.press("bk:menu", message_id=55)
+        self.say("\u2705 T100 \u00b7 demo", "\U0001f4ac <b>demo")
+        self.assertEqual(self.claude_calls(), [])
 
 
 class Balanced(HTMLParser):
@@ -3320,8 +4072,8 @@ class AnswerTests(SettingsCase):
     def test_folded_and_full(self):
         self.start(old_state())
         found = self.answer(self.LONG)
-        self.assertIn("✅ <b>", found)
-        self.assertIn("\ndemo · 0 s", found)
+        self.assertTrue(found.startswith("answer to Result."), found[:100])
+        self.assertIn("\n\n<i>demo · ", found)
         self.assertIn("<blockquote expandable>many words here", found)
         self.assertTrue(found.split("</blockquote>")[1].strip().startswith("Go on?"), found[-300:])
         self.tap("sv:-:fold:full")
@@ -3329,24 +4081,24 @@ class AnswerTests(SettingsCase):
         self.assertNotIn("<blockquote", self.answer(self.LONG + " again?"))
 
     def test_refused_quotes_then_plain_text(self):
-        self.start(old_state(whatsnew=VERSION))
+        self.start(old_state(whatsnew=VERSION, kb=2, carrier=1))
         self.tg.faults["sendMessage"] = ["400"]
         self.message("/status")
-        found = self.last("Version:")
+        found = self.last("Chat:")
         self.assertEqual(found["parse_mode"], "HTML")
         self.assertNotIn("<blockquote", found["text"])
         self.sync()    # later messages of the first command must not use up the faults
         self.tg.faults["sendMessage"] = ["400", "400"]
         self.tg.calls.clear()
         self.message("/status")
-        found = self.last("Version:")
+        found = self.last("Chat:")
         self.assertNotIn("parse_mode", found)
-        self.assertIn("> **Version:**", found["text"])
+        self.assertIn("> **Chat:**", found["text"])
 
     def test_screens_keep_their_facts(self):
         self.start(old_state())
-        for command, parts in (("/menu", ("Claude Code</b>", "<b>Project:</b> demo", "<b>Running:</b> nothing")),
-                               ("/status", ("<b>Version:</b>", "<b>Session:</b> demo", "<b>Mode:</b>")),
+        for command, parts in (("/menu", ("☰ <b>Menu</b>", "<b>Chat:</b> demo")),
+                               ("/status", ("☰ <b>Menu</b>", "<b>Chat:</b> demo")),
                                ("/usage", ("Usage</b>",)),
                                ("/settings", ("Git:</b> commit and push: when I ask",))):
             self.tg.calls.clear()
@@ -3399,7 +4151,7 @@ class RoadmapTests(RoadmapCase):
     def test_add_move_close(self):
         self.begin()
         text, buttons = self.page(f"rm:{DEMO}")
-        self.assertIn("No roadmap yet", text)
+        self.assertIn("No tasks yet", text)
         self.assertFalse(self.file.exists())
         self.assertIn("name of the version", self.page(f"rma:{DEMO}")[0])
         self.assertIn("first line", self.typed("0.9")[0])
@@ -3439,7 +4191,7 @@ class RoadmapTests(RoadmapCase):
     def test_states_lists_command_and_damage(self):
         self.begin()
         self.message("/roadmap")
-        self.said("No roadmap yet")
+        self.said("No tasks yet")
         self.page(f"rmn:{DEMO}")
         self.assertIn("Version 0.9 added", self.typed("0.9")[0])
         for n in range(10):
@@ -3447,8 +4199,8 @@ class RoadmapTests(RoadmapCase):
             self.typed(f"Task {n}")
         listing = self.one(self.page(f"rm:{DEMO}")[1], "rml:")
         buttons = self.page(listing)[1]
-        self.assertEqual(len([d for d in buttons if d.startswith("rmt:")]), 8)
-        self.assertEqual(len([d for d in self.page(listing[:-1] + "1")[1] if d.startswith("rmt:")]), 2)
+        self.assertEqual(len([d for d in buttons if d.startswith("rmt:")]), 6)
+        self.assertEqual(len([d for d in self.page(listing[:-1] + "1")[1] if d.startswith("rmt:")]), 4)
         self.assertIn("dropped", self.page(f"rmd:{DEMO}:1")[0])
         self.assertIn("is dropped", self.page(f"rmd:{DEMO}:1")[0])
         self.assertIn("idea", self.page(f"rmo:{DEMO}:1")[0])
@@ -3543,19 +4295,21 @@ class RoadmapFlowTests(RoadmapCase):
         self.assertEqual(len(self.state()["sessions"]), 11)    # the planning session went on
         self.message("roadmapdone:1")
         self.runs(5)    # the fifth checks it
-        self.said("All tasks of 0.9 are done")
-        self.said("1 of 1 points")
+        self.said("1 of 1 points")    # its card offers to close the finished version
+        close = self.wait(lambda: [b for b in self.buttons(self.last("1 of 1 points")) if b.startswith("rmc:")],
+                          "close button")
         self.assertEqual(self.task()["status"], "done")
         self.message("more")
         self.runs(6)
-        self.assertEqual(len([t for t in self.tg.texts() if "All tasks of 0.9" in t]), 1)
+        self.assertFalse([t for t in self.tg.texts() if "All tasks of 0.9" in t])    # not offered twice
+        self.assertIn("Add something else?", self.page(close[0])[0])
 
     def test_queued_prompt_stays_locked_and_end_planning(self):
         self.ready("slow roadmapplan:1")
         self.tap(f"rmp:{DEMO}:1")
         self.wait(self.claude_calls, "claude")
         self.message("queued one")
-        self.said("queued")
+        self.said("1 message waiting")
         (self.tmp / "release").touch()
         self.assert_locked(self.runs(2))
         text, buttons = self.page(f"rmt:{DEMO}:1")
@@ -3637,7 +4391,7 @@ class RoadmapDeleteTests(RoadmapCase):
     def confirm(self, number):
         text, buttons = self.page(f"rmk:{DEMO}:{number}")
         self.assertIn("cannot be undone", text)
-        self.assertIn(f"rmt:{DEMO}:{number}", buttons)
+        self.assertIn(f"bk:rmt:{DEMO}:{number}", buttons)
         return self.one(buttons, f"rmky:{DEMO}:{number}:")
 
     def set_status(self, number, status):
@@ -3664,16 +4418,16 @@ class RoadmapDeleteTests(RoadmapCase):
             self.set_status(number, status)
             self.assertIn(f"rmk:{DEMO}:{number}", self.page(f"rmt:{DEMO}:{number}")[1])
             data = self.confirm(number)
-            self.assertEqual("use Drop" in self.page(f"rmk:{DEMO}:{number}")[0], status != "done")
+            self.assertEqual("Use Drop" in self.page(f"rmk:{DEMO}:{number}")[0], status != "done")
             self.assertIn(f"#{number} deleted", self.page(data)[0])
-            self.assertIn("no longer exists", self.page(data)[0])    # a double tap
+            self.assertIn("is gone", self.page(data)[0])    # a double tap
         self.assertEqual(self.data_()["tasks"], [])
         self.assertEqual(json.loads(approvals.read_text()), {uid: {"9": "y"}})
         self.page(f"rma:{DEMO}")
         self.typed("Next")
         self.assertEqual(self.data_()["tasks"][0]["id"], 5)
         for old in ("rmt", "rms", "rmu", "rmy", "rmv", "rmp", "rme", "rmx", "rmd", "rmo", "rmh", "rmk", "rmf"):
-            self.assertIn("no longer exists", self.page(f"{old}:{DEMO}:1:00000000")[0]
+            self.assertIn("is gone", self.page(f"{old}:{DEMO}:1:00000000")[0]
                           if old in ("rms", "rmu", "rmy") else self.page(f"{old}:{DEMO}:1")[0], old)
         self.assert_short_buttons()
 
@@ -3746,7 +4500,7 @@ class RoadmapOutsideTests(RoadmapCase):
     def confirm(self, number):
         text, buttons = self.page(f"rmf:{DEMO}:{number}")
         self.assertIn("does not check the work or Git", text)
-        self.assertIn(f"rmt:{DEMO}:{number}", buttons)
+        self.assertIn(f"bk:rmt:{DEMO}:{number}", buttons)
         return self.one(buttons, f"rmfy:{DEMO}:{number}:")
 
     def task(self, number=1):
@@ -3772,7 +4526,8 @@ class RoadmapOutsideTests(RoadmapCase):
             task = self.task()
             self.assertEqual((task["status"], task["result"], task["outside"]), ("done", self.RESULT, True))
             self.assertIn(self.RESULT, [h["what"] for h in task["history"]])
-            self.assertIn("Done outside the roadmap", text)
+            self.assertIn("Done outside the bot", text)
+            self.assertNotIn("outside the roadmap", text)
             self.assertNotIn("without your approval", text)
             listed = self.page(self.one(self.page(f"rm:{DEMO}")[1], "rml:"))[0]
             self.assertNotIn("without your approval", listed)
@@ -3970,7 +4725,7 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
                 "ROADMAP_APPROVALS": str(self.approvals), **extra}
 
     def tool(self, *args, code=0, stdin="", env=None, cwd=None):
-        done = subprocess.run([sys.executable, "-I", str(BOT), "--roadmap", *map(str, args)], input=stdin,
+        done = subprocess.run([sys.executable, "-I", "-c", RUN_CODE, str(CODE), str(BOT), "--roadmap", *map(str, args)], input=stdin,
                               capture_output=True, text=True, timeout=30, env=env or self.env(), cwd=cwd or self.tmp)
         self.assertEqual(done.returncode, code, (args, done.stdout, done.stderr))
         self.assertNotIn("Traceback", done.stderr)
@@ -4219,7 +4974,9 @@ class ButtonCase(SettingsCase):
         self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
 
     def answers(self):
-        return [p for p in self.tg.of("sendMessage") if p["text"].startswith("\u2705")]
+        return [p for p in self.tg.of("sendMessage") if any(
+            b["callback_data"].startswith("dt:") for row in p.get("reply_markup", {}).get("inline_keyboard", [])
+            for b in row)]
 
     def labels(self, message):
         return [[b["text"] for b in row] for row in message.get("reply_markup", {}).get("inline_keyboard", [])
@@ -4288,8 +5045,11 @@ class ReplyButtonTests(ButtonCase):
         self.assertIn("seen", self.state()["sessions"][SID])
         self.assertFalse(any(b["callback_data"].startswith("qa:")
                              for row in self.shown_buttons(found) for b in row))
-        self.said("You chose: Yes, do it")
-        self.assertIn("Answer: Yes, do it", self.answers()[-1]["text"])
+        self.wait(lambda: "You chose: Yes, do it" in [p.get("text") for p in self.tg.of("answerCallbackQuery")], "toast")
+        answer = self.answers()[-1]
+        data = answer["reply_markup"]["inline_keyboard"][-1][-1]["callback_data"]
+        self.press(data, text="x", message_id=answer["message_id_sent"])
+        self.said("<b>Decisions</b>\nYour answer: Yes, do it")    # Details, not the work message
         self.assertNotIn("no longer open", " ".join(self.tg.texts()))
         self.tg.calls.clear()
         self.press(f"use:{SID}")
@@ -4320,7 +5080,7 @@ class ReplyButtonTests(ButtonCase):
         self.assertFalse(any(b["callback_data"].startswith("qa:")
                              for row in self.shown_buttons(found) for b in row))
         self.tap_answer(found, "Yes")
-        self.said("This question is no longer open.")
+        self.said("That is already settled.")
         self.sync()
         self.assertEqual(len(self.claude_calls()), 2)
 
@@ -4329,7 +5089,7 @@ class ReplyButtonTests(ButtonCase):
         first = self.answer("Commit?")
         second = self.answer("Push?")
         self.tap_answer(first, "Yes")
-        self.said("This question is no longer open.")
+        self.said("That is already settled.")
         self.assertEqual(len(self.claude_calls()), 2)
         self.tap_answer(second, "Yes")
         self.wait(lambda: len(self.claude_calls()) == 3, "claude")
@@ -4341,7 +5101,7 @@ class ReplyButtonTests(ButtonCase):
         self.message("scripted slow")
         self.wait(self.claude_calls, "claude")
         self.message("two")
-        self.said("queued")
+        self.said("1 message waiting")
         (self.tmp / "release").touch()
         self.said("answer to two")
         first = next(p for p in self.answers() if "Commit?" in p["text"])
@@ -4377,7 +5137,7 @@ class ReplyButtonTests(ButtonCase):
         self.said("Deleted:")
         self.assertEqual(self.state()["replies"], {})
         self.tap_answer(found, "Yes")
-        self.said("This question is no longer open.")
+        self.said("That is already settled.")
         self.sync()
         self.assertEqual(len(self.claude_calls()), 1)
 
@@ -4504,15 +5264,15 @@ class TermbotTests(TermbotCase):
         self.assertIn("--termbot submit <<'EOF'", call["prompt"])
         self.assertIn("--termbot *)", self.option(call, "--settings"))
         self.assertEqual(self.term.submitted, [{"v": 1, "op": "submit", "project": "demo", **self.request}])
-        self.said("Request also sent to the term bot")
-        answer = next(t for t in self.tg.texts() if "also sent" in t)
+        self.said("Also sent to the term bot")
+        answer = next(t for t in self.tg.texts() if "Also sent" in t)
         for command in self.request["commands"]:
             self.assertIn(command, answer)
         saved_ = (self.tmp / "state" / "state.json").read_text()
         self.assertNotIn("apt install", saved_)
         self.finish()
         self.assertIn('Request "Install jq": done, exit codes 0, 0.', self.result())
-        self.said("Term bot: Request")
+        self.said("Term bot: done")
         self.assertEqual(self.state()["handoffs"], {})
         self.assertEqual(self.state()["sessions"][SID]["auto"], 1)
         time.sleep(0.5)
@@ -4544,7 +5304,7 @@ class TermbotTests(TermbotCase):
             self.assertEqual(self.state()["handoffs"], {})
         self.term.mode = "drop"
         self.assertIn("unclear", self.submit()[1][1])
-        self.said("Unclear whether the term bot got the request")
+        self.said("Not sure the term bot got the request")
         self.assertEqual((self.state()["handoffs"], self.state()["sessions"][SID]["auto"]), ({}, 3))
 
     def test_second_request_and_round_limit(self):
@@ -4620,7 +5380,7 @@ class TermbotTests(TermbotCase):
     def test_restart_while_sending_never_resends(self):
         self.start(old_state(handoffs={"r": {"sid": SID, "project": "demo", "reason": "Lost", "id": None,
                                              "state": "sending", "count": 1, "created": time.time()}}))
-        self.said("Unclear whether the term bot got the request \"Lost\"")
+        self.said("Not sure the term bot got \"Lost\"")
         self.wait(lambda: self.state()["handoffs"] == {}, "dropped")
         self.assertEqual(self.term.submitted, [])
 
@@ -4631,7 +5391,7 @@ class TermbotTests(TermbotCase):
         self.message("slow work")
         self.wait(lambda: len(self.claude_calls()) == 2, "busy")
         self.message("and this")
-        self.said("queued")
+        self.said("1 message waiting")
         self.finish()
         self.wait(lambda: self.state()["handoffs"] == {}, "finished")
         (self.tmp / "release").touch()
@@ -4735,14 +5495,13 @@ class OfferTests(OfferCase):
         self.give()
         code, text, key_ = self.offer()
         self.assertEqual(code, 0, text)
-        self.said("Nothing starts until you tap.")
+        self.said("Also for 2 projects?")
         oid = self.shown()
         self.assertEqual((len(self.prompts()), self.sessions()), (1, []))
         ran = subprocess.run([sys.executable, str(BOT), "--projects", "list"], capture_output=True, text=True,
                              env={"BOT_SOCKET": str(self.tmp / "state" / "bot.sock"), "BOT_KEY": key_})
         self.assertIn("unknown or finished run", ran.stdout)
         self.tap_offer("s", 0)
-        self.said("Started in")
         self.wait(lambda: len(self.prompts()) == 2, "one")
         self.idle()
         self.tap_offer("s", 0)
@@ -4785,8 +5544,9 @@ class OfferTests(OfferCase):
                  ([{**good, "prompt": "use ghp_" + "a" * 30}], "password"),
                  ([{**good, "prompt": "a\u202eb"}], "invisible"), ([{**good, "prompt": "a\rb"}], "invisible")]
         self.give(*[c for c, why in cases if why])
-        self.offer()
-        self.wait(lambda: len(self.results()) == len([1 for _, why in cases if why]), "all")
+        self.message("offerprojects")    # one process per case: slow on a loaded machine
+        self.wait(lambda: len(self.results()) == len([1 for _, why in cases if why]), "all", timeout=60)
+        self.idle()
         for (code, text, _), why in zip(self.results(), [w for _, w in cases if w]):
             self.assertEqual(code, 1, why)
             self.assertIn(why, text)
@@ -4808,7 +5568,7 @@ class OfferTests(OfferCase):
         self.offer("scripted offerprojects")
         self.wait(lambda: len(self.results()) == 2, "both")
         self.said("Shall I?")
-        self.said("Nothing starts")
+        self.said("Also for web?")
         self.assertEqual([i["prompt"] for o in self.state()["offers"].values() for i in o["items"]], ["second"])
         self.assertEqual(self.state()["replies"], {})
 
@@ -4824,12 +5584,13 @@ class OfferTests(OfferCase):
         self.assertEqual("".join(p["text"] for p in parts), long)
         self.assertEqual([("parse_mode" in p, "reply_markup" in p) for p in parts],
                          [(False, False), (False, False), (False, True)])
+        card = next(i for i, m in self.tg.visible("bot") if "Also for shop?" in m["text"])
         self.tap_offer("x")
-        self.said("Dismissed, nothing started.")
+        self.wait(lambda: self.tg.chat[card]["deleted"], "card removed")
         self.assertEqual(self.state()["offers"], {})
         self.assertGreaterEqual(len(self.tg.of("deleteMessage")), 3)
         self.press("pj:00000000:s:0")
-        self.said("no longer available")
+        self.said("This offer is gone")
 
     def test_do_it_here_after_a_new_message_and_handed(self):
         self.start(old_state())
@@ -4867,10 +5628,10 @@ class OfferTests(OfferCase):
         self.restart()
         shutil.rmtree(self.tmp / "home" / "projects" / "shop")
         self.tap_offer("s", 0)
-        self.said("This project no longer exists.")
+        self.said("This project is gone.")
         self.press(f"delyes:{SID}")
         self.tap_offer("h")
-        self.said("This session no longer exists.")
+        self.said("This chat is gone.")
         self.tap_offer("s", 1)
         self.wait(lambda: len(self.prompts()) == 2, "web")
 
@@ -4882,8 +5643,8 @@ class OfferTests(OfferCase):
         state = old_state(offers={"abcd1234": offer}, running={new: "Add a link"})
         state["sessions"][new] = {"project": "web", "title": "New session", "created": 2000, "updated": 2000}
         self.start(state)
-        self.said("Nothing starts until you tap.")
-        self.said("Interrupted by a restart")
+        self.said("Also for shop?")
+        self.said("A restart interrupted this chat")
         self.press(f"cont:{new}")
         self.wait(lambda: self.prompts() == ["Add a link"], "continued")
 
@@ -4898,9 +5659,9 @@ class OfferTests(OfferCase):
         self.idle()
         self.assertEqual(self.state()["offers"], {})
         self.message("offerprojects limit")
-        self.said("Usage limit reached")
+        self.said("The usage limit is reached")
         self.wait(lambda: len(self.results()) == 2 and self.state()["offers"] == {}, "dropped")
-        self.assertFalse([t for t in self.tg.texts() if "Nothing starts until" in t])
+        self.assertFalse([t for t in self.tg.texts() if "Also for " in t])
 
 
 class OfferAloneTests(SettingsCase):
@@ -4921,18 +5682,25 @@ class NamedProjectTests(OfferCase):
         self.sync()
         return next(iter(self.state()["waiting"]))
 
-    def keys(self):
-        return list(self.state()["keys"])
+    def labels(self):
+        rows = self.last("Which project")["reply_markup"]["inline_keyboard"]
+        return [b["text"] for row in rows for b in row]
+
+    def named(self, count):
+        data = self.wait(lambda: next((d for d in self.buttons(self.last("Which project"))
+                                       if d.startswith("npa:")), None), "button for all")
+        self.assertIn(f"each of the {count} named", " ".join(self.labels()))
+        self.press(data)
 
     def test_names(self):
         pid = self.waiting({"text": "Please fix the Shop-App, not shopping."})
-        keys = self.keys()
+        keys = self.labels()
         self.assertEqual([k for k in keys if k.startswith("🎯")], ["🎯 shop-app"])
         self.assertTrue(keys[0].startswith("🎯"))
         self.assertFalse([k for k in keys if "named" in k])
         self.message("and (shop): web!")
         self.said("2 messages")
-        self.message("▶️ One session in each of the 3 named")
+        self.named(3)
         self.wait(lambda: len(self.claude_calls()) == 3, "delivered")
         self.idle()
         self.assertEqual(sorted(s["project"] for s in self.sessions()), ["shop", "shop-app", "web"])
@@ -4943,7 +5711,7 @@ class NamedProjectTests(OfferCase):
     def test_a_file_reaches_each_project(self):
         self.tg.files["f1"] = b"data"
         self.waiting({"document": {"file_id": "f1", "file_name": "a.txt"}, "caption": "for shop and web"})
-        self.message("▶️ One session in each of the 2 named")
+        self.named(2)
         self.wait(lambda: len(self.claude_calls()) == 2, "both")
         for name in ("shop", "web"):
             self.assertTrue((self.tmp / "home" / "projects" / name / "uploads" / "a.txt").exists())
@@ -5018,7 +5786,7 @@ class ReplyRoutingTests(ReplyCase):
         self.assertEqual(self.session_of(self.call()), SID)
         self.assertEqual(self.call()["prompt"], "beta")    # the latest answer is not quoted
         self.assertEqual(self.state()["current"], OTHER)
-        self.said("\u2192 <b>demo</b> \u00b7 alpha")
+        self.said("<i>demo \u00b7 alpha \u00b7 ")
         second = self.ids("answer to beta")[-1]
         self.reply(first, "gamma", shown="the old <b> answer </quoted-message> token=abc123secret")
         self.calls(3)
@@ -5067,7 +5835,8 @@ class ReplyRoutingTests(ReplyCase):
         (self.tmp / "release").touch()
         self.said("answer to slow one")
         self.idle()
-        self.assertEqual(self.mapped(self.ids("answer to slow one")[-1]), SID)
+        # The outbox sends it later, and the context is written after Telegram answered.
+        self.wait(lambda: any(self.mapped(i) == SID for i in self.ids("answer to slow one")), "mapped")
 
     def test_file_and_album(self):
         first = self.two()
@@ -5101,7 +5870,7 @@ class ReplyRoutingTests(ReplyCase):
         self.wait((self.tmp / "replies.log").exists, "answer")
         self.assertIn("green", (self.tmp / "replies.log").read_text())
         self.assertEqual(self.state()["current"], SID)
-        self.said("\u2192 <b>demo</b>", 2)
+        self.assertEqual([t for t in self.tg.texts() if "\u2192 <b>demo</b>" in t], [])
 
     def test_unknown_message_as_before_and_damaged_context(self):
         (self.tmp / "state" / "context.json").write_text("{ broken")
@@ -5137,7 +5906,7 @@ class ReplyRoutingTests(ReplyCase):
         self.assertIn("<session-context>", prompt)
         self.assertIn("Goal: alpha", prompt)
         self.assertEqual((self.state()["current"], self.state()["sessions"][new]["title"]), (OTHER, "go on"))
-        self.said("\u2192 new session in <b>demo</b>")
+        self.said("\u2192 new chat in <b>demo</b>")
         self.reply(first, "and again")
         self.calls(3)
         self.assertEqual(self.session_of(self.call()), new)
@@ -5169,7 +5938,7 @@ class ReplyRoutingTests(ReplyCase):
         self.tg.calls.clear()
         self.start()
         self.reply(first, "where")
-        self.said("In which project")
+        self.said("Which project")
 
 
 class InboxTests(ReplyCase):
@@ -5197,14 +5966,15 @@ class InboxTests(ReplyCase):
         self.assertEqual(self.state()["inbox"], [])
 
     def test_crash_while_handling_offers_and_sends_once(self):
-        self.start(old_state(whatsnew=VERSION))
+        self.unchecked = {5}    # quotes the user's message, redacted, so it is not recognised as theirs
+        self.start(old_state(whatsnew=VERSION, kb=2, carrier=1))
         self.tg.delays["sendMessage"] = 5
         self.message("/in 1h remember token=abc123secret")
         self.wait(lambda: self.tg.of("sendMessage"), "handling")
         self.assertTrue(self.state()["inbox"][0]["begun"])
         self.crash()
         self.start()
-        self.said("may not have been processed")
+        self.said("may not have arrived")
         self.sync()
         offer = [p for p in self.tg.of("sendMessage") if "may not" in p["text"]][-1]
         self.assertNotIn("abc123secret", offer["text"])
@@ -5213,7 +5983,7 @@ class InboxTests(ReplyCase):
         self.press(again, text="\u26a0\ufe0f x")
         self.wait(lambda: len(self.state()["jobs"]) == 2, "sent again")
         self.press(again, text="\u26a0\ufe0f x")
-        self.said("Already sent or dismissed")
+        self.said("That is already settled")
         self.press(dismiss, text="\u26a0\ufe0f x")
         self.sync()
         self.assertEqual((len(self.state()["jobs"]), self.state()["inbox"]), (2, []))
@@ -5229,7 +5999,7 @@ class InboxTests(ReplyCase):
         self.assertEqual(len(self.state()["inbox"]), 3)
         self.crash()
         self.start()
-        self.said("may not have been processed", 3)
+        self.said("may not have arrived", 3)
         self.said("(voice message)")
         self.sync()
         self.assertEqual(self.claude_calls(), [])
@@ -5398,7 +6168,7 @@ class RouterCase(FeatureCase):
         with self.tg.cond:
             found = [d for _, p in self.tg.calls if isinstance(p, dict) and isinstance(p.get("reply_markup"), dict)
                      for d in self.buttons(p) if d.startswith(prefix)]
-        return found[-1]
+        return found[-1] if found else None    # tests wait for it
 
 
 class RouterTests(RouterCase):
@@ -5429,10 +6199,11 @@ class RouterTests(RouterCase):
         self.begin({"about other": [to("s1")], "a new thing": [to("new:p1")]})
         self.say("something about other things entirely")
         self.assertEqual(self.got(1)[0][0], self.OTHER_SID)
-        self.said("\u2192 <b>other</b>")
+        self.wait(lambda: self.button("rw:"), "undo")
+        self.said("<i>other \u00b7 ")
         self.say("please start a new thing over there, a longer text")
         new = self.got(2)[1][0]
-        self.said("new session in <b>other</b>")
+        self.wait(lambda: [m for m in self.state()["moves"].values() if m["sid"] == new], "undo of the new one")
         state = self.state()
         self.assertEqual(state["current"], self.DEMO_SID)
         self.assertEqual(state["sessions"][new]["project"], "other")
@@ -5459,7 +6230,7 @@ class RouterTests(RouterCase):
         data = self.pick("T200")
         self.assertEqual(self.got(3)[2][0], self.OTHER_SID)
         self.press(data, text="\U0001f4cd")
-        self.said("Already sent or cancelled.")
+        self.said("That is already settled.")
         self.say("a text the model knows well enough, long enough too")
         self.assertEqual(len(self.got(4)), 4)
         self.assertEqual(self.state()["routes"], {})
@@ -5468,7 +6239,7 @@ class RouterTests(RouterCase):
         self.begin({"odd": [to("s9")]})
         self.say("an odd answer of the model for this longer message")
         self.question()
-        self.pick("Another project")
+        self.pick("Other project")
         self.wait(lambda: self.state()["waiting"], "waiting")
         self.assertEqual(self.state()["routes"], {})
         self.assertEqual(self.claude_calls(), [])
@@ -5485,7 +6256,7 @@ class RouterTests(RouterCase):
         self.begin({"error": ["haiku", "sonnet"]})
         self.say("a longer message that nothing but a model decides")
         self.assertEqual(self.got(1)[0][0], self.DEMO_SID)
-        self.said("could not check")
+        self.said("Not sure this is the right chat.")
         self.say("another longer message that nothing but a model decides")
         self.got(2)
         self.assertEqual(len(self.asked()), 2)    # ten minutes without the model
@@ -5507,7 +6278,7 @@ class RouterTests(RouterCase):
         self.assertEqual([sid for sid, _ in self.got(2)], [self.DEMO_SID] * 2)
         self.assertEqual(self.asked(), [])
         self.press("sv:{}:routemodel:haiku".format(hashlib.sha1(b"demo").hexdigest()[:12]))
-        self.said("no longer exists")
+        self.said("is gone")
 
     def test_slow_model_is_killed(self):
         self.env = {"ROUTE_MODEL": "haiku", "TIME_FACTOR": "0.05"}
@@ -5564,9 +6335,10 @@ class RouterTests(RouterCase):
         self.assertEqual(self.asked()[0]["input"]["message"], {"1": "spoken words"})
 
     def moved(self, text):
+        before = self.button("rw:")
         self.say(text)
         self.wait(lambda: self.state()["moves"], "move")
-        self.wait(lambda: self.button("rw:"), "button")
+        self.wait(lambda: self.button("rw:") != before, "button")
 
     def wrong(self):
         self.press(self.button("rw:"), text="\u2192")
@@ -5615,7 +6387,110 @@ class RouterTests(RouterCase):
     def test_tasks_level(self):
         self.begin()
         self.message("\U0001f5fa Tasks")
-        self.carrier("No tasks yet")
+        self.page("No tasks yet")
+
+
+class WorkMessageTests(TidyCase):
+    def work(self):
+        return [(i, m) for i, m in self.tg.visible("bot") if m["text"].startswith("\u23f3 ")]
+
+    def shows(self, part):
+        return lambda: next(((i, m) for i, m in self.work() if part in m["text"]), None)
+
+    def test_short_and_details_belong_to_one_run(self):
+        self.begin()
+        self.message("slow tools")
+        ident, shown = self.until(self.shows("1 of 2 steps done"), "work message")
+        self.assertLessEqual(len(shown["text"].split("\n")), 3)
+        self.assertTrue(shown["silent"])
+        self.press(f"progress:{SID}", message_id=ident)
+        self.until(self.shows("Running: curl"), "open")
+        self.press(f"progress:{SID}", message_id=ident)
+        self.until(lambda: not self.shows("Running: curl")(), "closed")
+        self.press(f"progress:{SID}", message_id=ident)
+        self.until(self.shows("Running: curl"), "open again")
+        (self.tmp / "release").touch()
+        self.done()
+        (self.tmp / "release").unlink()
+        self.message("slow tools")
+        _, shown = self.until(self.shows("1 of 2 steps done"), "next run")
+        self.assertNotIn("Running: curl", shown["text"])
+        self.assertEqual(self.state()["progress"], "normal")
+        self.press("progress:gone")
+        self.until(lambda: self.having("These details are gone."), "no run")
+
+    def test_only_a_message_of_the_user_moves_it(self):
+        self.begin()
+        view = self.ask_for("askperm linger", "Run this command?")
+        ident, _ = self.until(self.shows("Waiting for your answer"), "waiting")
+        self.answer(view, "\u2705 Allow")
+        self.until(lambda: self.shows("")() and not self.shows("Waiting for your answer")(), "going on")
+        time.sleep(0.3)
+        self.assertEqual([i for i, _ in self.work()], [ident])
+        self.message("and this")
+        moved = self.until(self.shows("1 message waiting"), "count")[0]
+        self.assertGreater(moved, ident)
+        self.until(lambda: len(self.work()) == 1, "only one")
+
+
+class WorkUndoTests(RouterCase):
+    def routed(self, text):
+        before = set(self.state()["moves"]) if self.proc else set()
+        self.say(text)
+        return self.wait(lambda: set(self.state()["moves"]) - before, "move").pop()
+
+    def rows(self, message):
+        return [b["callback_data"] for row in message["buttons"] for b in row]
+
+    def button_in_chat(self, data):
+        return lambda: next((i for i, m in self.tg.visible("bot") if data in self.rows(m)), None)
+
+    def details(self, part):
+        """Open "Details" of the answer with this part; its buttons."""
+        ident, data = self.wait(lambda: next(((i, d) for i, m in self.tg.visible("bot") if part in m["text"]
+                                              for d in self.rows(m) if d.startswith("dt:")), None), "answer")
+        self.press(data, text="x", message_id=ident)
+        return self.wait(lambda: "Time:</b>" in self.tg.chat[ident]["text"] and self.rows(self.tg.chat[ident]), "open")
+
+    def test_every_batch_keeps_its_undo_also_after_the_answer(self):
+        self.begin({"first": [to("s1")], "second": [to("s1")]})
+        first = self.routed("slow first message for the other project")
+        self.wait(self.button_in_chat(f"rw:{first}"), "in the work message")
+        second = self.routed("second message for the other project, a later one")
+        self.wait(lambda: self.state()["queues"], "queued")
+        self.wait(self.button_in_chat(f"rw:{second}"), "the newest")
+        # A work message that moves down is sent anew before the old one is deleted.
+        self.wait(lambda: len([m for _, m in self.tg.visible("bot") if m["text"].startswith("\u23f3")]) == 1,
+                  "one work message")
+        (self.tmp / "release").touch()
+        self.assertIn(f"rw:{first}", self.details("answer to slow first"))
+        self.assertIn(f"rw:{second}", self.details("answer to second"))
+        self.press(f"rw:{second}", text="x")
+        self.question()
+
+    def test_one_batch_moves_all_its_routed_messages(self):
+        self.begin({"busy": [to("s1")], "alpha": [to("s1")], "beta": [to("s1")]})
+        self.routed("slow busy message for the other project")
+        self.wait(self.claude_calls, "running")
+        self.routed("alpha message for the other project, the first")
+        newest = self.routed("beta message for the other project, the second")
+        (self.tmp / "release").touch()
+        self.assertIn(f"rw:{newest}", self.details("answer to 2 messages"))
+        moved = [m["text"].split()[0] for m in self.state()["moves"][newest]["msgs"]]
+        self.assertEqual(moved, ["alpha", "beta"])
+
+    def test_undo_is_offered_without_a_work_message(self):
+        self.begin({"lost": [to("s1")]})
+        self.tg.reject = "\u23f3"
+        move = self.routed("slow lost work message, this goes to the other project")
+        self.wait(self.button_in_chat(f"rw:{move}"), "undo")
+        self.wait(self.claude_calls, "running")
+
+    def test_undo_survives_a_usage_limit(self):
+        self.begin({"over": [to("s1")]})
+        move = self.routed("limit is over for this message of the other project")
+        self.said("The usage limit is reached")
+        self.wait(self.button_in_chat(f"rw:{move}"), "undo")
 
 
 class TaskPureTests(InProcess, unittest.TestCase):
@@ -5665,8 +6540,15 @@ class TaskFlowCase(RoadmapCase):
         return found[0] if found else (None, {})
 
     def phase(self, name):
-        return self.wait(lambda: self.check()[1].get("phase") == name and self.check()[1].get("message_id")
-                         and self.check(), name, timeout=20)
+        def there():
+            c = self.check()[1]
+            # The message of an earlier phase may still be noted while the new card is being sent.
+            if c.get("phase") != name or not c.get("message_id") \
+                    or name in ("user", "stuck") and c["message_id"] not in c["asked"] \
+                    or name == "commit" and not c.get("card", "").startswith("\U0001f4be"):
+                return None
+            return self.check()
+        return self.wait(there, name, timeout=20)
 
     def tap_check(self, code):
         cid, c = self.check()
@@ -5701,7 +6583,7 @@ class DirectTaskTests(TaskFlowCase):
     def test_recorded_done_closed_and_reopened_by_a_reply(self):
         self.begin()
         self.tasknow()
-        self.said("checked by its own session")
+        self.said("checked by its own chat")
         task = self.data_()["tasks"][0]
         self.assertEqual((task["status"], task["origin"], task["result"]), ("done", "direct", "shipped"))
         self.wait(lambda: self.state()["current"] is None, "closed")
@@ -5727,12 +6609,12 @@ class DirectTaskTests(TaskFlowCase):
         self.tasknow(text="tasknow slow")
         self.wait(self.claude_calls, "claude")
         self.message("and more")
-        self.said("queued")
+        self.said("1 message waiting")
         (self.tmp / "release").touch()
-        self.said("checked by its own session")
+        self.said("checked by its own chat")
         texts = self.tg.texts()
         self.assertLess(next(i for i, t in enumerate(texts) if "answer to and more" in t),
-                        next(i for i, t in enumerate(texts) if "checked by its own session" in t))
+                        next(i for i, t in enumerate(texts) if "checked by its own chat" in t))
 
 
 class GitTaskTests(TaskFlowCase):
@@ -5742,7 +6624,7 @@ class GitTaskTests(TaskFlowCase):
         self.begin()
         self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
         self.phase("commit")
-        self.said("commit and push are missing")
+        self.said("is ready. Commit and push?")
         runs = len(self.claude_calls())
         time.sleep(1)
         self.assertEqual(len(self.claude_calls()), runs)    # nothing without a tap
@@ -6005,7 +6887,7 @@ class PilotPureTests(InProcess, unittest.TestCase):
         set_(0.65, 0.2)
         self.assertIn("5-hour limit", b.usage_reason((10, 2)))
         set_(0.2, 0.9)
-        self.assertIn("week limit", b.usage_reason((10, 2)))
+        self.assertIn("weekly limit", b.usage_reason((10, 2)))
 
     def test_nothing_starts_when_in_doubt(self):
         b = self.bot
@@ -6160,8 +7042,8 @@ class PilotCase(TaskFlowCase):
                      "Second writefile:b.txt taskdone:2 verdict:2:ok")
         (self.tmp / "init.json").write_text(json.dumps(    # a memory tool: not for unattended runs
             {"tools": ["mcp__kb__mem_search", "mcp__kb__mem_save"], "mcp_servers": []}))
-        self.turn_on()
-        self.said("2 tasks done, not committed")
+        self.turn_on()    # four runs of Claude, more than the usual 8 s on a busy machine
+        self.wait(lambda: any("2 tasks done, not committed" in t for t in self.tg.texts()), "digest", timeout=30)
         self.assertEqual([c["phase"] for c in self.state()["checks"].values()], ["commit", "commit"])
         self.assertEqual(len(self.runs()), 4)
         self.assertEqual(self.state()["memory"], {"demo": "kb"})
@@ -6330,8 +7212,8 @@ class LearningTests(InProcess, unittest.TestCase):
         with mock.patch.object(bot, "show", lambda text, *a, **k: pages.append(text)):
             bot.show_stats(7)
         self.assertIn("91%", pages[0])
-        self.assertIn("too few (6)", pages[0])
-        self.assertIn("too few (2)", pages[0])
+        self.assertIn("Not enough data yet (6)", pages[0])
+        self.assertIn("Not enough data yet (2)", pages[0])
 
     def test_review_runs_only_when_everything_allows_it(self):
         bot = self.bot
@@ -6402,8 +7284,9 @@ class SuggestionTests(TaskFlowCase):
         self.said("Export as a table")
         results = [x[1] for x in self.calls_of_tool()]
         self.assertEqual(results, [0, 1, 0, 1])    # similar; at most two a run
-        found = self.wait(lambda: {v["title"]: k for k, v in self.state()["suggestions"].items() if v["shown"]},
-                          "shown")
+        self.said("1 more in Needs you")    # one card at a time
+        found = self.wait(lambda: any(v["shown"] for v in self.state()["suggestions"].values())
+                          and {v["title"]: k for k, v in self.state()["suggestions"].items()}, "shown")
         self.press(f"su:{found['A night mode']}:n")
         self.press(f"su:{found['Export as a table']}:y")
         self.said("Saved as #1")
@@ -6428,7 +7311,7 @@ class CloseLaterTests(TaskFlowCase):
         (self.tmp / "tasknow.json").write_text(json.dumps({"title": "Blue", "acceptance": ["is blue"], "now": True}))
         self.begin()
         self.message("scripted tasknow taskdone:1")
-        self.said("checked by its own session")
+        self.said("checked by its own chat")
         sid = self.check()[1]["sid"]
         self.wait(lambda: self.state()["sessions"][sid].get("close_due"), "due")
         self.assertNotIn("closed", self.state()["sessions"][sid])
@@ -6536,7 +7419,7 @@ class TaskFixTests(InProcess, unittest.TestCase):
         bot = self.bot
         self.suggest("demo", 1)
         ident, idea = next(iter(bot.state["suggestions"].items()))
-        bot.show_suggested()
+        bot.next_card(None, ("idea",))
         self.assertIn("why", self.sent[-1])
         idea["at"] = created = time.time() - 2 * 86400
         bot.suggestion_action(f"{ident}:n")
@@ -6585,7 +7468,7 @@ class MoreTaskTests(TaskFlowCase):
     def test_a_closed_session_is_cleaned_up_even_with_auto_delete_off(self):
         self.begin()
         self.tasknow()
-        self.said("checked by its own session")
+        self.said("checked by its own chat")
         sid = self.check()[1]["sid"]
         self.wait(lambda: self.state()["sessions"][sid].get("closed"), "closed")
         self.proc.terminate()
@@ -6609,7 +7492,7 @@ class MoreTaskTests(TaskFlowCase):
         self.tg.files = {"files/v": b"v"}
         self.begin()
         self.tasknow()
-        self.said("checked by its own session")
+        self.said("checked by its own chat")
         _, c = self.check()
         self.press(f"tk:{self.check()[0]}:n", text="x", message_id=c["message_id"])
         self.said("Send what is wrong")
@@ -6638,7 +7521,7 @@ class MoreTaskTests(TaskFlowCase):
         self.wait(lambda: self.check()[1].get("phase") == "verify"
                   and self.check()[1]["checker"] in self.state()["running"], "checking", timeout=20)
         self.restart()
-        self.said("Interrupted by a restart")
+        self.said("A restart interrupted this chat")
         time.sleep(0.6)
         self.assertEqual(self.check()[1]["phase"], "verify")
         (self.tmp / "release").touch()
@@ -6656,6 +7539,697 @@ class MoreTaskTests(TaskFlowCase):
         self.assertFalse(self.file.exists())
         self.assertEqual([x[1] != 0 for x in self.calls_of_tool()], [True, True])
         self.assertEqual(self.state()["checks"], {})
+
+def plain_of(text):
+    """What the user reads of a message."""
+    return html.unescape(re.sub(r"<[^>]+>", "", text)).replace("\u200b", "")
+
+
+class CardCase(TaskFlowCase):
+    def setUp(self):
+        super().setUp()
+        (self.tmp / "home" / "projects" / "shop").mkdir()
+
+    def add_task(self, title="Feature"):
+        self.tap(f"rmn:{DEMO}")
+        self.message("0.9")
+        self.tap(f"rma:{DEMO}")
+        self.message(title)
+        self.wait(lambda: self.file.exists() and self.data_()["tasks"], "task")
+
+    def bot_messages(self, part):
+        return [(i, m) for i, m in self.tg.visible("bot") if part in m["text"]]
+
+    def card(self, part):
+        return self.wait(lambda: self.bot_messages(part), f"card {part!r}")[-1]
+
+    def data_of(self, message, prefix):
+        return next(b["callback_data"] for row in message["buttons"] for b in row
+                    if b["callback_data"].startswith(prefix))
+
+    def tap_card(self, part, prefix):
+        ident, message = self.card(part)
+        self.press(self.data_of(message, prefix), message_id=ident)
+        self.sync()
+        return ident
+
+    def idle(self):
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+    def noted(self, part):
+        """The bot notes a card after Telegram answered; a person cannot tap before that."""
+        ident = self.card(part)[0]
+        self.wait(lambda: any(ident in c["ids"] for c in self.state()["cards"].values()), "card noted")
+
+    def needs(self):
+        self.tg.calls.clear()
+        self.press("needs")
+        self.sync()
+        found = self.wait(lambda: [p for m in ("sendMessage", "editMessageText") for p in self.tg.of(m)
+                                   if "Needs you" in p["text"]], "needs")[-1]
+        return self.buttons(found)
+
+    def kinds(self, buttons):
+        return sorted(d.split(":")[1] for d in buttons if d.startswith("nd:"))
+
+
+class ReviewCardTests(CardCase):
+    def gone(self, ident):
+        self.wait(lambda: self.tg.chat[ident]["deleted"], "card settled")
+
+    def test_a_close_card_is_settled_once_the_version_is_closed(self):
+        self.begin()
+        self.add_task()
+        data = self.data_()
+        data["tasks"][0]["status"] = "done"
+        self.file.write_text(json.dumps(data))
+        self.message("hello")
+        self.noted("are done")
+        self.gone(self.tap_card("are done", "rmcy:"))
+
+    def test_later_version_settles_the_plan_card(self):
+        self.begin()
+        self.add_task()
+        self.message("roadmapplan:1")
+        self.noted("Plan for #1")
+        self.idle()
+        card = self.tap_card("Plan for #1", "rmv:")
+        self.assertFalse(self.tg.chat[card]["deleted"])    # nothing has moved yet
+        self.tap_card("Move it to which version?", "rmm:")
+        self.gone(card)
+
+
+class CardTests(CardCase):
+    def everything(self, extra=""):
+        (self.tmp / "offer.json").write_text(json.dumps([{"project": "shop", "prompt": "Add a cart"}]))
+        (self.tmp / "suggest.json").write_text("\n".join(json.dumps({"title": t}) for t in
+                                                         ("Export as a table", "A night mode")))
+        self.add_task()
+        self.message(f"roadmapplan:1 offerprojects suggest{extra}")
+
+    def test_one_card_the_rest_waits_and_is_never_lost(self):
+        self.begin()
+        self.everything()
+        _, plan = self.card("Plan for #1")
+        self.idle()
+        self.assertIn("3 more in Needs you", plan["text"].splitlines()[-1])
+        self.assertTrue(plan["silent"])
+        self.assertEqual([self.bot_messages(x) for x in ("Also for", "Export as a table", "A night mode")],
+                         [[], [], []])
+        buttons = self.needs()
+        self.assertEqual((self.kinds(buttons), len([d for d in buttons if d.startswith("rmt:")])),
+                         (["o", "s", "s"], 1))
+        (self.tmp / "release").unlink(missing_ok=True)
+        self.message("offerprojects slow")
+        self.wait(lambda: len((self.tmp / "offer.log").read_text().splitlines()) == 2, "second offer")
+        self.message("\u26d4 Stop")
+        self.said("Stopped.")
+        self.idle()
+        self.assertEqual(len(self.state()["offers"]), 1)    # only the offer of the stopped run is gone
+        self.assertEqual(len(self.state()["suggestions"]), 2)
+        self.restart()
+        self.card("Also for shop?")    # its turn at the start
+        self.assertEqual(self.kinds(self.needs()), ["o", "s", "s"])
+        self.message("hello")
+        _, idea = self.card("Export as a table")
+        self.assertIn("1 more in Needs you", idea["text"])
+        self.message("again")
+        self.card("A night mode")
+
+    def test_offer_choose_read_and_start_without_a_notice(self):
+        self.begin()
+        (self.tmp / "home" / "projects" / "web").mkdir()
+        (self.tmp / "offer.json").write_text(json.dumps([{"project": "shop", "prompt": "Add a cart"},
+                                                         {"project": "web", "prompt": "Add a link"}]))
+        self.message("offerprojects")
+        card = self.tap_card("Also for 2 projects?", "pj:")    # "Start all"
+        self.wait(lambda: self.tg.chat[card]["deleted"], "card removed")
+        self.wait(lambda: len(self.claude_calls()) == 3, "both")
+        self.assertFalse([t for t in self.tg.texts() if "Started in" in t])
+        self.message("offerprojects")
+        ident, message = self.card("Also for 2 projects?")
+        self.press(next(d for d in (b["callback_data"] for r in message["buttons"] for b in r)
+                        if ":l:" in d), message_id=ident)
+        self.said("Which one do you want to read?")
+        self.assertFalse(self.tg.chat[ident]["deleted"])
+
+    def test_ideas_add_and_no(self):
+        self.begin()
+        text = "Why it helps. " * 30
+        (self.tmp / "suggest.json").write_text("\n".join(json.dumps(x) for x in
+                                                         ({"title": "Export as a table", "text": text},
+                                                          {"title": "A night mode"})))
+        self.message("suggest")
+        _, idea = self.card("Export as a table")
+        self.assertIn(text.strip(), plain_of(idea["text"]))
+        first = self.tap_card("Export as a table", "su:")
+        self.said("Saved as #1")
+        self.assertTrue(self.tg.chat[first]["deleted"])
+        ident = next(k for k, v in self.state()["suggestions"].items() if v["title"] == "A night mode")
+        self.press(f"nd:s:{ident}")
+        _, night = self.card("A night mode")
+        self.press(f"su:{ident}:n", message_id=next(i for i, _ in self.bot_messages("A night mode")))
+        self.wait(lambda: "Not added: A night mode" in [p.get("text") for p in self.tg.of("answerCallbackQuery")],
+                  "toast")
+        self.wait(lambda: not self.bot_messages("A night mode"), "removed")
+
+    def test_tidy_off_keeps_the_card_without_buttons(self):
+        self.start(old_state(whatsnew=VERSION, tidy=False))
+        (self.tmp / "suggest.json").write_text(json.dumps({"title": "Export as a table"}))
+        self.message("suggest")
+        self.noted("Export as a table")
+        ident = self.tap_card("Export as a table", "su:")
+        self.said("Saved as #1")
+        self.wait(lambda: not self.tg.chat[ident]["buttons"], "no buttons")
+        self.assertFalse(self.tg.chat[ident]["deleted"])
+
+    def test_the_plan_card_shows_all_that_its_button_approves(self):
+        self.begin()
+        self.add_task("Make *all* `of` it")
+        data = self.data_()
+        task = data["tasks"][0]
+        task["text"] = "First **line** of the text\n\n# not a heading\n> quoted [x](http://h.invalid)\n```ls```"
+        plan = {"goal": "A _goal_ with `code`", "acceptance": [f"point {n} " + "very long " * 90 for n in range(6)],
+                "steps": ["step **one**"], "out_of_scope": ["not **this**"], "assumptions": ["assumed <b>"],
+                "open_questions": []}
+        task.update(plan=plan, status="planned")
+        self.file.write_text(json.dumps(data))
+        self.tg.calls.clear()
+        self.message("hello")
+        self.said("Plan for #1")
+        self.wait(lambda: any(self.buttons(p) and self.buttons(p)[0].startswith("rmu:")
+                              for p in self.tg.of("sendMessage")), "buttons")
+        sent = self.tg.of("sendMessage")
+        start = next(n for n, p in enumerate(sent) if "Plan for #1" in p["text"])
+        parts = sent[start:]
+        self.assertGreater(len(parts), 1)
+        shown_ = plain_of("\n".join(p["text"] for p in parts))
+        for value in (task["title"], task["text"].replace("```", "```"), plan["goal"], *plan["acceptance"],
+                      *plan["steps"], *plan["out_of_scope"], *plan["assumptions"]):
+            for line in value.split("\n"):
+                self.assertIn(line.strip(), shown_)
+        digest = hashlib.sha256(json.dumps([task["title"], task["text"], plan], sort_keys=True).encode()).hexdigest()
+        self.assertEqual(self.buttons(parts[-1])[0], f"rmu:{DEMO}:1:{digest[:8]}")
+        recorded = self.wait(lambda: list(self.state()["cards"].values()), "recorded")[-1]
+        self.assertEqual(len(recorded["ids"]), len(parts))
+        # A changed plan is refused and the card stays; the right one removes all of it.
+        data["tasks"][0]["plan"]["steps"].append("and more")
+        self.file.write_text(json.dumps(data))
+        last = recorded["ids"][-1]
+        self.press(self.buttons(parts[-1])[0], message_id=last)
+        self.said("plan has changed")
+        self.assertFalse(self.tg.chat[last]["deleted"])
+        data["tasks"][0]["plan"]["steps"].pop()
+        self.file.write_text(json.dumps(data))
+        self.press(f"rmy:{DEMO}:1:{digest[:8]}", message_id=last)
+        self.wait(lambda: all(self.tg.chat[i]["deleted"] for i in recorded["ids"]), "removed")
+
+
+class CheckCardTests(CardCase):
+    def approved(self, title):
+        self.begin()
+        self.add_task(title)
+        self.tap(f"rmp:{DEMO}:1")
+        _, plan = self.card("Plan for #1")
+        self.idle()
+        self.press(self.data_of(plan, "rmu:"))
+        self.wait(lambda: self.data_()["tasks"][0]["status"] == "in_progress", "started")
+        self.sync()
+        self.wait(lambda: not self.state()["running"], "idle")
+
+    def test_the_check_sends_one_message_in_total(self):
+        self.approved("roadmapplan:1 verdict:1:ok")
+        self.tg.calls.clear()
+        self.message("taskdone:1")
+        self.said("1 of 1 points")
+        self.idle()
+        sent = [p["text"] for p in self.tg.of("sendMessage")]
+        self.assertEqual(len([t for t in sent if "Checking" in t]), 1)
+        self.assertFalse([t for t in self.tg.texts() if "answer to Check task" in t])
+        self.assertEqual(len(self.bot_messages("is done.")), 1)
+        self.assertTrue(self.bot_messages("is done.")[0][1]["silent"])
+
+    def test_stop_from_the_card_and_it_rings_once(self):
+        (self.tmp / "release").touch()
+        self.approved("roadmapplan:1 verdict:1:ok linger")
+        (self.tmp / "release").unlink()
+        self.message("taskdone:1")    # the check lingers
+        self.wait(lambda: self.check()[1].get("phase") == "verify"
+                  and self.check()[1]["checker"] in self.state()["running"], "checking", timeout=20)
+        card = self.tap_card("Checking", "stop:")
+        self.phase("stuck")
+        _, message = self.card("the check was stopped")
+        self.assertFalse(message["silent"])
+        self.wait(lambda: self.tg.chat[card]["deleted"], "old card")
+        self.assertFalse([t for t in self.tg.texts() if "Stopped." in t])
+
+    def test_a_question_of_the_check_rings_and_stays(self):
+        self.approved("roadmapplan:1 verdict:1:see checkperm")
+        self.message("taskdone:1")
+        _, request = self.wait(lambda: self.bot_messages("Run the tests"), "request", timeout=20)[-1]
+        self.assertFalse(request["silent"])
+        self.press(self.data_of(request, "rq:"), message_id=self.bot_messages("Run the tests")[-1][0])
+        _, c = self.phase("user")
+        ident, message = self.card("Please check")
+        self.assertEqual((ident, message["silent"]), (c["message_id"], False))
+        self.restart()
+        time.sleep(0.6)
+        self.assertFalse([p for p in self.tg.of("sendMessage") if "Please check" in p["text"]])
+
+    def test_the_commit_card_rings_once(self):
+        self.repo(remote=True)
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        ident, message = self.card("Commit and push?")
+        self.assertTrue(message["silent"])    # its own check: it follows the answer
+        time.sleep(1)
+        self.assertEqual([i for i, _ in self.bot_messages("Commit and push?")], [ident])
+
+
+class CardTermTests(TermbotCase):
+    def rang(self, part):
+        return self.wait(lambda: [m for _, m in self.tg.visible("bot") if part in m["text"]], part)[-1]
+
+    def test_the_note_without_an_answer_rings(self):
+        self.start(old_state())
+        self.message("termsubmit limit")
+        self.said("Also sent")
+        self.assertFalse(self.rang("Also sent")["silent"])
+
+    def test_the_line_is_in_the_answer_before_any_card(self):
+        (self.tmp / "home" / "projects" / "shop").mkdir()
+        (self.tmp / "offer.json").write_text(json.dumps([{"project": "shop", "prompt": "Add a cart"}]))
+        self.start(old_state())
+        self.message("termsubmit offerprojects")
+        self.said("Also for shop?")
+        texts = self.tg.texts("sendMessage")
+        self.assertIn("answer to termsubmit", next(t for t in texts if "Also sent" in t))
+
+
+PAGE_DELETES = ("del:", "std:", "rd:", "wc:", "sr:", "rmk:", "ir:", "id:")
+
+
+class PageTests(RoadmapCase):
+    """Every page: Back as the last row, at most 10 buttons besides paging, delete buttons alone."""
+
+    def prepare(self):
+        subprocess.run(["git", "-C", str(self.demo), "init", "-q"], check=True)
+        folder = self.tmp / "home/.claude/projects/fake"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{sid_of(1)}.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "hi"}}) + "\n")
+        (self.demo / "main.py").write_text("")
+        for n in range(8):
+            (self.tmp / f"home/projects/p{n}").mkdir()
+            (self.tmp / f"home/projects/p{n}/.git").mkdir()
+        rules = [{"id": f"r{n:07}", "pattern": f"Bash(x{n} *)", "action": "ask", "hours": None} for n in range(14)]
+        styles = {f"u{n:08}": {"name": f"Own {n}", "text": "Short."} for n in range(8)}
+        self.start(old_state(whatsnew=VERSION, sessions={sid_of(1): session("demo", 100)}, current=sid_of(1),
+                             styles=styles, config={"common": {"values": {}, "rules": rules}, "projects": {}}))
+        self.message("/menu")
+        self.sync()
+        self.tap(f"rm:{DEMO}", f"rma:{DEMO}")
+        self.typed("0.9")
+        self.typed("Feature\nText")
+
+    def open(self, data):
+        self.press(data, message_id=self.state()["nav"].get("id") or 7)
+        self.sync()
+        return self.menu()
+
+    def check(self, data, part):
+        text, rows = self.open(data)
+        self.assertIn(part, text, data)
+        buttons = [b for row in rows for b in row]
+        paging = [b for b in buttons if b[0].startswith("\u2039") or b[0].endswith("\u203a")]
+        self.assertLessEqual(len(buttons) - len(paging), 10, (data, rows))
+        self.assertTrue(all(len(d.encode()) <= 64 for _, d in buttons), (data, rows))
+        for row in rows:
+            if any(d.startswith(PAGE_DELETES) for _, d in row):
+                self.assertEqual(len(row), 1, (data, rows))
+        self.assertEqual([d[:3] for _, d in rows[-1]], ["bk:"], (data, rows))
+        self.assertEqual([b for b in buttons if b[1].startswith("bk:")], rows[-1], data)
+        return rows
+
+    def test_every_page(self):
+        self.prepare()
+        style, rule_ = "u00000001", "r0000001"
+        version = next(d for _, d in (b for row in self.open(f"rm:{DEMO}")[1] for b in row) if d[:4] == "rml:")
+        ref = version.split(":")[2]
+        groups = ("claude", "work", "more", "habits", "git", "perm", "sess")
+        pages = [
+            (f"use:{sid_of(1)}", "demo"), (f"hist:{sid_of(1)}", "\U0001f4dc"), ("sess:0", "Chats"),
+            ("new", "New chat"), ("newproj", "New project"), ("projects", "Projects"), (f"p:{DEMO}", "demo"),
+            (f"pp:{DEMO}:0", "demo"), ("lv:tasks", "Tasks"), (f"rm:{DEMO}", "Tasks"), (version, "0.9"),
+            (f"rmt:{DEMO}:1", "Feature"), (f"rmv:{DEMO}:1", "which version"), (f"rmk:{DEMO}:1", "Delete task"),
+            (f"rmf:{DEMO}:1", "Already done"), (f"rmc:{DEMO}:{ref}", "Close version"),
+            ("lv:settings", "Settings"), (f"sg:{DEMO}", "settings"),
+            *[(f"sg:-:{g}", "<b>") for g in groups], *[(f"sg:{DEMO}:{g}", "demo") for g in groups],
+            ("so:-:model", "Now:"), (f"so:{DEMO}:hours", "Now:"), ("mode", "Work mode"), ("style", "Prompt style"),
+            ("stp:1", "Prompt style"), (f"stv:{style}", "Own 1"), ("ru:-:0", "Command rules"), ("ru:-:2", "(3/3)"),
+            (f"rv:-:{rule_}", "Command rule"), (f"rh:-:{rule_}", "When does"), ("rs:-", "Suggestions"),
+            ("rs:-:p1", "Suggestions"), ("rs:-:read", "Read-only"), ("wv:-", "Own instructions"),
+            ("wp:-", "Profiles"), ("jobs", "Later"), ("needs", "eeds"), ("ap", "Autopilot"), ("ap:l:1", "Autopilot"),
+            ("usage", "Usage"), ("stats:7", "Statistics"), ("help", "Chats"), (f"gg:{DEMO}", "Branch"),
+            (f"gi:{DEMO}", ".gitignore"), (f"im:{DEMO}", "More templates"), (f"im:{DEMO}:1", "More templates"),
+            (f"iv:{DEMO}:python", "Python"), (f"tp:{DEMO}", "tips"), ("upd", "Claude bot"),
+        ]
+        for data, part in pages:
+            with self.subTest(data):
+                self.open("menu")
+                self.tap_menu("Settings")
+                if data == "upd":
+                    self.press(data, message_id=self.state()["nav"]["id"])
+                    self.wait(lambda: any(d == "bk:menu" for row in self.menu()[1] for _, d in row), "updates")
+                rows = self.check(data, part)
+                before = self.menu()
+                self.press(rows[-1][0][1], message_id=self.state()["nav"]["id"])
+                self.wait(lambda: self.menu() != before, f"Back from {data}")
+        self.assertNotIn("handler failed", (self.tmp / "bot.log").read_text())
+
+    def test_pages_of_lists(self):
+        self.prepare()
+        for data, count in (("ru:-:0", 6), ("style", 6), ("ap", 6)):
+            rows = self.open(data)[1]
+            listed = [d for row in rows for _, d in row if d.startswith(("rv:", "st:", "stv:", "ap:t:"))]
+            self.assertEqual(len(listed), count, data)
+        self.assertFalse([d for row in self.open("rs:-")[1] for _, d in row if d.startswith("rs:-:read")])
+        self.assertTrue([d for row in self.open("rs:-:p1")[1] for _, d in row if d.startswith("rs:-:read")])
+        self.open("rs:-:7")    # adding a single rule stays on its page
+        self.assertIn("(2/2)", self.menu()[0])
+
+    def test_git_job_shows_its_result_on_the_git_page(self):
+        self.unchecked = {3}    # a failed Git job rings, also when it comes as a new menu message
+        self.prepare()
+        self.open(f"gg:{DEMO}")    # no remote yet, so Pull fails
+        self.tg.calls.clear()
+        self.press(f"gl:{DEMO}", message_id=self.state()["nav"]["id"])
+        self.wait(lambda: "Pull failed" in self.menu()[0], "result")
+        self.assertIn("<pre>", self.menu()[0])
+        self.assertFalse([p for p in self.tg.of("sendMessage") if p.get("disable_notification")
+                          and "Pull failed" in p["text"]])
+
+
+class CleanChatTests(SeriesCase):
+    """What stays in the chat after a run with everything in it."""
+
+    def everything(self):
+        (self.tmp / "suggest.json").write_text(json.dumps({"title": "Export as a table"}))
+        (self.tmp / "series.json").write_text(json.dumps([ASK, asked("make build")]))
+        self.message("series suggest")
+        self.step("Which colour?", "Red", "\u2753")
+        self.shown("make build")
+        self.message("and then this")    # queued behind the open request
+        self.until(lambda: self.state()["queues"].get(SID), "queued")
+        self.step("make build", "\u2705 Allow")
+        self.until(lambda: self.having("answer to and then this"), "both answers")
+        self.until(lambda: self.having("Export as a table"), "card")
+        self.done()
+
+    def test_only_messages_answers_one_card_and_the_keyboard_stay(self):
+        self.begin()
+        self.everything()
+        answers = ["answer to series suggest", "answer to and then this"]
+        self.until(lambda: len(self.chat("bot")) == 3, "clean chat")
+        bot = self.chat("bot")
+        self.assertEqual([t.split("\n")[0] for t in bot[:2]], answers)
+        self.assertIn("Export as a table", bot[2])
+        self.assertEqual(self.chat("user"), ["series suggest", "and then this"])
+        self.assertEqual(len([1 for _, m in self.tg.visible() if m["keyboard"]]), 1)
+
+    def test_tidy_off_deletes_nothing(self):
+        self.start(old_state(whatsnew=VERSION, tidy=False))
+        self.everything()
+        self.assertEqual(self.tg.of("deleteMessage"), [])
+        self.assertEqual(self.having("\u23f3"), [])    # no work message stays behind as if it ran
+
+
+def state_of_old(version):
+    """Everything 0.18.0 and 0.19.0 kept, with invented data."""
+    other = sid_of(2)
+    sessions = {SID: session("demo", 200), other: session("demo", 100)}
+    check = {"project": "demo", "uid": "u1", "sid": other, "checker": None, "round": 0, "points": None,
+             "message_id": 40, "asked": [], "granted": False, "ignored": [], "title": "T", "why": "",
+             "open": [], "at": time.time(), "result": "did it", "total": 0}
+    phases = ("reported", "verify", "back", "user", "stuck", "commit", "done")
+    checks = {f"c{n}": {**check, "id": n, "phase": p, **({"done_at": time.time()} if p == "done" else {})}
+              for n, p in enumerate(phases, 1)}
+    offer = {"sid": SID, "project": "demo", "created": time.time(), "shown": True, "message_id": 41, "read": [],
+             "items": [{"project": "shop", "prompt": "Add a cart", "sid": None}]}
+    idea = {"project": "demo", "title": "Export as a table", "text": "", "status": "open", "at": time.time(),
+            "sid": SID, "shown": True}
+    said = {"message_id": 50, "date": int(time.time()), "text": "where to", "from": {"id": USER},
+            "chat": {"id": USER, "type": "private"}}
+    entry = {"begun": True, "u": {"update_id": 0, "message": {**said, "message_id": 51, "text": "half done"}}}
+    return old_state(
+        whatsnew=version, sessions=sessions, current=SID, project="demo", menu=42, notice=43, carrier=44,
+        level=f"session:{SID}", keys={"\u2705 T100 \u00b7 demo": f"use:{other}"}, tidy=True,
+        replies={SID: {"token": "tok1", "labels": ["Yes", "No"], "message_id": 45, "rows": [], "question": "Go?"}},
+        offers={"abcd1234": offer}, checks=checks, suggestions={"idea1": idea},
+        routes={"route1": {"msgs": [said], "options": [["s", SID]], "message_id": 46, "wrong": None,
+                           "at": time.time()}},
+        moves={"move1": {"sid": SID, "msgs": [{**said, "message_id": 52}], "by": "model"}},
+        waiting={"wait1": [{**said, "message_id": 53, "text": "no project yet"}]},
+        jobs=[{"id": "job1", "sid": SID, "at": 4e9, "kind": "user", "prompt": "later please"}],
+        input={"kind": "session", "until": time.time() + 600, "cancel": "cancel", "sid": SID},
+        later={"sid": SID, "choice": "1h"}, inbox=[entry])
+
+
+OLD_CALLBACKS = (
+    "menu", "more", "status", "help", "usage", "usagerefresh", "stats:7", "settings", "cleanup", "cleanup", "mode",
+    "style", "projects", "sessions", "sess:0", "new", "newproj", "jobs", "in", "later:1h", "cancel", "upd", "needs",
+    "ap", "detail", "progress", "steps:old", "rq:gone:y", "qa:tok1:0", "nd:s:idea1", "su:idea1:y", "su:idea1:n",
+    "pj:abcd1234:r:0", "pj:abcd1234:x:0", "rt:route1:x", "rw:move1", "retry:gone", "cont:gone", "ib:gone",
+    "ibx:gone", "jobdel:job1", "history", "delete", "rename", "retitle", "compact", "stop",
+    *[f"lv:{x}" for x in ("main", "sessions", f"session:{SID}", "more", "projects", "tasks", "settings")],
+    *[f"tk:c{n}:{code}" for n, code in ((1, "y"), (4, "n"), (4, "y"), (5, "s"), (5, "a"), (6, "i"), (6, "d"),
+                                        (7, "n"))],
+    f"use:{sid_of(2)}", f"hist:{sid_of(2)}", f"del:{sid_of(2)}", f"export:{sid_of(2)}", f"stop:{sid_of(2)}")
+
+
+class UpdateFrom018Tests(BotCase):
+    """A state written by the released versions: the bot starts, keeps it and answers its buttons."""
+
+    def update_from(self, version):
+        (self.tmp / "home/projects/shop").mkdir()
+        old = state_of_old(version)
+        folder = self.tmp / "home/projects/demo/.claude"    # the tasks the checks belong to
+        folder.mkdir()
+        plan = {"goal": "", "acceptance": [], "steps": [], "out_of_scope": [], "assumptions": [], "open_questions": []}
+        tasks = [{"id": n, "title": f"Task {n}", "text": "", "version": "0.9", "result": "", "plan": plan,
+                  "status": "done" if n == 7 else "in_progress", "created": 1, "updated": 1, "history": []}
+                 for n in range(1, 8)]
+        (folder / "ROADMAP.json").write_text(json.dumps(
+            {"format": 1, "uid": "u1", "next_id": 8, "tasks": tasks,
+             "versions": [{"name": "0.9", "status": "open", "closed_at": None}]}))
+        (self.tmp / "state" / "outbox.json").write_text(json.dumps(
+            [["an undelivered answer", {"about": SID}]]))
+        self.start(old)
+        self.message("/menu")
+        self.said("an undelivered answer")
+        self.said("This message may not have arrived")
+        self.sync()
+        state = self.state()
+        for name in ("sessions", "checks", "offers", "suggestions", "routes", "moves", "waiting"):
+            self.assertLessEqual(set(old[name]), set(state[name]), name)
+        self.assertEqual([j["id"] for j in state["jobs"]], ["job1"])
+        self.assertEqual(state["kb"], 2)
+        self.assertEqual(state["whatsnew"], VERSION)
+        for data in OLD_CALLBACKS:
+            self.press(data, message_id=42)
+        self.sync()
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+        self.assertNotIn("handler failed", (self.tmp / "bot.log").read_text())
+        self.assertEqual(self.state()["jobs"], [])    # deleted by its own button
+
+    def test_from_0_18_0(self):
+        self.update_from("0.18.0")
+
+    def test_from_0_19_0(self):
+        self.update_from("0.19.0")
+
+
+class DecisionKeptTests(TidyCase):
+    """What the user decided ends up behind "Details", also when the run ends without an answer."""
+
+    def allow(self, word):
+        self.begin()
+        view = self.ask_for(word, "Run this command?")
+        self.answer(view, "\u2705 Allow")
+        self.gone(view)
+
+    def test_usage_limit(self):
+        self.allow("askperm quota")
+        limit = self.opened("The usage limit is reached")
+        self.assertIn("Allowed: <code>mkdir abc", limit)
+        job = self.wait(lambda: self.state()["jobs"], "job")[0]
+        self.assertEqual(len(job["decided"]), 1)
+        self.done()
+        self.kill()
+        state = self.state()
+        state["jobs"][0]["at"] = time.time()
+        self.write_state(state)
+        self.tg.calls.clear()
+        self.start()
+        self.until(lambda: self.having("answer to") and not self.having("usage limit"), "answer")
+        self.assertIn("Allowed: <code>mkdir abc", self.opened("answer to"))
+        self.assertEqual(self.state()["decided"], {})
+
+    def test_restart(self):
+        self.allow("askperm linger")
+        self.wait(lambda: self.state().get("decided", {}).get(SID), "noted")
+        self.restart()
+        self.assertIn("Allowed: <code>mkdir abc", self.opened("A restart interrupted this chat"))
+        self.assertEqual(self.state()["decided"], {})
+
+    def test_answers_of_an_unfinished_series(self):
+        self.begin()
+        view = self.ask_for("askmany linger", "(1/3)")
+        self.answer(view, "B", "\u2753")
+        self.until(lambda: self.having("(2/3)"), "second")
+        self.restart()
+        self.assertIn("One: B", self.opened("A restart interrupted"))
+
+    def test_after_the_last_answer_of_background_work(self):
+        self.begin()
+        self.message("lateask")
+        self.until(lambda: self.having("started"), "first answer")
+        (self.tmp / "release").touch()
+        self.answer(self.shown("Run this command?"), "\u2705 Allow")
+        self.done()
+        self.assertIn("Allowed: <code>make late", self.opened("started"))
+
+
+class QuietDecisionTests(CardCase):
+    approved = CheckCardTests.approved
+
+    def test_check_card_lists_them(self):
+        self.approved("roadmapplan:1 verdict:1:see checkperm")
+        self.message("taskdone:1")
+        ident, request = self.wait(lambda: self.bot_messages("Run the tests"), "request", timeout=20)[-1]
+        self.press(self.data_of(request, "rq:"), message_id=ident)
+        self.phase("user")
+        _, message = self.card("Please check")
+        for part in ("Your decisions", "Allowed: <code>make test"):
+            self.assertIn(part, message["text"])
+
+
+class AfterAnswerTests(TidyCase):
+    env = {"MENU_GRACE": "1.5"}
+
+    def menus(self):
+        return self.having("For all projects")
+
+    def running_with_menu(self):
+        self.begin()
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+        self.message("/settings")
+        self.until(self.menus, "menu")
+
+    def answered(self):
+        (self.tmp / "release").touch()
+        self.until(lambda: self.having("answer to slow"), "answer")
+
+    def test_fresh_menu_stays_for_a_moment(self):
+        self.running_with_menu()
+        self.answered()
+        self.done()
+        self.assertTrue(self.menus())
+        self.assertTrue(self.state()["nav"]["close"])
+        self.restart()
+        self.until(lambda: not self.menus(), "closed later")
+        self.assertNotIn("menu", self.state())
+
+    def test_idle_menu_goes_with_the_answer(self):
+        self.running_with_menu()
+        time.sleep(1.7)
+        self.answered()
+        self.until(lambda: not self.menus(), "closed")
+
+    def test_menu_opened_afterwards_stays(self):
+        self.begin()
+        self.message("hello")
+        self.until(lambda: self.having("answer to hello"), "answer")
+        self.message("/settings")
+        self.until(self.menus, "menu")
+        time.sleep(1.9)
+        self.assertTrue(self.menus())
+
+    def test_waiting_for_typed_text(self):
+        self.begin()
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+        self.press("newproj")
+        self.press("nk:local")
+        self.until(lambda: self.having("Send the name"), "asked")
+        self.answered()
+        time.sleep(1.9)
+        self.assertTrue(self.having("Send the name"))
+        self.message("fine")
+        self.until(lambda: self.having("Created."), "created")
+        self.until(lambda: not self.having("Created."), "closed after use")
+
+    def test_tidy_off(self):
+        self.begin()
+        self.press("tidy")
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+        self.message("/settings")
+        self.until(self.menus, "menu")
+        self.answered()
+        time.sleep(1.9)
+        self.assertTrue(self.menus())
+
+    def test_file_of_a_long_plan(self):
+        self.begin()
+        (self.tmp / "series.json").write_text(json.dumps([["ExitPlanMode", {"plan": "step\n" * 2000}, {}]]))
+        self.message("series")
+        view = self.shown("plan")
+        document = self.tg.of("sendDocument")[0]["message_id_sent"]
+        self.press(self.buttons(view)[0], text="x", message_id=self.ident(view))
+        self.until(lambda: self.tg.chat[document]["deleted"], "plan file removed")
+
+
+class PageFileTests(ProjectCase):
+    def test_list_of_changed_files_goes_with_its_page(self):
+        self.start(old_state())
+        self.tap(f"ga:{DEMO}")
+        for n in range(45):
+            (self.demo / f"file{n}.txt").write_text("a")
+        self.tap(f"gc:{DEMO}")
+        self.said("full list in the file")
+        ident = self.wait(lambda: self.tg.of("sendDocument"), "list")[0]["message_id_sent"]
+        self.wait(lambda: self.state()["menu_files"] == [ident], "noted")
+        self.assertFalse(self.tg.chat[ident]["deleted"])
+        self.tap(f"gg:{DEMO}")
+        self.wait(lambda: self.tg.chat[ident]["deleted"], "removed")
+
+
+class TermWordTests(TermbotCase):
+    def test_result_for_a_deleted_chat(self):
+        self.start(old_state())
+        self.submit()
+        state = self.state()
+        self.kill()
+        del state["sessions"][SID]
+        state["current"] = None
+        self.write_state(state)
+        self.tg.calls.clear()
+        self.start()
+        self.finish("failed", (0, 1))
+        self.said("Command 2 of 2 failed.")
+        self.assertIn("Install jq", self.last("Command 2 of 2")["text"])
+
+    def test_history_and_later_use_plain_words(self):
+        state = old_state()
+        state["jobs"] = [{"id": "t", "sid": SID, "at": time.time() + 900, "kind": "termbot", "prompt":
+                          "[Term bot result]\nRequest \"later\": done, exit codes 0. Automatic message."}]
+        self.start(state)
+        self.press("jobs")
+        self.said("Term bot: All commands worked. Request: later")
+        self.assertTrue(list(faults("sendMessage", {"text": "<pre>exit codes 0</pre>", "disable_notification": 1})))
+
 
 if __name__ == "__main__":
     unittest.main()

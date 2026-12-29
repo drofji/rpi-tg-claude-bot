@@ -7,6 +7,17 @@ import sys
 import time
 from pathlib import Path
 
+# The real bot.py as a tool; the tests hand over its compiled code, as compiling takes most of a start.
+BOT = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
+RUN_CODE = """import marshal, sys
+code, sys.argv = sys.argv[1], sys.argv[2:]
+with open(code, "rb") as f:
+    exec(marshal.load(f), {"__name__": "__main__", "__file__": sys.argv[0], "__builtins__": __builtins__})
+"""
+BOT_TOOL = [sys.executable, "-I", BOT]
+if os.environ.get("FAKE_BOT_CODE"):
+    BOT_TOOL = [sys.executable, "-I", "-c", RUN_CODE, os.environ["FAKE_BOT_CODE"], BOT]
+
 args = sys.argv[1:]
 if args[:2] == ["-p", "/usage"]:
     folder = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
@@ -131,18 +142,16 @@ use("t0", "Bash", command="ls")
 if {"termsubmit", "termsubmit2"} & set(words.split()):
     box = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
     for _ in range(2 if "termsubmit2" in words.split() else 1):
-        bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
         given = (box / "termbot.json").read_text()
-        ran = subprocess.run([sys.executable, "-I", bot, "--termbot", "submit"], input=given, text=True,
+        ran = subprocess.run([*BOT_TOOL, "--termbot", "submit"], input=given, text=True,
                              capture_output=True)
         with open(box / "termbot.log", "a") as log:
             log.write(json.dumps([ran.returncode, ran.stdout.strip(), os.environ.get("BOT_KEY")]) + "\n")
 # "offerprojects" hands each list in offer.json (one per line) to the real tool.
 if "offerprojects" in words.split():
     box = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
-    bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
     for given in (box / "offer.json").read_text().splitlines():
-        ran = subprocess.run([sys.executable, "-I", bot, "--projects", "offer"], input=given, text=True,
+        ran = subprocess.run([*BOT_TOOL, "--projects", "offer"], input=given, text=True,
                              capture_output=True)
         with open(box / "offer.log", "a") as log:
             log.write(json.dumps([ran.returncode, ran.stdout.strip(), os.environ.get("BOT_KEY")]) + "\n")
@@ -150,8 +159,7 @@ for word in words.split():
     # roadmapplan:ID and roadmapdone:ID call the real tool, as Claude would.
     if word.startswith(("roadmapplan:", "roadmapdone:")):
         kind, ident = word.split(":")
-        bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
-        command = [sys.executable, "-I", bot, "--roadmap"]
+        command = [*BOT_TOOL, "--roadmap"]
         if kind == "roadmapplan":
             subprocess.run(command + ["plan", ident], text=True, capture_output=True,
                            input=json.dumps({"goal": "Goal", "acceptance": ["works"], "steps": ["do it"]}))
@@ -160,8 +168,7 @@ for word in words.split():
 # taskdone:ID, tasknow (tasknow.json), suggest (suggest.json, one per line) and verdict:ID:ok|bad|see call
 # the real tool; verdicts.txt overrides the kind of the next verdicts. All results go to task.log.
 def tool(command, given=None):
-    bot = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
-    ran = subprocess.run([sys.executable, "-I", bot, "--roadmap", *command], input=given, text=True,
+    ran = subprocess.run([*BOT_TOOL, "--roadmap", *command], input=given, text=True,
                          capture_output=True)
     with open(Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("task.log"), "a") as log:
         log.write(json.dumps([command[0], ran.returncode, (ran.stdout + ran.stderr).strip(), sid,
@@ -213,6 +220,10 @@ if "tools" in words:
     limits(0.25)
     # no unifiedWindows: known values stay
     emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "rateLimitType": "five_hour"})
+if "manysteps" in words.split():
+    for n in range(300):
+        use(f"m{n}", "Bash", command=f"step number {n} " + "y" * 60)
+        done(f"m{n}")
 if "usage80" in words:
     limits(0.85)
 if "usage96" in words:
@@ -242,6 +253,8 @@ if "askmany" in words:
     ask("AskUserQuestion", questions=[question("First?", "A", "B", header="One"),
                                       question("Second?", "C", "D", "E", many=True),
                                       question("Third?", "F", "G")])
+if "checkperm" in words.split() and words.startswith("Check task"):
+    ask("Bash", command="make test", description="Run the tests")
 if "askplan" in words:
     ask("ExitPlanMode", plan="# The plan\nDo the thing.")
 # "series" sends every [tool, input, extra] of series.json at once, as r1, r2, ...
@@ -263,6 +276,23 @@ if "cancelled" in words:
     request("Bash", {"command": "never mind"})
     wait_for("cancel")
     emit(type="control_cancel_request", request_id="r1")
+# "quota": the usage limit ends the first such run, after what was asked.
+once = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("quota")
+if "quota" in words and not once.exists():
+    once.touch()
+    emit(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + 3600})
+    sys.exit(1)
+# "lateask": asks while background work runs, after the answer, and ends without another one.
+if "lateask" in words:
+    tasks(("1", "dev server"))
+    emit(type="result", is_error=False, result="started")
+    wait_for("release")
+    ask("Bash", command="make late", description="Run it late")
+    tasks()
+    emit(type="result", is_error=False, result="", num_turns=0)
+    for _ in sys.stdin:
+        pass
+    sys.exit(0)
 if "linger" in words:
     wait_for("release")
 if "background" in words:
@@ -290,7 +320,8 @@ script = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answer.txt")
 emit(type="result", is_error=False,
      result=script.read_text() if words.startswith("scripted") else f"answer to {words}",
      **({"num_turns": 2, "total_cost_usd": 0.25, "usage": {"input_tokens": 3, "output_tokens": 7}}
-        if "cost" in words.split() else {}))
+        if "cost" in words.split() else {}),
+     **({"permission_denials": [{"tool_name": "Bash"}]} if "denials" in words.split() else {}))
 if "hang" in words:
     # a background process that keeps stdout open
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])

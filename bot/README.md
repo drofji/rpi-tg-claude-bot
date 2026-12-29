@@ -1,6 +1,6 @@
 # Bot
 
-- `bot.py`: Telegram long polling, sessions, Claude Code processes, schedule,
+- `bot.py`: Telegram long polling, chats, Claude Code processes, schedule,
   menus. Standard library only.
 - `updates.py`: update status, requests to the updater and `sd_notify`.
 
@@ -13,6 +13,8 @@ expression; keep them as plain assignments at the start of a line.
 
 In `$STATE_DIRECTORY` (default `~/.claudebot`):
 
+- `details.json` (mode 0600, 30 entries): what `🔎 Details` below a message shows
+  (callback `dt:ID`, the old `steps:ID` too). Missing or damaged counts as empty.
 - `state.json`, previous version in `state.json.bak`. A damaged file is set
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
@@ -21,28 +23,34 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `routes` (open "Where does this belong?" questions with
   their messages, newest 20), `moves` (the newest 20 routed messages that "Wrong
   place" can move), `routed` (last delivery), `opened` (when you last opened a
-  session), `handoffs` (open requests to the term bot: session, project,
+  chat), `handoffs` (open requests to the term bot: chat, project,
   reason, id, state, count; never commands), `offers` (prompts Claude offered
-  for other projects: session, message ids, per project the prompt and the new
-  session; the newest 10), `replies` (session id to the open question behind answer
+  for other projects: chat, message ids, per project the prompt and the new
+  chat; the newest 10), `replies` (chat id to the open question behind answer
   buttons: `token`, `labels`, `question`, `message_id`, `rows` of the other
   buttons), `roadmap_offered` (plans and finished versions already
   announced), `checks` (id to a reported task: project, roadmap uid, task id,
-  work and checking session, `phase` `reported`, `verify`, `back`, `commit`,
+  work and checking chat, `phase` `reported`, `verify`, `back`, `commit`,
   `done`, `user` or `stuck`, round, points, message ids, Git base; finished ones
   14 days, at most 30; `pilot` marks a quiet check of the autopilot, `group`
   and `files` a common commit), `pilot` (`paused`, `run`, `trees`: project to its
   own uncommitted files, `skip`, `fails`, `report`, `digest`), `week_use` (day to
   points of the weekly limit, 20 days), `active_at`, `suggestions` (ideas of Claude, 90 days), `styles`, `style`, `progress`, `input`, `whatsnew`,
-  `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level`, `keys` (the
-  keyboard menu), `menu` and `notice` (message ids of the only
-  menu and remark), `cleanup` (auto-delete on or off, default on), `cleanup_since` (no session
+  `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level` (only written
+  so that a rollback works), `keys` (texts of earlier keyboards), `kb` (version of
+  the four fixed buttons), `menu` and `notice` (message ids of the only menu and
+  remark), `pages` (ids of the last 50 menu messages: only these are edited by a
+  tap), `nav` (the live menu and its path, for `⬅️ Back`), `cards` (the last 20
+  cards after answers: kind, ident, message ids), `asks` (kept message to its
+  project question), `nostyle` (bot version in which Telegram refused button
+  colours), `decided` (chat id to the decisions no message lists yet), `menu_files`
+  (files that go with the menu page), `cleanup` (auto-delete on or off, default on), `cleanup_since` (no chat
   counts as unused since before this time), `waiting` (messages sent without an
-  active session, kept until a project is chosen: id to Telegram messages, the
+  active chat, kept until a project is chosen: id to Telegram messages, the
   newest 10), `config` (`common`: `values`, `rules`, `instructions`;
   `projects`: name to `values`, `rules`, `instructions`, `off` = switched off
   common rule ids, `tips`; `mode`,
-  `style` and `cleanup` keep their common value in the top-level keys). A session
+  `style` and `cleanup` keep their common value in the top-level keys). A chat
   may have `pilot` (unattended), `seen`, its last use, which does not affect the order, and `rules`,
   the hash of the Git, work and roadmap blocks Claude last received, and `task`
   (`id`, `phase` `plan`, `work` or `check`, `base`: HEAD and the
@@ -57,11 +65,11 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   Saved together with `offset`; an entry that was begun is
   only repeated by the user. At most 20 are kept for that.
 - `outbox.json`: messages that could not be delivered, sent again later.
-- `context.json` (mode 0600): `sent` (message id, session, project; the newest
+- `context.json` (mode 0600): `sent` (message id, chat, project; the newest
   500), `sessions` (goal, last request, last answer, task, time), `closed`
-  (automatically deleted sessions, 14 days, newest 50), `projects` (first
+  (automatically deleted chats, 14 days, newest 50), `projects` (first
   paragraph of the README). Written without a model, secrets hidden. A missing
-  or damaged file counts as empty. Deleting a session removes its texts.
+  or damaged file counts as empty. Deleting a chat removes its texts.
 - `runs.jsonl` (mode 0600): one line of numbers per run (time, project hash,
   role, model, effort, duration, turns, tokens, cost, outcome, denials, usage),
   no texts, names or paths; at most 4000 lines. Other roles: `route` (one per
@@ -85,10 +93,10 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   counted as busy), without a terminal prompt and with redacted output. `.gitignore`
   is appended to; removing lines replaces the file atomically, only if it still
   matches the preview (digest), never a symlink or a non-UTF-8 file.
-- The session view reads only the last 2 MB of a transcript. Opening a session
-  moves its progress message (reporter thread) and sends its shown request
+- The chat view reads only the last 2 MB of a transcript. Opening a chat
+  sends its shown request
   again (same request id, the old message is deleted).
-- Requests of one session are shown one at a time (`open_request`, `settle`):
+- Requests of one chat are shown one at a time (`open_request`, `settle`):
   the oldest is the front, the others are `waiting` (no message, no time limit).
   With the tidy chat a decided message is handed over to the next request; its
   allow and deny buttons count only after `TAP_GUARD`. The counter lives in
@@ -105,7 +113,7 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   are released only once the message is delivered or saved in `routes` or
   `waiting`. Files without a caption wait in memory with their entry. Runs are
   logged with role `route`.
-- Replies (`take_reply`): every message that belongs to a session is recorded
+- Replies (`take_reply`): every message that belongs to a chat is recorded
   (`send(about=sid)`, `remember`). Quotations and notes go to Claude as
   `<quoted-message>` and `<session-context>` blocks without angle brackets in
   their content; `visible()` removes them.
@@ -118,29 +126,54 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   (setting `fold`), `tile` and `fact` build the screens. If Telegram refuses the
   HTML, `post_html` tries without quotes, then as plain text. Fenced code and
   whole-line commands (`bare_command`) become monospace that copies with a tap.
-- The active session determines the active project. Looking at a project changes
-  nothing. A new session is always created in a chosen project; with only one
+- The active chat determines the active project. Looking at a project changes
+  nothing. A new chat is always created in a chosen project; with only one
   project folder it is chosen without asking.
 - Queued prompts are joined into one (`next_batch`, `joined`): up to the next
   slash command, only with the same prompt style, at most 20000 characters.
-- Every 10 minutes, if switched on, sessions unused for 12 hours are deleted
-  with their transcript. Sessions that are running or have queued or scheduled
+- Every 10 minutes, if switched on, chats unused for 12 hours are deleted
+  with their transcript. Chats that are running or have queued or scheduled
   messages are kept.
+- Decisions of the user are noted in `decided` when they are made (a quiet check
+  run: `choices` of its check; a job after a usage limit: `decided`) until a
+  "Details" has them.
+- With `tidy`, `deliver` and `finish_message` close the menu (`nav.close` while it
+  is younger than `MENU_GRACE` or waits for input; the scheduler closes it).
 - With `tidy`, only message ids the bot recorded itself, or the id of the
   message just handled, are deleted. A failed delete or edit changes nothing
   else.
-- Exactly one message carries the reply keyboard (`open_level`, state
-  `carrier`, `carrier_parts`, `level`), because a client may drop the keyboard
-  with its message. `remove_message` refuses it; the old one is deleted only
-  after the new one was sent. No other message carries a reply keyboard, also
-  not from the outbox.
+- One message carries the four fixed buttons (`send_keyboard`, state `carrier`),
+  because a client may drop the keyboard with its message. It is sent once per
+  `KEYBOARD` version and again for `/start`, never edited; `remove_message`
+  refuses it and the old one goes only after the new one was sent. No other
+  message carries a reply keyboard, also not from the outbox.
+- Menu pages are drawn by `show` with inline buttons; `bk:FALLBACK` goes back
+  along `nav`, else to the fallback. New callbacks: `bk`, `newp:PAGE` (projects
+  of New), `npl:ID:PAGE` (projects for a kept message), `projs:PAGE`,
+  `tasks:PAGE`, `stp:PAGE` (styles), `stops`, `dt:ID`, `rq:ID:m` and `rq:ID:b`
+  (More and back), `pj:ID:l:0` (choose an offer), `ap:l:PAGE`. `lv:*` buttons of
+  earlier versions open the matching page; lists have 6 entries a page.
+- Cards: after a run `next_card` sends at most one (plan, offer, idea, finished
+  version); the rest stays unmarked and is listed in Needs you. An offer is
+  final once marked `shown`. An open task check is its own card.
+- Sound: `send`, `notice` and `show` are silent unless `sound=True`; only answers,
+  questions, permission requests and errors ring.
+- Colours are never stored: `keyboard` derives them from the callback
+  (`button_style`), one green or blue button per message. If Telegram refuses
+  `style`, `api` repeats once without and remembers it in `nostyle`.
 - Reply buttons only send their text. Fixed labels are in `BUTTONS`, the others
   in state `keys` (text to callback data, newest 300), written before the
-  keyboard is sent. An unknown text that looks like a session button is refused
+  keyboard is sent. An unknown text that looks like a chat button is refused
   instead of going to Claude.
 - Only the reporter thread replaces the progress message (`Progress.move`);
-  `end_progress` also covers a run that ends during the move. A move happens at
-  most every 2 s.
+  `end_progress` also covers a run that ends during the move. With Tidy chat off an old
+  progress message is not deleted but edited to a last line (`retire_progress`). A move happens at
+  most every 2 s, and only after the user wrote to that chat.
+- `submit(line=, move=)` notes in `arrivals` (memory only) what the work message
+  says about a prompt and its undo; `take_arrivals` hands them to the run of
+  that prompt. Routed messages of one batch are merged into the newest move.
+  `hold_for_limit` renames the prompts, so that they are found again. Without a
+  work message the undo is sent as a notice.
 - A progress message is edited by its own thread, at most every 4 s (more slowly
   after a Telegram 429), so Claude's output is always read.
 - The prompt style is appended to the user message as a
@@ -149,17 +182,17 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Answer buttons (`qa:TOKEN:INDEX`): `split_reply` takes the closing
   `[[reply: …]]` line out of Claude's text (also in history), `yes_no` is the
   fallback. An entry in `replies` is taken once under the lock; `submit`,
-  `deliver` and deleting a session remove it and the buttons.
+  `deliver` and deleting a chat remove it and the buttons.
 - Command rules reach Claude as `permissions` in `--settings`. Rules with hours
   and deny rules for Bash are also checked by a `PreToolUse` hook,
   `bot.py --hook <base64 JSON>`, which reads no environment and no state. The
   JSON is a list of rules, or `{"rules": […], "agents": {…}}`; for `Agent` calls
   the hook then fills a missing model or effort (`updatedInput`) and refuses
-  calls made inside a subagent. It runs before every matching tool, so only
+  calls made inside a helper. It runs before every matching tool, so only
   the few modules it needs are imported before it exits.
 - Git settings (`<git-rules>`, projects with Git) and work settings
   (`<work-rules>`, all projects) are appended to the user message only when the
-  session has not got them yet (one hash for both; again after compaction);
+  chat has not got them yet (one hash for both; again after compaction);
   `visible()` removes them.
 - `bot.py --roadmap CMD` is a tool without settings and state (exit codes: 0 ok,
   1 refused or open tasks, 2 usage, 3 not found, 4 file unusable, 5 locked,
@@ -193,7 +226,7 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   denies editing `ROADMAP.json` and the state folder. In phase `check` the edit
   tools, `git commit` and `git push` are denied too, in the normal work mode.
   In phase `plan` every run
-  of the session (also queued and typed messages) has
+  of the chat (also queued and typed messages) has
   `--permission-mode default`, and `Edit`, `Write`, `NotebookEdit` and
   `ExitPlanMode` are denied by permission rules and by the hook. Only
   approve-and-start or "End planning" end the phase.
@@ -210,13 +243,13 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   and a per-run `BOT_KEY`.
 - Offers: `<project-rules>` is added when the setting is on and there is another
   project. An offer is saved when the tool is called and shown after the run
-  (buttons `pj:`); `npa:` starts one session per project named in a waiting
+  (buttons `pj:`); `npa:` starts one chat per project named in a waiting
   message.
 - Term bot: only the running bot
   opens the term bot's socket. `hello` (2 s) at start, when settings open and every
   sixth poll. A request is saved as `sending` before it is sent and never sent
   again. Results become jobs of kind `termbot`; they run alone, after a `limit`
-  job of the session. `<termbot-rules>` is appended last, only while active.
+  job of the chat. `<termbot-rules>` is appended last, only while active.
 - Usage comes from `rate_limit_event` in the stream and from
   `claude -p /usage` (in an empty directory, at most every 5 minutes, or every
   30 s with Refresh).
@@ -231,16 +264,18 @@ Optional:
 - `PROJECTS_DIR` (default `~/projects`)
 - `STATE_DIRECTORY` (set by systemd)
 - `MAX_PARALLEL` (default 3): tasks running at the same time, others wait
-- `COMMIT_CHECK`: program whose non-zero exit code makes Status show
+- `COMMIT_CHECK`: program whose non-zero exit code makes the Git page show
   "Commit/push: blocked" and keeps the bot from asking for a commit
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
 - `ROUTE_MODEL` (`haiku`, `sonnet` or `off`, default `haiku`): default of the
-  setting "Choosing the session"
+  setting "Choosing the chat"
 - `TASK_EVERY` (default 60 s), `PUSH_POLL` (default 300 s): looks at open task
   checks and at Git while a commit or push is missing
 - `PILOT_EVERY` (default 60 s): steps of the autopilot; `PILOT_NIGHT=off`: its
   summaries also at night (tests)
+- `MENU_GRACE` (default 60 s): a menu used more recently stays open after an
+  answer until it has been idle this long
 - `TAP_GUARD` (default 1 s): see requests under Behaviour; lower only for tests
 - `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
   (default 10 s between status checks; lower only for tests)
@@ -252,4 +287,4 @@ Optional:
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
-`ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT` or `TAP_GUARD`.
+`ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD` or `MENU_GRACE`.

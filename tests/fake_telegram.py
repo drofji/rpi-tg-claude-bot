@@ -5,9 +5,15 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def styles(markup):
+    """The colour of each inline button, None without one, in reading order."""
+    return [b.get("style") for row in markup.get("inline_keyboard", []) for b in row]
+
+
 class FakeTelegram:
     def __init__(self):
         self.calls = []        # (method, params) of every successful call
+        self.history = []      # like calls without getUpdates, never cleared by a test
         self.updates = []
         self.faults = {}       # method -> list of "429", "502", "drop", "400"
         self.files = {}        # file_id -> bytes
@@ -16,6 +22,10 @@ class FakeTelegram:
         self.next_update = 1
         self.next_message = 100
         self.chat = {}         # message id -> what the user sees: from, text, buttons, keyboard
+        self.no_style = False  # True: refuse button colours, as an old Bot API would
+        self.refused = []      # (method, description) of refused calls
+        self.reject = None     # refuse new messages whose text contains this
+        self.reject_edit = None    # refuse edits whose new text contains this
         self.keyboard = None   # (message id, button texts) the client shows below the chat
         fake = self
 
@@ -58,6 +68,8 @@ class FakeTelegram:
                     return self.reply(400, {"ok": False, "description": "Bad Request"})
                 refused = fake.refusal(method, params)
                 if refused:
+                    with fake.cond:
+                        fake.refused.append((method, refused))
                     return self.reply(400, {"ok": False, "description": refused})
                 result = fake.result(method, params)
                 time.sleep(fake.delays.get(method, 0))    # the call hangs
@@ -78,6 +90,12 @@ class FakeTelegram:
 
     def refusal(self, method, params):
         """Why the real Telegram would refuse to change a message, or None."""
+        if self.no_style and any(styles(params.get("reply_markup", {}))):
+            return "Bad Request: BUTTON_STYLE_INVALID"
+        if method == "sendMessage" and self.reject and self.reject in params.get("text", ""):
+            return "Bad Request: refused"
+        if method == "editMessageText" and self.reject_edit and self.reject_edit in params.get("text", ""):
+            return "Bad Request: refused"
         with self.cond:
             message = self.chat.get(params.get("message_id"))
             if method in ("editMessageText", "editMessageReplyMarkup", "deleteMessage") and message:
@@ -91,7 +109,10 @@ class FakeTelegram:
         if method in ("sendMessage", "sendDocument"):
             self.chat[self.next_message] = {
                 "from": "bot", "text": params.get("text", "(file)"), "deleted": False,
-                "buttons": markup.get("inline_keyboard", []), "keyboard": "keyboard" in markup}
+                "buttons": markup.get("inline_keyboard", []), "keyboard": "keyboard" in markup,
+                "silent": bool(params.get("disable_notification"))
+                or 'name="disable_notification"\r\n\r\ntrue' in params.get("body", ""),
+                "styles": styles(markup)}
             if "keyboard" in markup:    # like a client: the newest one is shown
                 self.keyboard = (self.next_message, [[b["text"] for b in row] for row in markup["keyboard"]])
             return
@@ -105,6 +126,7 @@ class FakeTelegram:
         elif method.startswith("editMessage"):
             message["text"] = params.get("text", message["text"])
             message["buttons"] = markup.get("inline_keyboard", [])
+            message["styles"] = styles(markup)
 
     def user_message(self, text):
         with self.cond:
@@ -134,6 +156,7 @@ class FakeTelegram:
                 self.next_message += 1
                 params["message_id_sent"] = self.next_message
             self.calls.append((method, params))
+            self.history.append((method, params))
             self.track(method, params)
             self.cond.notify_all()
             if method == "getFile":

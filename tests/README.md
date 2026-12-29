@@ -10,6 +10,21 @@ python3 -m unittest discover -s tests
   and the clock are passed to the constructor. Also the client side in `bot/updates.py`.
 - `test_repo.py`: syntax, `systemd-analyze verify`, and a search for private data
   and non-English text.
+- `test_bot.py` compiles `bot.py` once into a temporary folder and every started
+  bot runs that code (removed at the end); a changed bot is picked up by the next
+  test run, not by one that is already running.
+- After every test with a bot, `check_chat()` looks at all messages it sent or
+  edited: at most 4 buttons (10 on menu pages), one green or blue button, delete
+  buttons alone, menus, progress, files and the keyboard silent, one icon a
+  line, no internal words (chat, not session) outside code, and no other reply
+  keyboard than the four buttons. A test that must break a rule sets
+  `unchecked` to its number and says why.
+- `fake_telegram.py` keeps every message with `silent` and `styles`;
+  `no_style = True` refuses button colours like an older Bot API. `history` is
+  never cleared.
+- `UpdateFrom018Tests` starts the bot on a full state of 0.18.0 and 0.19.0;
+  `CleanChatTests` checks what stays in the chat after a run, and that nothing
+  is deleted with Tidy chat off.
 - `fake_*.py` and the other tests: the bot itself, against local stand-ins. In a
   prompt, `roadmapplan:ID`, `roadmapdone:ID`, `taskdone:ID`, `tasknow`, `suggest`
   and `verdict:ID:ok|bad|see` make `fake_claude.py` call the

@@ -5,40 +5,39 @@ Telegram chat. The bot serves exactly one Telegram user.
 
 ## Features
 
-- Commands only you may run can go to a term bot for your approval
-  ([Commands to the term bot](#commands-to-the-term-bot))
-- A message meant for other projects: Claude can offer to start sessions there
-  ([Prompts for other projects](#prompts-for-other-projects))
+- Just write: the message goes to the chat it belongs to, or the bot asks
+  ([Choosing the chat](#choosing-the-chat)).
+- Four fixed buttons and one menu; sound only for answers, questions and errors.
+- Answers start with Claude's text; steps, files and limits are under `Details`.
 - Projects (folders under `~/projects`: new local folder, new Git repository or
-  clone) and several
-  sessions per project; history, export, rename, delete; Claude compacts
-  long sessions by itself.
-- Sessions of all projects in one list, grouped by project.
-- Reply to a message of the bot to write to its session ([Replies](#replies)).
-- Just write: the message goes to the session it belongs to, or the bot asks
-  ([Choosing the session](#choosing-the-session)).
-- Sessions unused for 12 hours are deleted automatically (can be switched off).
-- Messages are queued per session and go to Claude together when it is free; a
-  limited number of sessions run in parallel.
-- A roadmap per project: versions and tasks, planned with Claude and started
-  only after your approval.
+  clone) and several [chats](#chats) per project; history, export, rename,
+  delete; Claude compacts long chats by itself.
+- Reply to a message of the bot to write to its chat ([Replies](#replies)).
+- Chats unused for 12 hours are deleted automatically (can be switched off).
+- Messages are queued per chat and go to Claude together when it is free; a
+  limited number of chats run in parallel.
+- Tasks per project in versions, planned with Claude and started only after your
+  approval.
 - Tasks are recorded, checked and closed for you; done means committed and
-  pushed ([Tasks](#tasks)).
+  pushed ([Checking tasks](#checking-tasks)).
 - Autopilot, off by default: approved tasks start by themselves while your
   limits allow it ([Autopilot](#autopilot)).
 - A Git page per project, `.gitignore` templates and scripted tips.
 - Settings for all projects or one, command rules, Git rules.
-- Work settings: subagents and their models, own instructions, profiles.
+- Work settings: helpers and their models, own instructions, profiles.
 - Claude's requests for permission and its questions as buttons.
+- A message meant for other projects: Claude can offer to start chats there
+  ([Messages for other projects](#messages-for-other-projects)).
+- Commands only you may run can go to a term bot for your approval
+  ([Commands to the term bot](#commands-to-the-term-bot)).
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
-- Live progress while Claude works, and the list of steps afterwards.
 - Prompt styles, built in or your own.
 - 5-hour and weekly usage with the time until reset.
-- Scheduled messages ("Send later", `/in`, `/at`); after a usage limit the task
+- Messages for later (`Later`, `/in`, `/at`); after a usage limit the task
   continues by itself once the limit resets.
 - File uploads; optional local transcription of voice messages ([`voice/`](voice)).
 - Survives network loss and restarts: undelivered answers are sent later,
-  interrupted tasks get a "Continue" button.
+  interrupted chats get a "Continue" button.
 - Updates from the chat or the command line, with automatic rollback.
 
 ## Requirements
@@ -99,51 +98,66 @@ listed in [`bot/README.md`](bot/README.md).
 
 ## Commands and buttons
 
-The buttons below the chat are a nested menu. One message carries them; it is
-replaced when you move to another level, and `⬅️` / `🏠` buttons name where they
-lead. `/menu` or `/start` bring the menu back if it is ever missing.
+Four buttons stay below the chat: `💬 Chats`, `➕ New`, `🔔 Needs you` and
+`☰ Menu`. One message of the bot carries them. It stays in the chat, because
+Telegram drops the buttons together with their message. `/start` sends it again
+if they are ever missing.
 
-- **Main:** `🗺 Tasks`, `📁 Projects` / `🔔 Needs you`, `⛔ Stop` / `🌙 Autopilot`, `⋯ More`.
-  Its text shows project, session, mode, running tasks, limits and how much
-  waits for you.
+Everything else is one menu message with buttons under it. A tap edits it in
+place, `⬅️ Back` returns to where you came from.
+
+- **Menu:** the active chat, running chats and limits; `🗺 Tasks`, `📁 Projects`,
+  `🌙 Autopilot`, `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. A Stop button
+  appears only while something runs and says what it stops.
 - **🔔 Needs you:** open questions and requests, plans to approve, tasks to
-  check or commit, kept messages, ideas, offers and interrupted sessions.
-- **🗺 Tasks:** one line per project with a roadmap (open, in progress, waiting
-  for approval) and a button for up to 8 of them.
-- **💬 Sessions:** the 6 last used sessions, `📋 All sessions`, `➕ New`.
-- **A session:** `📜 History`, `✏️ Rename` / `🗑 Delete`,
-  `➕ New here`, `⛔ Stop` (and `▶️ Continue` after an interruption).
-- **📁 Projects:** up to 8 projects, `➕ New project`, `📋 All projects`.
-- **A project:** its 5 newest sessions, `➕ New here`, `🌿 Git`, `📄 .gitignore`,
-  `⚙️ Project settings`, `🗺 Roadmap`, `💡 Tips`.
-- **🎛 Settings** and **⚙️ Project settings:** the groups; a group opens as a
-  page with buttons under the message, edited in place.
-- **⋯ More:** `💬 Sessions`, `➕ New`, `🎛 Settings` / `⏰ Send later`,
-  `🕒 Scheduled`, `📊 Usage` / `🔄 Updates`, `ℹ️ Status`, `❓ Help`. Cloning is in
-  the project choice and under `➕ New project`.
+  check or commit, kept messages, ideas, offers and interrupted chats.
+- **💬 Chats:** grouped by project, the most recently used project first, 6 a
+  page. **➕ New:** pick a project, then write.
+- **A chat:** its state and last exchange; what applies of `▶️ Continue`,
+  `⛔ Stop`, the open question, `✅ End planning`, `💾 Commit`, `📜 History`,
+  `✏️ Rename`, `📁 Project` and `🗑 Delete`.
+- **📁 Projects:** 6 a page and `➕ New project` (local folder, Git or clone).
+- **A project:** up to 3 chats, `💬 All chats`, `➕ New here`, `🗺 Tasks`,
+  `🌿 Git`, `⚙️ Settings`, `💡 Tips`.
+- **⚙️ Settings:** six groups and `🔄 Updates`; a project has its own settings.
 
-Commands: `/menu`, `/projects`, `/new`, `/sessions`, `/rename`, `/history`,
-`/compact`, `/delete`, `/stop`, `/status`, `/mode`, `/newproject`, `/clone`,
-`/in`, `/at`, `/jobs`, `/settings`, `/style`, `/usage`, `/roadmap`, `/help`.
+Commands: `/menu`, `/projects`, `/new`, `/sessions` (the chats), `/rename Title`,
+`/history`, `/compact`, `/delete`, `/stop`, `/status` (opens the menu), `/mode`,
+`/newproject Name`, `/clone URL` (without a URL the bot asks), `/in 5h Text`,
+`/at 18:30 Text`, `/at 24.12. 09:00 Text` (at most 365 days ahead; without text
+Claude continues where it left off), `/jobs`, `/settings`, `/style`, `/usage`,
+`/roadmap`, `/help`. Any other text, including other slash commands, goes to
+Claude.
 
-Settings shows one line of current values per group:
-🤖 Model & style (work mode, main model, thinking effort, prompt style; by
-default Opus and medium), 👥 Subagents, 📝 Working habits, 🌿 Git,
-🔐 Permissions (command rules) and 🧹 Chat & sessions (auto-delete, longest task
-time, Tidy chat, progress detail). Every option page explains the setting; after
-a choice you return to the group with `✅ Saved`.
+Compaction needs no button: Claude Code compacts a long chat by itself, and
+`/compact [words]` still does it by hand. What matters is kept outside the chat:
+[progress notes](#progress-notes) on tasks and, if you have connected one, a
+[memory tool](#memory-tool).
+
+Only answers, questions, permission requests and errors make a sound; menus,
+progress, cards and files arrive silently. Buttons that go on are green, others
+that matter blue, those that stop or delete red. Colours depend on your Telegram
+app; older apps show plain buttons.
 
 ## Answers and screens
 
-Screens and answers are made of short blocks (quotes) with bold labels, so that
-they fit a phone. An answer starts with its status, the session title and one
-line with project, time and counters. An answer of more than 900 characters or
-22 lines shows its beginning; the rest is in parts that open with a tap, one per
-heading. Code stays outside them, so it can be copied, and a closing question
-stays visible. Shell commands arrive as monospace text that copies with a tap,
-without a final newline or a leading `$`. Errors are never folded. Settings → Chat & sessions → `Long
-answers` → `full` shows everything open. Claude's lists and tables are shown as
-readable lines.
+Screens and answers are made of short blocks, so that they fit a phone. An answer
+starts with Claude's own text and ends with a quiet line: project, chat title and
+time. `🔎 Details` opens the decisions, changed files, number of commands and
+helpers, steps and limits inside that message; a second tap closes it. While open
+it can also offer `↪️ Open chat` and `↩️ Wrong chat`. The last 30 are kept.
+Limits show below the text only from 80 %. Errors start with `⚠️`, are never
+folded and offer `🔁 Retry`.
+
+An answer of more than 900 characters or 22 lines shows its beginning; the rest
+is in parts that open with a tap, one per heading. Code stays outside them, so it
+can be copied, and a closing question stays visible. Shell commands arrive as
+monospace text that copies with a tap, without a final newline or a leading `$`.
+Settings → Chats → `Long answers` → `full` shows everything open.
+
+After an answer at most one **card** follows: a plan to approve, work for other
+projects, an idea or a finished version. It says how many more wait in
+`🔔 Needs you`.
 
 ## Answer buttons
 
@@ -154,8 +168,8 @@ the bot hides that line and shows the buttons. Without it, a closing yes-or-no
 question gets `Yes` / `No` (also in Russian or German). Open questions and "or"
 questions get none.
 
-A tap sends the answer, with the question quoted, to the session that asked,
-also if another one is active. The buttons stop counting as soon as that session
+A tap sends the answer, with the question quoted, to the chat that asked,
+also if another one is active. The buttons stop counting as soon as that chat
 gets a new message or answer or is deleted, and none are shown while messages
 are still waiting. Switch: Settings → Working habits → `Answer buttons` (on by
 default, can differ per project).
@@ -163,56 +177,70 @@ default, can differ per project).
 ## Replies
 
 A Telegram reply to a message of the bot, or to one of your own that went to a
-session, is delivered to that session: text, files, voice messages and albums.
-The active session stays as it is; `→ project · title` shows where the reply
-went. A reply to an open question answers it. Claude also gets the passage you
-replied to (the part you selected, or the message unless it is the session's
-latest answer; at most 500 characters), marked as a quotation. A reply to a
-session that was deleted automatically starts a new one with short notes of the
-old one; after a deletion by you there are no notes. A reply to a message the
-bot does not know (it keeps the newest 500) counts as a normal message. A
-pending input of the bot is not cancelled by a reply.
+chat, is delivered to that chat: text, files, voice messages and albums. The
+active chat stays as it is; the line below the answer names the chat. A reply to
+an open question answers it. Claude also gets the passage you replied to (the
+part you selected, or the message unless it is the chat's latest answer; at most
+500 characters), marked as a quotation. A reply to a chat that was deleted
+automatically starts a new one with short notes of the old one; after a deletion
+by you there are no notes. A reply to a message the bot does not know (it keeps
+the newest 500) counts as a normal message. A pending input of the bot is not
+cancelled by a reply.
 
 If the bot stops while it handles a message, it does not repeat it by itself:
 after the start it offers `🔁 Send again` or `✖️ Dismiss`.
 
-## Choosing the session
+## Choosing the chat
 
-A plain message goes to the session it belongs to. The active session, which the
-keyboard buttons act on, does not change; `→ project · title` shows the way.
-Simple rules decide first and cost nothing: a reply, an album, the only
-session, a session you have just opened, the rest of a split text, a short
-follow-up. Otherwise the simplest Claude model is asked once (about 3 s). For
-that your message and short notes on projects and sessions (title, last request
-and answer, recognised secrets hidden) go to Claude, and the call uses your
-limit. It can only choose a target; it never starts commands or approvals.
+A plain message goes to the chat it belongs to. The active chat, which the
+buttons act on, does not change.
+Simple rules decide first and cost nothing: a reply, an album, the only chat, a
+chat you have just opened, the rest of a split text, a short follow-up. Otherwise
+the simplest Claude model is asked once (about 3 s). For that your message and
+short notes on projects and chats (title, last request and answer, recognised
+secrets hidden) go to Claude, and the call uses your limit. It can only choose a
+target; it never starts commands or approvals.
 
 - If it is unsure, the bot asks `📍 Where does this belong?` and keeps the
   message until you choose.
-- `↩️ Wrong place` moves the message: a queued one is removed from the wrong
-  session, a task running for it alone is stopped. Otherwise that session has
-  already worked on it and its changes stay.
+- A message that went to another chat than the active one can be moved with
+  `↩️ Wrong chat`, below its progress message and later in `Details` of the
+  answer. A queued one is removed from the wrong chat, a task running for it
+  alone is stopped. Otherwise that chat has already worked on it and its changes
+  stay. Several such messages taken together are moved together.
 - A file without a caption waits for your next words.
-- If no model answers, the message goes to the active session, and the bot says
-  so.
+- If no model answers, the message goes to the active chat, and the bot says so.
 
-Settings → Chat & sessions → `Choosing the session` (common only):
-`Simplest model (Haiku)` (default), `Sonnet` or `Off, always the active one`. If
-the chosen model fails, the other one is tried. The default can be set with
-`ROUTE_MODEL` (`haiku`, `sonnet`, `off`).
+Settings → Chats → `Choosing the chat` (common only): `Simplest model (Haiku)`
+(default), `Sonnet` or `Off, always the active one`. If the chosen model fails,
+the other one is tried. The default can be set with `ROUTE_MODEL` (`haiku`,
+`sonnet`, `off`).
 
-## Sessions
+## Chats
 
-Opening a session shows its state (working, waiting for your answer, queued,
-paused by a usage limit, interrupted or idle), your last message and Claude's
-last answer, both shortened (`📜 History` shows more). A working task's progress
-message and open questions move below it. In lists `⏳` marks a working session
-and `❓` one that needs your answer.
+A chat is one conversation with Claude in a project. The active chat also sets
+the active project; opening a project changes nothing.
+
+Opening a chat shows its state (working, waiting for your answer, queued, paused
+by a usage limit, interrupted or idle), your last message and Claude's last
+answer, both shortened (`📜 History` shows more). Open questions of a working
+chat move below it. In lists `⏳` marks a working chat, `❓` one that needs your
+answer and `✅` the active one.
+
+`➕ New` asks for the project (with only one it starts at once). A message, file
+or voice message sent while no chat is open is kept until you choose the project,
+then sent there; `✖️ Don't send` drops it.
+
+Auto-delete (on by default) removes chats unused for 12 hours together with their
+history, without a message. Running chats and chats with queued or later messages
+are kept, as are chats of open task checks. Chats of finished tasks are closed
+and go after 12 hours in any case. After the update that added this, and after
+switching it on again, nothing is deleted for 12 hours.
 
 ## .gitignore
 
 `🌿 Git` → `📄 .gitignore` shows the rules that are in the file now. Templates
-matching the project come first (`💡 recommended`), marked `✅` complete, `◐`
+matching the project come first (`recommended`), marked `✅` complete, `◐`
 partly or `➕` not added. A template page shows which lines are there, which are
 covered by another rule and which are new; adding only appends the new ones.
 `Remove these lines` removes only lines below the heading the bot wrote, and
@@ -221,62 +249,35 @@ the same files. Both show the lines first and ask.
 
 ## Tidy chat
 
-On by default (Settings → Chat & sessions → Tidy chat). It keeps the chat short:
+On by default (Settings → Chats → Tidy chat). It keeps the chat short:
 
-- Old menu messages are removed: there is the message with the keyboard and at
-  most one page with buttons. Tapped button texts, commands and short answers to
-  the bot's own questions are removed once they worked. Short remarks replace
-  each other.
-- Claude's questions share one message, which ends as a short result. A decided
-  permission or plan shrinks to one line. The progress message moves below it
-  and shows what you chose. The answer sums up the decisions, and their
-  messages are removed. A stopped or failed task keeps them.
-- A queued message moves the progress message down, which lists what waits.
-  When the task ends, all waiting messages are sent as one prompt (commands run
-  alone; `Settings` → `Chat & sessions` → `Queued messages` → `one by one` turns
-  this off). A message with the time tells which ones were taken and how many.
-- Voice messages become their
-  text, files sent in a row share one `Saved` message, and Git and clone jobs
-  turn their waiting message into the result.
+- There is one menu: a new one removes the old one. Tapped button texts,
+  commands and short answers to the bot's own questions are removed once they
+  worked. Short remarks replace each other.
+- A decided request, question or card is removed. The decisions are listed in
+  `Details` of the answer; a stopped or failed task keeps them there too. After a
+  usage limit or a restart they are in `Details` of that message, and for a task
+  check on its card.
+- When an answer arrives, an open menu closes. One you used in the last minute
+  closes once it has been idle for a minute; one that waits for your text stays.
+- Files that only belong to a request or a page (long plan, list of changed
+  files) go with it. Files you ask for stay.
+- Only a message you write moves the progress message down; it says how many
+  wait. When the task ends, all waiting messages are sent as one prompt
+  (commands run alone; `Settings` → `Chats` → `Queued messages` → `one by one`
+  turns this off).
+- Voice messages become their text, files sent in a row share one `Saved`
+  message.
 
 Your messages to Claude, its answers and warnings are never removed. Telegram
 lets bots delete messages only for 48 hours; an older menu just loses its
-buttons. Switched off, every message stays.
-
-The active session determines the active project.
-
-- `➕ New` asks in which project the new session should start (with only one
-  project it starts at once).
-- A message, file or voice message sent while no session is active is kept until
-  you choose the project, then sent there. `Cancel` discards it.
-- Opening a project changes nothing; only opening or creating a session does.
-- `📋 All sessions` lists the sessions of all projects, grouped by project, the
-  most recently used project first.
-
-Auto-delete (on by default) removes sessions unused for 12 hours together with
-their history, without a message. Running sessions and sessions with queued or
-scheduled messages are kept, as are sessions of open task checks. Sessions of
-finished tasks are closed and go after 12 hours in any case. After the update that added this, and after
-switching it on again, nothing is deleted for 12 hours.
-
-- `/menu`, `/projects`, `/new`, `/sessions`, `/history`, `/status`, `/mode`
-- `/settings`, `/style`, `/usage`, `/help`
-- `/rename Title`, `/compact`, `/delete`, `/stop`
-- `/newproject Name`, `/clone URL` (without a URL the bot asks for it)
-- `/in 5h Text`, `/at 18:30 Text`, `/at 24.12. 09:00 Text`, `/jobs`
-  (at most 365 days ahead; without text Claude continues where it left off)
-
-Any other text, including other slash commands, goes to Claude.
-
-Compaction needs no button: Claude Code compacts a long session by itself, and
-`/compact [words]` still does it by hand. What matters is kept outside the
-session: [progress notes](#progress-notes) on roadmap tasks and, if you have
-connected one, a [memory tool](#memory-tool).
+buttons. Switched off, nothing is deleted: decided cards and old progress
+messages keep a short last line.
 
 ## Settings
 
-`🎛 Settings` holds the common values for all projects. A project can differ:
-`📁 Projects` → project → `⚙️ Project settings`. It lists what differs from the
+`Menu` → `⚙️ Settings` holds the common values for all projects. A project can differ:
+`📁 Projects` → project → `⚙️ Settings`. It lists what differs from the
 common settings; in its groups `📌` marks a value only this project has.
 `Use the common value` and `Reset all to common` go back.
 
@@ -288,15 +289,15 @@ Blocked hours use the system's local time and accept own input such as
 
 ## Work settings
 
-`👥 Subagents` and `📝 Working habits` set how Claude works, for all projects or
+`👥 Helpers` and `📝 Working habits` set how Claude works, for all projects or
 one:
 
-- **Subagents**: Delegate the work (default), Claude decides or None.
-- **Subagent** model and effort (Sonnet, low) and **planner** model and effort
-  (Opus, high). The planner values also apply to sessions that plan a roadmap
+- **Helpers**: Delegate the work (default), Claude decides or None.
+- **Helper** model and effort (Sonnet, low) and **planner** model and effort
+  (Opus, high). The planner values also apply to chats that plan a
   task; there `Like the main session` means the main model and effort.
-  For subagents `Like the main session` sets nothing.
-- Subagents at once (2), subagents of subagents (no), plan big tasks first
+  For helpers `Like the main session` sets nothing.
+- Helpers at once (2), helpers of helpers (no), plan big tasks first
   (yes), short answers for the phone (yes: Claude is asked to answer on one screen), check work before finishing (yes),
   keep READMEs current (no), [answer buttons](#answer-buttons) (yes).
 - **Claude inside Claude** (`claude` run in the shell): ask (default), allow or
@@ -306,16 +307,16 @@ one:
 - **Profiles**: 💸 Sparing (the defaults), ⚖️ Balanced, 🔬 Thorough, 🧍 Alone.
   The values are shown before they are set.
 
-Claude gets these as text with the first message of a session, again after a
+Claude gets these as text with the first message of a chat, again after a
 change or a compaction. On top of that the bot enforces by script: `None` denies
-the `Agent` tool, nested subagents are refused, and a missing model or effort of
-`general-purpose`, `claude`, `Explore` and `Plan` subagents is filled in (values
-Claude chose stay). The number of subagents at once is **only asked of Claude**,
+the `Agent` tool, nested helpers are refused, and a missing model or effort of
+`general-purpose`, `claude`, `Explore` and `Plan` helpers is filled in (values
+Claude chose stay). The number of helpers at once is **only asked of Claude**,
 not enforced.
 
-These are on by default, also after an update: Claude delegates to subagents and
+These are on by default, also after an update: Claude delegates to helpers and
 asks before it runs `claude`. This changes how your limits are used; choose
-`Subagents` → `None` or `Claude decides` if you prefer.
+`Helpers` → `None` or `Claude decides` if you prefer.
 
 ## Projects and Git
 
@@ -344,28 +345,28 @@ touched. With `Private dot files`, your `!` exceptions are repeated after `.*`.
 or remote, and files that look like secrets. Each can be hidden per project.
 The checks are simple file name rules and can miss things.
 
-## Roadmap
+## Task list
 
-`🗺 Roadmap` (project and session pages, or `/roadmap`) keeps versions and tasks
+`🗺 Tasks` (menu and project pages, or `/roadmap`) keeps versions and tasks
 of a project in `.claude/ROADMAP.json`. The order of the versions is the order of
 work. If Git does not ignore the file, the screen warns and offers to fix
 `.gitignore`; it is never changed silently.
 
 - `➕ Add`: the first line is the title, more lines describe the task.
 - `📝 Plan now`: Claude reads the code, asks what it cannot find out and saves a
-  plan (goal, done when, steps). Meanwhile the session cannot edit files.
+  plan (goal, done when, steps). Meanwhile the chat cannot edit files.
 - The plan arrives as a message: `✅ Approve and start`, `✅ Approve only`,
-  `✏️ Change` or `➡️ Later version`. An approval counts for exactly that plan;
+  `✏️ Change` or `Later version`. An approval counts for exactly that plan;
   any later change of title, text or plan voids it.
-- `🔓 End planning` unlocks the session without approving anything.
+- `✅ End planning` unlocks the chat without approving anything.
 - A task page shows everything about a task, also of done or dropped tasks and
   closed versions, including its history.
 - `☑️ Already done` on a task that is not started yet (idea, being planned or
   planned) marks it done after a second tap, for work that happened outside the
-  roadmap. The bot checks neither the work nor Git. `↩️ Reopen` takes it back.
+  bot (the task page says `Done outside the bot`). The bot checks neither the work nor Git. `↩️ Reopen` takes it back.
 - `🗑 Delete` on a task page removes the task and its approval for good, after a
   confirmation (`✖ Drop` keeps it in the history instead). Its number is not used
-  again. A session bound to the task is released; while it still has work, stop
+  again. A chat bound to the task is released; while it still has work, stop
   it first.
 - When the last task of a version is done, closing is offered. Closing makes no
   tag, release or version bump; open tasks are moved first.
@@ -373,9 +374,9 @@ work. If Git does not ignore the file, the screen warns and offers to fix
 Claude uses the same data through a command of the bot, for example
 `/usr/bin/python3 -I /path/to/bot.py --roadmap list`. It can add, plan and start
 an approved task, and report it done; the bot decides whether it is (see
-[Tasks](#tasks)). Approving, closing and deleting are only yours. `done`, direct
+[Checking tasks](#checking-tasks)). Approving, closing and deleting are only yours. `done`, direct
 `start`, orders, ideas and verdicts work only inside a run of the bot. `start`
-binds the session to the task; a session bound to another open task is refused.
+binds the chat to the task; a chat bound to another open task is refused.
 
 A project with `.claude/issues.json` or `.claude/issues.py` has its own tracker:
 the bot only shows it, runs its release check and can start a discussion.
@@ -386,43 +387,43 @@ While working on a task, Claude records after each step what is done, what was
 decided and what comes next (`bot.py --roadmap note ID`, text on standard
 input, at most 500 characters; the last 20 are kept). Recognised passwords and
 tokens are blanked out. Notes do not change the status or your approval. The task
-page and `show ID` list them; a new or compacted session of the task gets them
-again with the plan. The session that checks a task does not.
+page and `show ID` list them; a new or compacted chat of the task gets them
+again with the plan. The chat that checks a task does not.
 
 ## Memory tool
 
 If a connected MCP server offers both `mem_search` and `mem_save`, the bot notes
 this for the project (from the next message on) and asks Claude to search it
 before larger work and to save lasting decisions, pitfalls and your wishes
-there. Progress and plans stay in the roadmap. Autopilot runs and task checks
+there. Progress and plans stay in the task list. Autopilot runs and task checks
 are not asked. The bot writes nothing into it itself and installs nothing;
 without such a server nothing changes.
 
-## Tasks
+## Checking tasks
 
 - **Recording:** for a small, clear change Claude records your order as a task
   ("Direct order") and starts at once. Larger work is added, planned and waits
   for your approval. A title much like an open task is refused.
-- **Checking:** a direct order is checked by its own session. An approved plan is
-  checked by a second session that cannot edit, commit or push and reports on
-  every acceptance point. A failed point goes back to the work session. After two
+- **Checking:** a direct order is checked by its own chat. An approved plan is
+  checked by a second chat that cannot edit, commit or push and reports on
+  every acceptance point. A failed point goes back to the work chat. After two
   verifications you decide: one more round, accept, or say what to do. A task
   that waits for commit and is reported done with changed files is checked
-  again. A checking session may also not stash, reset, check out, rebase, merge
+  again. A checking chat may also not stash, reset, check out, rebase, merge
   or pull. The message about a finished task counts only the points a check
   found true, else it says who vouched for it.
 - **Your check:** what only a person can judge comes to you with `✅ Correct` and
   `❌ Wrong`. After `❌`, or as a reply to that message (text, file or voice),
-  what you write goes to the session and the task is in progress again. The
+  what you write goes to the chat and the task is in progress again. The
   approval stays.
 - **Git:** done means committed and pushed; the bot asks the server itself
   (`git ls-remote`). Files that were changed before the task and are unchanged
-  do not count, nor does the roadmap file. Without a repository or remote that
+  do not count, nor does the task list file. Without a repository or remote that
   part is not needed. If something is missing, one message offers
   `💾 Commit and push` (only then does the bot ask Claude to do it, and only when
   your settings and the machine's lock allow it), `Not part of it` and
   `✅ Done without it`. The bot never commits or pushes itself.
-- **Closing:** the session of a finished task is closed, unless something of it
+- **Closing:** the chat of a finished task is closed, unless something of it
   is still open. If only answer buttons keep it open, it is closed once they are
   gone or after 12 hours without use. A reply to its messages, or any other use,
   opens it again.
@@ -462,17 +463,17 @@ another Claude or update the bot; use the term bot or offers; start or record
 another task; approve anything. Every permission request and question is denied.
 It sends no messages.
 
-**Afterwards:** a second unattended session checks the task. A task not reported
+**Afterwards:** a second unattended chat checks the task. A task not reported
 done gets a second attempt, then it waits for you; three failures in a row pause
 the autopilot. One summary (at most every 3 hours, 08:00-22:00) lists what is
 done and what needs you. `💾 Commit and push` starts one attended run that
 commits the checked tasks of a project.
 
-**You always win:** `⛔ Stop` on its session and `⏸ Pause` work at once and last
+**You always win:** `⛔ Stop` on its chat and `⏸ Pause` work at once and last
 across restarts; `▶️ Resume` goes on. `⏸ Pause` on a task page keeps that task
-from starting. If you write to its session, the task becomes yours; if you work
+from starting. If you write to its chat, the task becomes yours; if you work
 in the same project meanwhile, nothing is built on its result. After a restart
-it goes on by itself; other sessions still wait for your tap.
+it goes on by itself; other chats still wait for your tap.
 
 **Limit:** these locks are permission rules and a hook. They stop the usual
 commands, not a shell script or program that does the same in another way, and
@@ -480,7 +481,7 @@ the shell runs as the bot's user, so approvals can still be forged.
 
 ## Command rules
 
-`Permissions` → `📜 Command rules`: ✅ allow, ❓ ask or ⛔ deny a command, for all
+`Settings` → `Permissions` → `📜 Command rules`: ✅ allow, ❓ ask or ⛔ deny a command, for all
 projects or one, optionally only at certain hours. `npm *` means every `npm`
 command; a tool name such as `WebFetch` works too. Deny wins over ask, ask over
 allow. A project rule replaces the common rule with the same pattern, and a
@@ -505,48 +506,50 @@ forms such as `git -C folder ...`.
 
 ## Approvals and questions
 
-When Claude needs permission, the bot shows the complete command or change (long
-ones as a file) with `Allow once`, `Deny` and `Deny and say why`. Where Claude
-suggests a rule, `Always in this project` stores exactly the rules shown. Only a
-button gives permission, never a text message. `Permissions` → `Approvals` →
-`deny automatically` turns the questions for permission off.
+A permission request is one short question with the complete command or change
+(long ones as a file): `✅ Allow`, `❌ Deny` and `More …`. More shows exactly what
+`✅ Always` would store (only if Claude suggests a rule), `✏️ Deny and say why`
+and `⬅️ Back`. Only a button gives permission, never a text message. `Settings` →
+`Permissions` → `Approvals` → `deny automatically` turns the questions for
+permission off. A decided request is removed (with Tidy chat off it keeps a note)
+and listed in `Details` of the answer.
 
-Several requests of one session come one at a time in one message, marked
+Several requests of one chat come one at a time in one message, marked
 `Request 2 of 3`. The next one's time limit starts when it is shown, and a tap
 right after it appears is ignored. `Always` also allows waiting requests covered
 by the stored rules. Stopping the task denies all of them. Without the tidy chat
 each request gets its own message, still one after the other.
 
 Claude's questions come one at a time with a button per option, `Own answer` and
-`Skip`; a plain text message answers a question of the active session. A plan
-can be approved to go on in Auto or asking before commands (both only for this
-task), or sent back with a comment.
+`Skip`; a plain text message answers a question of the active chat. Claude is
+asked to keep them short. A plan can be approved to go on in Auto or asking
+before commands (both only for this task), or sent back with a comment.
 
 Without an answer a request is denied after the `Answer time limit` (default
-1 h). A waiting task keeps its place among the parallel ones. `Sessions` →
-`Longest task time` stops a task that works too long (waiting does not count);
+1 h). A waiting task keeps its place among the parallel ones. `Longest task time`
+(Settings → Chats) stops a task that works too long (waiting does not count);
 queued messages still run. Background work keeps a task open and is ended after
 1 h of silence, or soon if messages are queued and only shell commands are left.
 
-## Prompts for other projects
+## Messages for other projects
 
 When your message is clearly work for other projects that exist already, Claude
 leaves that part alone and hands the bot one prompt per project. After the
 answer the bot shows them. **Nothing starts until you tap.**
 
-- `▶️ name` starts a new session in that project, `▶️ Start all` all open ones.
-  Your active session does not change; `↪️ Open` switches to the new one.
-- `👁 Read` shows the whole prompt exactly as it will be sent.
-- `💬 Do it here` gives the prompts back to the session that asked, `✖️ Dismiss`
+- `▶️ Start` starts a new chat in that project, `▶️ Start all` all open ones.
+  Your active chat does not change.
+- `👀 Read` (with several: `👀 Choose` first) shows the whole prompt exactly as it will be sent.
+- `💬 Do it here` gives the prompts back to the chat that asked, `✖️ No`
   drops them.
 - A stopped task or one that hit the usage limit offers nothing. Offers stay
   usable after new messages and restarts; the newest 10 are kept.
 
-Without a session, projects your message names are listed first (marked 🎯) when
+Without a chat, projects your message names are listed first (marked 🎯) when
 the bot asks where to start. With 2 to 5 of them one button sends the message to
-a new session in each.
+a new chat in each.
 
-Setting: Settings -> Chat & sessions -> `Prompts for other projects` (`on` by
+Setting: Settings → Chats → `Prompts for other projects` (`on` by
 default, per project). It controls Claude's offers only.
 
 ## Commands to the term bot
@@ -563,15 +566,15 @@ changes.
   the whole series. The bot adds whether it was sent, and appends commands that
   are missing from the answer. Claude cannot approve anything.
 - When the request is done, failed, rejected or expired, the result goes into the
-  same session and Claude continues. After three results in a row, or a rejected,
+  same chat and Claude continues. After three results in a row, or a rejected,
   expired or unclear one, Claude can submit again only after you write. One open
-  request per session.
+  request per chat.
 - Refused: more than 10 commands, more than 32 KB, control or invisible
   characters, apparent passwords or tokens, commands your Git rules block, and
-  requests while a roadmap task is being planned. The secret filter is best
+  requests while a task is being planned. The secret filter is best
   effort.
 - Same-user caveat: processes of the bot's user (also Claude's shell) can read
-  the key of a run. The worst case is a request assigned to the wrong session,
+  the key of a run. The worst case is a request assigned to the wrong chat,
   never an approval.
 
 Protocol (v1): Unix socket `/run/termbot-approval.sock`, one JSON line per
@@ -594,25 +597,24 @@ project 100, reason 200, description 1000 characters, 10 commands of 2000.
 
 `📊 Usage` → `📈 Statistics` shows the last 7 or 30 days: runs (share that ended
 well, median time, denials), tasks (passed at the first check, reported wrong),
-the choice of the session (by rule, by model, asked, wrong place) and the
+the choice of the chat (by rule, by model, asked, wrong chat) and the
 autopilot (done, stuck, points of the 5-hour window per task). A group with
 fewer than 10 samples says `too few`. Only a model's choice has a
-`↩️ Wrong place` button, so the rules' count stays 0.
+`↩️ Wrong chat` button, so the rules' count stays 0.
 
-`Weekly self-review` (Settings → Chat & sessions, common, off by default) makes
+`Weekly self-review` (Settings → Chats, common, off by default) makes
 one short Sonnet call without tools at most once a week, after 30 new runs, when
 the limits allow it and the autopilot has nothing to start. It reads only the
 numbers of the statistics, no texts or names, and may offer at most 2 ideas for
 the bot; this needs the bot's own repository as a project
-(`rpi-tg-claude-bot`). Nothing is added or started without your tap. A session
+(`rpi-tg-claude-bot`). Nothing is added or started without your tap. A chat
 working on a task that came from an idea cannot suggest further ideas for the
 bot.
 
 ## Usage limits
 
 `📊 Usage` shows both windows with a bar, the reset time and the age of the
-data. A short form appears below answers, while Claude works, and in Menu and
-Status:
+data. A short form appears below answers, while Claude works, and in Menu:
 
 ```
 🟢 5h 26% · 3 h 10 min left | week 8% · 3 d 8 h left
@@ -624,12 +626,13 @@ from Claude Code while it works; when they are old, the bot asks
 
 ## Progress
 
-The progress message shows the current step, the last finished steps (✓/✗), the
-task list, the number of changed files, commands and agents, running subagents
-and queued messages. Its `🔎` button switches between Normal, Detailed and
-Compact. Passwords and tokens that are easy to recognise are blanked out; do not
-rely on that. `🧾 Steps` below an answer lists all steps (last 20 runs, until the
-bot restarts).
+While Claude works, one short message shows the current step, how many steps of
+its list are done, how many messages wait, and the time, with `⛔ Stop` and
+`🔎 Details`. Details shows for this task the last finished steps (✓/✗), the task
+list, the number of changed files, commands and helpers, waiting messages and
+limits. The setting `Progress detail` chooses Normal, Detailed (open from the
+start) or Compact (no second line). Passwords and tokens that are easy to
+recognise are blanked out; do not rely on that.
 
 ## Prompt styles
 
@@ -644,7 +647,7 @@ The `✏️` button next to a style shows, renames, edits or deletes it.
 
 ## Updates
 
-In the chat: Menu → More → Updates shows version, commit and changed files, with
+In the chat: Menu → Settings → Updates shows version, commit and changed files, with
 Install, Skip and View changes. On the Pi:
 
 ```sh
@@ -687,19 +690,19 @@ Remaining risks:
 - Any process of `claudebot`, including Claude, can ask the updater to install
   the pending commit of this repository's `main`. It cannot choose other code.
   Whoever can push to that branch can change the bot.
-- The planning lock of the roadmap stops Claude's editing tools in every work
+- The planning lock of the task list stops Claude's editing tools in every work
   mode, not the shell or other tools (for example MCP servers) that can write:
   there you rely on the permission questions and your rules. Claude runs as the
-  same user as the bot, so a shell command could forge the roadmap, an approval
+  same user as the bot, so a shell command could forge the task list, an approval
   or the environment. The bot checks its own approvals and marks a task that is
   in progress without one as "started without your approval". The same holds for
   task checks: the shell runs as the bot's user, so forged files stay possible.
   The bot removes the accidental path, not a malicious one.
 - In Auto mode, instructions hidden in files or web pages may mislead Claude.
 - Messages and files pass through Telegram's servers.
-- The state folder keeps short notes of sessions (first and last request, last
+- The state folder keeps short notes of chats (first and last request, last
   answer, with recognised secrets hidden) and unhandled messages as received,
-  including those waiting for your choice of a session.
+  including those waiting for your choice of a chat.
 
 Details of the units and the updater: [`system/README.md`](system/README.md).
 
