@@ -8452,7 +8452,10 @@ class PilotPureTests(InProcess, unittest.TestCase):
             cid = next(k for k, c in b.state["checks"].items() if c is lead)
             with mock.patch.object(b, "commit_blocked", return_value=""):
                 b.git_step(cid, lead)
-                b.git_step(cid, lead)
+                self.assertEqual(sent, [])    # not at once after the lock ended
+                with mock.patch.object(b, "COMMIT_DELAY", 0):
+                    b.git_step(cid, lead)
+                    b.git_step(cid, lead)
         self.assertEqual(len(sent), 1)
         self.assertIn("commit tasks #1, #2 and push", sent[0])
 
@@ -8800,7 +8803,8 @@ class SuggestionTests(TaskFlowCase):
         self.said("Export as a table")
         self.wait(lambda: self.state()["suggestions"], "idea")
         self.message("\U0001f514 Needs you")
-        self.said("<b>Needs you</b> · 1")
+        self.said("<b>Can wait:</b> 1")    # an idea is not counted
+        self.assertFalse([t for t in self.tg.texts() if "Needs you</b> · 1" in t])
 
 
 class CloseLaterTests(TaskFlowCase):
@@ -8934,7 +8938,7 @@ class MoreTaskTests(TaskFlowCase):
         script.write_text(f"#!/bin/sh\ntest ! -e '{self.tmp}/locked'\n")
         script.chmod(0o755)
         (self.tmp / "locked").touch()
-        self.env = {**TaskFlowCase.env, "COMMIT_CHECK": str(script)}
+        self.env = {**TaskFlowCase.env, "COMMIT_CHECK": str(script), "COMMIT_DELAY": "0.3"}
 
     def test_blocked_then_allowed_and_a_restart_in_between(self):
         self.lock_script()
@@ -8943,7 +8947,7 @@ class MoreTaskTests(TaskFlowCase):
         self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
         self.phase("commit")
         self.tap_check("c")
-        self.said("I will do it when it is allowed")
+        self.said("Waits until the system allows it")
         time.sleep(0.6)
         self.assertEqual(len(self.claude_calls()), 1)
         self.restart()
@@ -9072,6 +9076,13 @@ class CardCase(TaskFlowCase):
     def idle(self):
         self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
 
+    def tap_correct(self):
+        ident, message = self.card("Please check")
+        self.press(next(d for d in (b["callback_data"] for row in message["buttons"] for b in row)
+                        if d.startswith("tk:") and d.endswith(":y")), message_id=ident)
+        self.sync()
+        return ident
+
     def noted(self, part):
         """The bot notes a card after Telegram answered; a person cannot tap before that."""
         ident = self.card(part)[0]
@@ -9102,15 +9113,19 @@ def settled(case, ident, part):
 
 class ReviewCardTests(CardCase):
 
-    def test_a_close_card_is_settled_once_the_version_is_closed(self):
+    def test_a_finished_version_gets_no_card_of_its_own(self):
         self.begin()
         self.add_task()
         data = self.data_()
         data["tasks"][0]["status"] = "done"
         self.file.write_text(json.dumps(data))
         self.message("hello")
-        self.noted("are done")
-        settled(self, self.tap_card("are done", "rmcy:"), "is closed")
+        self.said("answer to hello")
+        self.idle()
+        self.assertEqual(self.bot_messages("are done"), [])
+        self.press("needs")    # it can wait there
+        self.wait(lambda: [p for p in self.tg.of("sendMessage") if "Can wait" in p["text"]
+                           and any(d.startswith("rmc:") for d in self.buttons(p))], "can wait")
 
     def test_later_version_settles_the_plan_card(self):
         self.begin()
@@ -9287,15 +9302,20 @@ class CheckCardTests(CardCase):
             return [p for p in self.tg.of("editMessageText") if p["message_id"] == card]
         self.wait(lambda: any("You tapped: Commit and push" in p["text"] and not self.buttons(p)
                               for p in edits()), "tapped")
-        # The run committed nothing: the buttons come back with the question.
-        self.wait(lambda: self.tg.chat[card]["buttons"] and "You tapped" not in self.tg.chat[card]["text"],
-                  "asks again", timeout=20)
+        # The run committed nothing: a new card rings and says why.
+        ident, message = self.wait(lambda: next(((i, m) for i, m in self.bot_messages("It did not work")
+                                                 if m["buttons"]), None), "asks again", timeout=20)
+        self.assertNotEqual(ident, card)
+        self.assertFalse(message["silent"])
+        self.assertIn("1 file not committed", plain_of(message["text"]))
+        self.assertIn("Files: app.txt", plain_of(message["text"]))
+        self.assertTrue(self.tg.chat[card]["deleted"])
 
     def test_a_tap_stays_as_the_last_line(self):
         self.approved("roadmapplan:1 verdict:1:see")
         self.message("taskdone:1")
         self.phase("user")
-        card = self.tap_card("Please check", "tk:")
+        card = self.tap_correct()
         self.wait(lambda: any("You tapped: Correct" in p["text"] and not self.buttons(p)
                               for p in self.tg.of("editMessageText") if p["message_id"] == card), "tapped")
         self.said("is done.")
@@ -9336,6 +9356,737 @@ class CheckCardTests(CardCase):
         self.assertTrue(message["silent"])    # its own check: it follows the answer
         time.sleep(1)
         self.assertEqual([i for i, _ in self.bot_messages("Commit and push?")], [ident])
+
+
+class FlowCountTests(CardCase):
+    """New messages of one task from "Plan now" to done: checked by a second chat, tidy chat on. The repository
+    has no remote: the working hours of a machine lock commits where there is one, and a push adds no message."""
+    MAX_SENDS = 7
+    MAX_RINGS = 3
+
+    def planned(self, verdict):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+        self.add_task(f"roadmapplan:1 taskdone:1 verdict:1:{verdict}")
+        mark = len(self.tg.history)
+        self.tap(f"rmp:{DEMO}:1")
+        self.noted("Plan for #1")
+        self.idle()
+        self.tap_card("Plan for #1", "rmu:")
+        return mark
+
+    def counted(self, mark, most_rings):
+        self.said("is done.")
+        self.wait(lambda: self.check()[1].get("phase") == "done" and not self.state()["running"], "done", timeout=20)
+        self.idle()
+        with self.tg.cond:
+            sent = [p for m, p in self.tg.history[mark:] if m == "sendMessage"]
+        rang = [p for p in sent if not p.get("disable_notification")]
+        found = "\n".join(f"{'ring' if p in rang else '    '} {p['text'][:90]!r}" for p in sent)
+        print(f"\nFLOW sends={len(sent)} rings={len(rang)}\n{found}")
+        self.assertLessEqual(len(sent), self.MAX_SENDS, found)
+        self.assertLessEqual(len(rang), most_rings, found)
+        self.assertEqual(len(self.git("log", "--format=%s").splitlines()), 2)
+
+    def test_messages_of_one_task(self):
+        mark = self.planned("ok")
+        self.phase("commit")
+        self.idle()
+        self.tap_card("Commit and push?", "tk:")
+        self.counted(mark, self.MAX_RINGS)
+
+    def test_messages_with_a_point_for_the_user(self):
+        mark = self.planned("see")
+        self.phase("user")
+        self.idle()
+        self.tap_card("Please check", "tk:")    # "Correct, commit and push"
+        self.counted(mark, 3)
+
+
+class CommitTapTests(CardCase):
+    """One tap commits: the quiet run, its failure, and "Correct, commit and push". No remote."""
+
+    def committing(self):
+        return [c["prompt"] for c in self.claude_calls() if c["prompt"].startswith("The user tapped: commit")]
+
+    def files_card(self, count):
+        self.repo()
+        self.begin()
+        names = [f"module-number-{n:02}.txt" for n in range(count)]
+        self.work(lambda: [(self.demo / name).write_text("x\n") for name in names])
+        self.phase("commit")
+        ident, message = self.card("Commit and push?")
+        return names, plain_of(message["text"]), [b["text"] for row in message["buttons"] for b in row], message
+
+    def test_a_single_card_names_all_eight_files(self):
+        names, text, labels, _ = self.files_card(8)    # app.txt is committed: these are all
+        for name in names:
+            self.assertIn(name, text)
+        self.assertNotIn(" more", text)
+        self.assertEqual(labels[0], "\U0001f4be Commit and push")
+
+    def test_more_files_than_a_card_names_are_counted_on_the_button(self):
+        names, text, labels, message = self.files_card(40)
+        self.assertEqual([n for n in names if n in text], names[:30])
+        self.assertIn("40 files not committed", text)
+        self.assertIn("And 10 more files, see Git.", text)
+        self.assertEqual(labels[0], "\U0001f4be Commit and push all 40 files")
+        self.assertIn(f"gg:{DEMO}", [b["callback_data"] for row in message["buttons"] for b in row])
+        self.assertEqual(len(labels), 4)
+
+    def test_the_users_message_behind_the_commit_run_gets_its_answer(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+        self.work(lambda: (self.demo / "slow").write_text("x\n"))    # its name makes the commit run linger
+        self.phase("commit")
+        self.idle()
+        (self.tmp / "release").unlink()
+        self.tap_card("Commit and push?", "tk:")
+        self.wait(lambda: self.committing(), "committing")
+        self.message("hello there")
+        (self.tmp / "release").touch()
+        self.said("answer to hello there")
+        self.said("is done.")
+        self.idle()
+        self.assertEqual(len(self.committing()), 1)
+        self.assertNotIn("hello there", self.committing()[0])
+        self.assertFalse([t for t in self.tg.texts() if t.startswith("answer to The user tapped")])
+        self.assertIn("Claude: answer to The user tapped", plain_of(self.card("is done.")[1]["text"]))
+
+    def test_correct_commit_takes_only_the_shown_files(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+        self.add_task("roadmapplan:1 taskdone:1 verdict:1:see")
+        self.tap(f"rmp:{DEMO}:1")
+        self.noted("Plan for #1")
+        self.idle()
+        self.tap_card("Plan for #1", "rmu:")
+        self.phase("user")
+        _, message = self.card("Please check")
+        self.assertIn("app.txt", message["text"])
+        self.assertEqual([b["text"] for row in message["buttons"] for b in row][:3],
+                         ["\U0001f4be Correct, commit and push", "\u2705 Correct", "\u274c Wrong"])
+        self.idle()
+        (self.demo / "later.txt").write_text("not on the card\n")
+        self.tap_card("Please check", "tk:")
+        self.wait(lambda: self.committing(), "committing")
+        self.assertIn("app.txt", self.committing()[0])
+        self.assertNotIn("later.txt", self.committing()[0])
+        self.idle()
+
+    def test_no_commit_button_when_claude_may_never_commit(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+        self.tap("sv:-:commit:never")
+        self.add_task("roadmapplan:1 taskdone:1 verdict:1:see")
+        self.tap(f"rmp:{DEMO}:1")
+        self.noted("Plan for #1")
+        self.idle()
+        self.tap_card("Plan for #1", "rmu:")
+        self.phase("user")
+        _, message = self.card("Please check")
+        self.assertFalse([b for row in message["buttons"] for b in row if b["callback_data"].endswith(":yc")])
+
+
+class CommitWaitTests(InProcess, unittest.TestCase):
+    """In process: until when a commit waits, what counts as changed, and a run that ends blocked."""
+
+    def test_the_time_is_named_only_for_the_users_hours(self):
+        b = self.bot
+        with mock.patch.object(b, "effective", return_value="daily 0-23:59"), \
+                mock.patch.object(b, "hours_end", return_value=time.time() + 8 * 86400), \
+                mock.patch.object(b, "in_hours", return_value=True), mock.patch.object(b, "has_remote", return_value=True):
+            self.assertRegex(b.commit_until("demo"), r"^\w{3} \d\d:\d\d$")
+            self.assertIn(" Free from ", b.git_blocked("demo", "push"))
+        with mock.patch.object(b, "effective", return_value="off"):
+            self.assertIsNone(b.commit_until("demo"))
+
+    def test_a_deleted_file_that_stays_deleted_is_unchanged(self):
+        b = self.bot
+        folder = b.PROJECTS / "demo"
+        folder.mkdir(parents=True)
+        (folder / "a.txt").write_text("a\n")
+        c = {"tree": b.file_tree("demo", ["a.txt", "gone.txt"])}
+        self.assertEqual(b.stale_files("demo", c), [])
+        (folder / "gone.txt").write_text("back\n")
+        (folder / "a.txt").unlink()
+        self.assertEqual(b.stale_files("demo", c), ["a.txt", "gone.txt"])
+        self.assertIsNone(b.stale_files("demo", {}))    # a tap of an earlier version: asked again
+
+    def test_a_run_that_ends_while_blocked_again_keeps_the_tap(self):
+        b = self.bot
+        cid, c = b.new_check("demo", "u", 1, b.new_session("demo", activate=False))
+        c.update(phase="commit", title="T", by="x", sent="p", only=["a"], tree={"a": "1"})
+        with mock.patch.object(b, "commit_blocked", return_value="blocked"), \
+                mock.patch.object(b, "commit_state", return_value=(False, "open", ["a"])), \
+                mock.patch.object(b, "git_step"):
+            b.commit_over(c)
+        self.assertEqual((c["granted"], c["held"], c["tree"], c.get("by"), c.get("alert")),
+                         (True, True, {"a": "1"}, None, None))
+
+
+class CommitLockTests(CardCase):
+    """A tap while the machine does not allow a commit. The remote only makes the lock apply: nothing is
+    ever pushed to it."""
+
+    def setUp(self):
+        super().setUp()
+        script = self.tmp / "commit-check"
+        script.write_text(f"#!/bin/sh\ntest ! -e '{self.tmp}/locked'\n")
+        script.chmod(0o755)
+        self.env = {**TaskFlowCase.env, "COMMIT_CHECK": str(script), "COMMIT_DELAY": "0.6"}
+
+    def waiting(self):
+        self.repo()
+        self.git("remote", "add", "origin", str(self.tmp / "nowhere.git"))
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        self.idle()
+        (self.tmp / "locked").touch()
+        ident = self.tap_card("Commit and push?", "tk:")
+        self.wait(lambda: "Waits until the system allows it" in plain_of(self.tg.chat[ident]["text"]), "waits")
+        self.assertEqual([b["text"] for row in self.tg.chat[ident]["buttons"] for b in row],
+                         ["\u21a9\ufe0f Take it back"])
+        return ident
+
+    def unlock(self):
+        (self.tmp / "locked").unlink()
+
+    def quiet_for_a_while(self):
+        time.sleep(1.5)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_it_survives_a_restart_and_runs_once(self):
+        self.waiting()
+        self.press("needs")
+        self.said("1 commit waits")
+        self.restart()
+        self.quiet_for_a_while()
+        start = time.time()
+        self.unlock()
+        self.wait(lambda: len(self.claude_calls()) == 2, "asked once", timeout=20)
+        self.assertGreaterEqual(time.time() - start, 0.6)
+        time.sleep(1.5)
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_a_changed_file_asks_again(self):
+        card = self.waiting()
+        (self.demo / "app.txt").write_text("three\n")
+        self.unlock()
+        ident, message = self.card("Files changed since your tap: app.txt")
+        self.assertNotEqual(ident, card)
+        self.assertFalse(message["silent"])
+        self.quiet_for_a_while()
+        self.press(self.data_of(message, "tk:"), message_id=ident)
+        self.wait(lambda: len(self.claude_calls()) == 2, "asked", timeout=20)
+
+    def test_take_it_back(self):
+        card = self.waiting()
+        self.tap_card("Waits until", "tk:")
+        self.wait(lambda: [b for row in self.tg.chat[card]["buttons"] for b in row
+                           if b["callback_data"].endswith(":c")], "asks again")
+        self.unlock()
+        self.quiet_for_a_while()
+        self.assertFalse(self.check()[1]["granted"])
+
+    def test_never_withdraws_the_tap(self):
+        self.waiting()
+        self.tap("sv:-:commit:never")
+        self.wait(lambda: not self.check()[1]["granted"], "withdrawn", timeout=20)
+        self.wait(lambda: [d for _, m in self.bot_messages("is ready.") for row in m["buttons"] for b in row
+                           for d in [b["callback_data"]] if d.startswith("gg:")], "no commit button")
+        self.unlock()
+        self.quiet_for_a_while()
+
+
+class HoursEndTests(InProcess, unittest.TestCase):
+    """In process: when the user's hours end, also across the two clock changes."""
+
+    def setUp(self):
+        super().setUp()
+        before = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Berlin"
+        time.tzset()
+
+        def back():
+            os.environ.pop("TZ") if before is None else os.environ.update(TZ=before)
+            time.tzset()
+        self.addCleanup(back)
+
+    def test_table(self):
+        def at(text):
+            return time.mktime(time.strptime(text, "%Y-%m-%d %H:%M"))
+        cases = (
+            ("Mon-Fri 8-17", "2026-12-29 10:00", "2026-12-29 17:00"),
+            ("Mon-Fri 8-17", "2026-12-29 18:00", "2026-12-29 18:00"),    # free already
+            ("Mon-Fri 8-17", "2027-01-02 10:00", "2027-01-02 10:00"),    # Saturday
+            ("daily 22-6", "2026-12-29 23:00", "2026-12-30 06:00"),
+            ("daily 22-6", "2026-12-30 05:59", "2026-12-30 06:00"),
+            ("Mon-Fri 22-6", "2027-01-01 23:00", "2027-01-02 06:00"),
+            ("Mon,Wed-Thu 8:15-17:45", "2026-12-30 09:00", "2026-12-30 17:45"),
+            ("Mon-Fri 0-24", "2026-12-31 12:00", "2027-01-02 00:00"),
+            ("daily 0-24", "2026-12-29 12:00", None),
+            ("daily 1-3", "2027-03-28 01:30", "2027-03-28 03:00"))
+        for hours, now, wanted in cases:
+            self.assertEqual(self.bot.hours_end(hours, at(now)), wanted and at(wanted), (hours, now))
+        start = at("2026-10-25 01:30") + 3600    # 02:30 before the clock goes back
+        self.assertEqual(self.bot.hours_end("daily 1-3", start) - start, 90 * 60)
+
+
+class StageTableTests(InProcess, unittest.TestCase):
+    """In process: where a task stands."""
+
+    def test_table(self):
+        def check(phase, **extra):
+            return {"phase": phase, **extra}
+        cases = (
+            (("planned", None, None), {}, "Step 1 of 4: plan \u00b7 your turn"),
+            (("planning", "plan", None), {"busy": True}, "Step 1 of 4: plan \u00b7 Claude"),
+            (("planning", "plan", None), {"asking": True, "busy": True}, "Step 1 of 4: plan \u00b7 your turn"),
+            (("in_progress", "plan", None), {}, "Step 1 of 4: plan"),
+            (("in_progress", "work", None), {"busy": True}, "Step 2 of 4: work \u00b7 Claude"),
+            (("in_progress", "work", check("back")), {"busy": True}, "Step 2 of 4: work \u00b7 Claude"),
+            (("in_progress", "work", check("verify")), {"busy": True}, "Step 3 of 4: check \u00b7 Claude"),
+            (("in_progress", "work", check("user")), {}, "Step 3 of 4: check \u00b7 your turn"),
+            (("in_progress", "work", check("stuck")), {}, "Step 3 of 4: check \u00b7 your turn"),
+            (("in_progress", "work", check("commit")), {}, "Step 4 of 4: commit \u00b7 your turn"),
+            (("in_progress", "work", check("commit", by="x")), {}, "Step 4 of 4: commit \u00b7 Claude"),
+            (("in_progress", "work", check("commit", granted=True)), {}, "Step 4 of 4: commit \u00b7 waits"),
+            (("in_progress", "work", check("commit", granted=True)), {"until": "17:00"},
+             "Step 4 of 4: commit \u00b7 waits until 17:00"),
+            (("in_progress", "work", check("commit")), {"git": False}, "Step 3 of 3: check \u00b7 your turn"),
+            (("in_progress", "work", None), {"git": False, "busy": True}, "Step 2 of 3: work \u00b7 Claude"),
+            (("in_progress", "work", check("commit")), {"device": False}, "Step 4 of 5: commit \u00b7 your turn"),
+            (("done", "work", check("done")), {}, "Done"),
+            (("done", "work", None), {"device": False}, "Step 5 of 5: install \u00b7 your turn"),
+            (("done", "work", None), {"device": True}, "Done"))
+        for args, given, wanted in cases:
+            found = self.bot.stage(*args, **{"git": True, "device": None, "busy": False, "asking": False,
+                                             "until": None, **given})
+            self.assertEqual(self.bot.stage_line(found), wanted, (args, given))
+        self.assertIsNone(self.bot.stage("dropped", None, None, git=True, device=None, busy=False, asking=False,
+                                         until=None))
+
+    def test_the_marker_line(self):
+        split, strip = self.bot.split_commit, self.bot.strip_reply
+        self.assertEqual(split("Done.\n[[commit]]"), ("Done.", True))
+        self.assertEqual(split("Which?\n[[commit]]\n[[reply: A | B]]"), ("Which?\n[[reply: A | B]]", True))
+        self.assertEqual(split("Which?\n[[reply: A | B]]\n[[commit]]"), ("Which?\n[[reply: A | B]]", True))
+        for text in ("Shall I commit this?", "```\n[[commit]]", "Write [[commit]] at the end.",
+                     "[[commit]]\nis the line."):
+            self.assertEqual(split(text), (text, False))
+        self.assertEqual(strip("Done.\n[[commit]]"), "Done.")
+
+
+class CommitShownTests(InProcess, unittest.TestCase):
+    """In process: a tap covers what its card showed, nothing that came later."""
+
+    def test_a_check_that_joins_after_drawing_is_not_covered(self):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        asked, ids = [], iter(range(100, 200))
+
+        def add(number):
+            sid = b.new_session("demo", activate=False)
+            cid, c = b.new_check("demo", "u", number, sid)
+            c.update(phase="commit", at=number, title=f"T{number}", own=True)
+            return cid, c
+        with mock.patch.object(b, "send", lambda *a, **k: {"message_id": next(ids)}), \
+                mock.patch.object(b, "replace", return_value=True), mock.patch.object(b, "remove_message"), \
+                mock.patch.object(b, "git_done", lambda *a: (False, "open", ["a.txt"])), \
+                mock.patch.object(b, "commit_step", return_value=True), \
+                mock.patch.object(b, "commit_blocked", return_value=""), \
+                mock.patch.object(b, "send_work", lambda cid, c, text: asked.append(text)):
+            first, one = add(1)
+            b.git_step(first, one)
+            second, two = add(2)
+            b.git_step(second, two)
+            self.assertIsNone(one["message_id"])
+            self.assertEqual(two["group"], [first, second])
+            third, three = add(3)    # ready, but not on the card yet
+            b.view.source, b.view.edit = two["message_id"], None
+            b.check_action(f"{second}:c")
+        self.assertEqual(len(asked), 1)
+        self.assertIn("#1, #2", asked[0])
+        self.assertNotIn("#3", asked[0])
+        self.assertFalse(three["granted"] or three.get("sent"))
+        self.assertEqual(b.commit_lead("demo"), third)
+        self.assertTrue(three["message_id"])    # the rest has its own card
+
+    def ready_checks(self, b, count):
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        found = []
+        for number in range(1, count + 1):
+            cid, c = b.new_check("demo", "u", number, b.new_session("demo", activate=False))
+            c.update(phase="commit", at=number, title=f"T{number}", own=True, granted=True, group=[cid])
+            found.append((cid, c))
+        return found
+
+    def test_a_tap_whose_chats_are_all_gone_asks_once_on_the_card(self):
+        b = self.bot
+        (cid, c), = self.ready_checks(b, 1)
+        del b.state["sessions"][c["sid"]]
+        sent, ids = [], iter(range(100, 200))
+
+        def send(text, rows=None, **more):
+            sent.append((text, rows, more.get("sound")))
+            return {"message_id": next(ids)}
+        with mock.patch.object(b, "send", send), mock.patch.object(b, "replace", return_value=True), \
+                mock.patch.object(b, "remove_message"), mock.patch.object(b, "commit_step", return_value=True), \
+                mock.patch.object(b, "git_done", lambda *a: (False, "not committed: a.txt", ["a.txt"])), \
+                mock.patch.object(b, "commit_blocked", return_value=""):
+            b.send_commit("demo")
+            b.send_commit("demo")
+            b.git_step(cid, c)
+        self.assertFalse(c["granted"])
+        self.assertEqual(len(sent), 1)
+        text, rows, sound = sent[0]
+        self.assertIn("The chat of this task is gone. Commit in a new chat, or tap Done without it.", text)
+        self.assertTrue(sound)
+        self.assertEqual([d.split(":")[0] + d[-2:] for row in rows for _, d in row if d.endswith(":c")], [])
+        self.assertIn("Done without it", " ".join(label for row in rows for label, _ in row))
+
+    def test_a_chat_that_is_left_commits_for_the_gone_ones(self):
+        b = self.bot
+        (one, first), (two, second) = self.ready_checks(b, 2)
+        del b.state["sessions"][second["sid"]]
+        asked = []
+        with mock.patch.object(b, "show_check"), mock.patch.object(b, "commit_blocked", return_value=""), \
+                mock.patch.object(b, "stale_files", return_value=[]), \
+                mock.patch.object(b, "send_work", lambda cid, c, text: asked.append((cid, text))):
+            b.send_commit("demo")
+        self.assertEqual([cid for cid, _ in asked], [one])
+        self.assertIn("#1, #2", asked[0][1])
+
+    def test_a_long_path_keeps_the_file_name(self):
+        short = self.bot.short_path("deep/" * 30 + "name.py")
+        self.assertEqual(len(short), 60)
+        self.assertTrue(short.startswith("deep/") and short.endswith("\u2026/name.py"), short)
+        only = self.bot.short_path("a" * 100 + ".py")
+        self.assertTrue(len(only) == 60 and only.endswith(".py"), only)
+
+    def test_a_granted_commit_that_is_blocked_waits_uncounted(self):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        for number in (1, 2):
+            cid, c = b.new_check("demo", "u", number, b.new_session("demo", activate=False))
+            c.update(phase="commit", granted=True, title="T")
+        with mock.patch.object(b, "commit_blocked", return_value="blocked"):
+            text = b.needs_view()[0]
+        self.assertEqual(b.needs_items()[0], [])
+        self.assertIn("1 commit waits", text)
+
+
+class CommitMatterTests(CardCase):
+    """One question for a project, and the commit line of a chat without a task. No remote."""
+
+    def ready(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+
+    def log(self):
+        return self.git("log", "--format=%s").splitlines()
+
+    def commits(self):
+        return [c["prompt"] for c in self.claude_calls() if c["prompt"].startswith("The user tapped: commit")]
+
+    def scripted(self, text, name="new.txt", word="scripted"):
+        (self.tmp / "answer.txt").write_text(text)
+        self.message(f"{word} writefile:{name}")
+
+    def loose(self):
+        return [c for c in self.state().get("checks", {}).values() if c.get("loose")]
+
+    def test_three_chats_one_card_one_run(self):
+        self.ready()
+        for number, title in enumerate(("Blue door", "Green window", "Red roof"), 1):
+            if number > 1:
+                self.tap(f"np:{DEMO}")
+            (self.tmp / "tasknow.json").write_text(json.dumps({"title": title, "acceptance": ["ok"], "now": True}))
+            self.message(f"tasknow writefile:file{number}.txt taskdone:{number}")
+            ids = ", ".join(f"#{n}" for n in range(1, number + 1))
+            self.card("Commit and push?" if number == 1 else f"{ids} \u00b7")
+            self.idle()
+        cards = self.wait(lambda: len(self.bot_messages("ommit and push?")) == 1
+                          and self.bot_messages("ommit and push?"), "one card")
+        ident, message = cards[0]
+        self.assertIn("file3.txt", message["text"])
+        self.assertEqual(len([d for d in self.needs() if d.startswith("nd:c:")]), 1)
+        self.press(self.data_of(message, "tk:"), message_id=ident)
+        self.wait(lambda: [t["status"] for t in self.data_()["tasks"]] == ["done"] * 3, "done", timeout=20)
+        self.idle()
+        self.assertEqual(len(self.commits()), 1)
+        for part in ("#1, #2, #3", "file1.txt", "file2.txt", "file3.txt", "Commit only these files:"):
+            self.assertIn(part, self.commits()[0])
+
+    def test_a_commit_line_asks_and_only_the_tap_commits(self):
+        self.ready()
+        self.scripted("All written.\n[[commit]]")
+        self.said("All written.")
+        ident, message = self.card("commit and push?")
+        self.idle()
+        self.assertEqual((len(self.loose()), len(self.commits()), len(self.log())), (1, 0, 1))
+        self.assertFalse([t for t in self.tg.texts() if "[[commit]]" in t])
+        self.restart()
+        self.assertEqual(len(self.loose()), 1)
+        self.press(self.data_of(message, "tk:"), message_id=ident)
+        self.wait(lambda: not self.loose() and len(self.log()) == 2, "committed", timeout=20)
+        self.idle()
+        self.assertEqual(len(self.commits()), 1)
+        count = len(self.claude_calls())
+        (self.tmp / "flow").unlink()
+        (self.tmp / "answer.txt").write_text("Nothing new.\n[[commit]]")
+        self.message("scripted again")
+        self.said("Nothing new.")
+        self.wait(lambda: len(self.claude_calls()) > count, "run")
+        self.idle()
+        self.assertEqual(self.loose(), [])    # Git is clean: no card
+
+    def test_labels_stay_and_wording_does_nothing(self):
+        self.ready()
+        self.scripted("Shall I commit and push this?")
+        self.said("Shall I commit")
+        self.idle()
+        self.assertEqual(self.loose(), [])
+        self.scripted("Which name?\n[[commit]]\n[[reply: Alpha | Beta]]", "other.txt")
+        _, message = self.card("Which name?")
+        self.assertEqual([b["text"] for row in message["buttons"] for b in row][:2], ["Alpha", "Beta"])
+        self.wait(self.loose, "asked")
+
+    def test_the_stage_shows_in_four_places(self):
+        self.ready()
+        self.add_task("roadmapplan:1 taskdone:1 verdict:1:see")
+        self.tap(f"rmp:{DEMO}:1")
+        self.noted("Plan for #1")
+        self.assertIn("Step 1 of 4: plan \u00b7 your turn", self.card("Plan for #1")[1]["text"])
+        self.idle()
+        self.tap_card("Plan for #1", "rmu:")
+        self.said("Step 2 of 4: work \u00b7 Claude")    # the work message
+        self.phase("user")
+        self.assertIn("Step 3 of 4: check \u00b7 your turn", self.card("Please check")[1]["text"])
+        self.idle()
+        self.assertIn("Step 3 of 4: check \u00b7 your turn", self.page(f"rmt:{DEMO}:1")[0])
+        sid = self.check()[1]["sid"]
+        self.assertIn("Step 3 of 4: check \u00b7 your turn", self.page(f"use:{sid}")[0])
+        self.tap_correct()
+        self.assertIn("Step 4 of 4: commit \u00b7 your turn", self.card("Commit and push?")[1]["text"])
+
+
+NEW, OLD = "a" * 40, "b" * 40
+
+
+class NeedsCountTests(InProcess, unittest.TestCase):
+    """In process: what counts as waiting for the user, what only can wait, and what may be edited."""
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.demo = bot.PROJECTS / "demo"
+        self.demo.mkdir(parents=True)
+        self.sid = bot.new_session("demo")
+        self.update = {}
+        patch = mock.patch.object(bot.updates, "read_status", lambda name: dict(self.update))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def data(self, found):
+        return [data.split(":")[0] if data.startswith(("rm", "use")) else ":".join(data.split(":")[:2])
+                for _, data in found]
+
+    def test_each_kind_and_what_can_wait(self):
+        bot, sid = self.bot, self.sid
+        self.assertEqual(bot.needs_items(), ([], []))
+        bot.requests["r"] = {"sid": sid, "kind": "question", "waiting": False}
+        for cid, phase, granted in (("1", "user", False), ("2", "stuck", False), ("3", "commit", False),
+                                    ("4", "commit", True), ("5", "verify", False), ("6", "done", False)):
+            bot.state["checks"][cid] = {"id": int(cid), "title": "t", "project": "demo", "phase": phase,
+                                        "granted": granted}
+        bot.state["replies"].update({sid: {"token": "x", "labels": ["Yes"]}, "gone": {"token": "y", "labels": ["No"]}})
+        bot.state["routes"]["k"] = {}
+        bot.state["waiting"]["p"] = [{}]
+        bot.state["offers"]["o"] = {"shown": True, "items": [{"sid": None}]}
+        bot.state["interrupted"][sid] = ["go"]
+        bot.state["suggestions"].update({"i": {"status": "open", "title": "a"}, "j": {"status": "added", "title": "b"}})
+        self.update = {"candidate": NEW, "installed": OLD, "state": "idle"}
+        planned = bot.roadmap_add(self.demo, "plan me", version="1", distinct=False)["id"]
+        bot.roadmap_plan(self.demo, planned, {"goal": "g", "acceptance": ["a"], "steps": ["s"]})
+        done = bot.roadmap_add(self.demo, "finished", version="2", distinct=False)
+        task = bot.roadmap_find(bot.roadmap_load(self.demo), done["id"])
+        bot.roadmap_outside(self.demo, done["id"], bot.roadmap_delete_digest(task))
+        must, later = bot.needs_items()
+        self.assertEqual(self.data(must), ["nd:q", "nd:c", "nd:c", "nd:c", "nd:a", "nd:r", "nd:w", "nd:o", "use",
+                                           "upd", "rmt"])
+        self.assertEqual([d for _, d in must if d.startswith("nd:c")], ["nd:c:1", "nd:c:2", "nd:c:3"])
+        self.assertEqual(self.data(later), ["nd:s", "rmc"])
+        bot.close_offered(bot.roadmap_load(self.demo), "2")    # offered once: it still can wait
+        self.assertEqual(self.data(bot.needs_items()[1]), ["nd:s", "rmc"])
+        text, rows, _ = bot.needs_view()
+        self.assertIn("Needs you** \u00b7 11", text)
+        self.assertIn("Can wait:** 2", text)
+        self.assertIn("\U0001f514 11 things need you", bot.menu_view()[0])
+
+    def test_an_update_counts_until_started_or_skipped(self):
+        for status, found in (({}, False), ({"candidate": NEW, "installed": NEW}, False),
+                              ({"candidate": NEW, "installed": OLD}, True),
+                              ({"candidate": NEW, "installed": OLD, "state": "needs_root"}, True),
+                              ({"candidate": NEW, "installed": OLD, "state": "waiting"}, False),
+                              ({"candidate": NEW, "installed": OLD, "state": "installing"}, False)):
+            self.update = status
+            self.assertEqual(self.bot.update_waiting(), found, status)
+        self.update = {"candidate": NEW, "installed": OLD}
+        self.bot.state["skipped"]["claudebot"] = NEW
+        self.assertFalse(self.bot.update_waiting())
+
+    def test_only_an_open_menu_nobody_types_for_is_edited(self):
+        bot = self.bot
+        base = {"tidy": True, "menu": 5, "nav": {"id": 5, "path": [["menu", "menu"]], "over": False, "at": 1}}
+
+        def found(**changes):
+            bot.state.pop("input", None)
+            bot.state.pop("later", None)
+            bot.state.update({**json.loads(json.dumps(base)), **changes})
+            return bot.refreshable()
+        self.assertEqual(found(), (5, "menu", 1))
+        self.assertIsNotNone(found(input={"until": time.time() - 1}))
+        for changes in ({"input": {"until": time.time() + 60}}, {"later": {"sid": self.sid}}, {"nav": {}},
+                        {"menu": None}, {"nav": {**base["nav"], "over": True}},
+                        {"nav": {**base["nav"], "path": [["help", "help"]]}}):
+            self.assertIsNone(found(**changes), changes)
+
+    def test_a_page_opened_during_a_refresh_is_drawn_after_it(self):
+        bot, order = self.bot, []
+        going, release = threading.Event(), threading.Event()
+
+        def post(*a, **k):
+            going.set()
+            release.wait(5)
+            order.append("menu")
+        bot.state.update(tidy=True, menu=5, pages=[5], nav={"id": 5, "path": [["menu", "menu"]], "at": 0})
+        with mock.patch.object(bot, "post_html", post), mock.patch.object(bot, "swap_recorded", lambda *a: None), \
+                mock.patch.object(bot, "replace", lambda *a, **k: order.append("help") or True):
+            refresh = threading.Thread(target=bot.refresh_menu)
+            refresh.start()
+            self.assertTrue(going.wait(5))
+
+            def tap():
+                bot.view.edit = 5
+                bot.show("Help", page="help")
+            other = threading.Thread(target=tap)
+            other.start()
+            time.sleep(0.2)
+            self.assertEqual(order, [])
+            release.set()
+            refresh.join(5)
+            other.join(5)
+        self.assertEqual(order, ["menu", "help"])
+        self.assertEqual(bot.here(), "help")
+
+    def test_a_question_answered_while_asked_again_gets_no_buttons(self):
+        bot, sid, cleared, removed = self.bot, self.sid, [], []
+        bot.state["replies"][sid] = {"token": "x", "labels": ["Yes", "No"], "message_id": 3, "rows": [],
+                                     "question": "Go on?"}
+
+        def send(*a, **k):
+            del bot.state["replies"][sid]    # as a tap or a new message does meanwhile
+            return {"message_id": 9}
+        with mock.patch.object(bot, "send", send), mock.patch.object(bot, "set_buttons", lambda *a: cleared.append(a)), \
+                mock.patch.object(bot, "remove_message", removed.append):
+            bot.ask_again(sid)
+        self.assertEqual((cleared, removed, bot.state["replies"]), ([(9, [])], [3], {}))
+
+
+class AskAgainTests(TidyCase):
+    def asked(self, tidy=True):
+        (self.tmp / "answer.txt").write_text("Shall I go on?\n[[reply: Yes | No]]")
+        self.start(old_state(whatsnew=VERSION, tidy=tidy))
+        self.message("scripted question")
+        sid = self.until(lambda: list(self.state()["replies"]), "asked")[0]
+        old = self.until(lambda: self.state()["replies"][sid]["message_id"], "sent")
+        self.done()
+        return sid, old
+
+    def again(self, sid, old):
+        self.press(f"nd:a:{sid}")
+        self.sync()
+        new = self.state()["replies"][sid]["message_id"]
+        self.assertGreater(new, old)
+        message = self.tg.chat[new]
+        self.assertTrue(message["silent"])
+        self.assertIn("Shall I go on?", message["text"])
+        self.assertEqual([b["text"] for row in message["buttons"] for b in row][:2], ["Yes", "No"])
+        return new
+
+    def yes(self, message_id):
+        data = next(b["callback_data"] for row in self.tg.chat[message_id]["buttons"] for b in row
+                    if b["text"] == "Yes")
+        self.press(data, text="x", message_id=message_id)
+        self.sync()
+        return data
+
+    def test_the_new_message_takes_over_and_is_answered_once(self):
+        sid, old = self.asked()
+        new = self.again(sid, old)
+        self.assertTrue(self.tg.chat[old]["deleted"])
+        data = self.yes(new)
+        self.until(lambda: len(self.claude_calls()) == 2 and self.having("answer to Yes"), "answered")
+        self.done()
+        self.press(data, text="x", message_id=old)
+        self.press(f"nd:a:{sid}")
+        self.said("That is already settled.")
+        self.assertEqual(len(self.claude_calls()), 2)
+        self.assertIn("Your answer: Yes", plain_of(self.tg.chat[new]["text"]))
+
+    def test_without_tidy_the_old_one_stays_without_buttons(self):
+        sid, old = self.asked(tidy=False)
+        self.again(sid, old)
+        self.assertEqual((self.tg.chat[old]["deleted"], self.tg.chat[old]["buttons"]), (False, []))
+
+
+class RefreshTests(MenuCase):
+    env = {"REFRESH_SETTLE": "0.05", "REFRESH_GAP": "0.1", "REFRESH_QUIET": "1.5", "REFRESH_TICK": "0.2"}
+
+    def sends(self):
+        return len(self.tg.of("sendMessage"))
+
+    def test_the_menu_follows_by_editing_only_and_not_right_after_a_tap(self):
+        self.begin()
+        menu, sends = self.state()["nav"]["id"], self.sends()
+        self.tap_menu("Usage")
+        self.tap_menu("Back")
+        tapped = self.state()["nav"]["at"]
+        self.status(candidate=NEW, installed=OLD, state="idle")
+        time.sleep(0.6)
+        self.assertNotIn("needs you", self.menu()[0])
+        self.page("1 thing needs you")
+        self.assertGreaterEqual(time.time() - tapped, 1.5)
+        self.assertEqual((self.state()["nav"]["id"], self.state()["nav"]["at"], self.sends()), (menu, tapped, sends))
+        self.status(candidate=NEW, installed=NEW)
+        self.wait(lambda: "needs you" not in self.menu()[0], "gone again")
+        self.assertEqual(self.sends(), sends)
+
+    def test_needs_you_follows_and_a_closed_menu_stays_closed(self):
+        self.begin()
+        self.press("needs", message_id=self.state()["nav"]["id"])
+        self.page("Nothing needs you")
+        self.status(candidate=NEW, installed=OLD, state="idle")
+        self.page("Needs you</b> \u00b7 1")
+        self.assertIn("\U0001f504 Update ready", [label for row in self.keys() for label in row])
+        menu = self.state()["nav"]["id"]
+        self.tap_menu("Back")    # the menu
+        self.tap_menu("Back")    # closes it
+        self.wait(lambda: not self.state()["nav"], "closed")
+        mark = len(self.tg.history)
+        self.status(candidate=NEW, installed=NEW)
+        time.sleep(2)
+        self.assertFalse([p for m, p in self.tg.history[mark:] if p.get("message_id") == menu
+                          and m.startswith("edit")])
 
 
 class SettledCardTests(CardCase):

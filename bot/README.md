@@ -33,7 +33,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   work and checking chat, `phase` `reported`, `verify`, `back`, `commit`,
   `done`, `user` or `stuck`, round, points, message ids, Git base; finished ones
   14 days, at most 30; `pilot` marks a quiet check of the autopilot, `group`
-  and `files` a common commit), `pilot` (`paused`, `run`, `trees`: project to its
+  and `files` a common commit; `loose` a commit without a task, `granted`,
+  `only` and `tree` (digest per file) what was tapped, `sent`, `by` and `said`
+  the commit run), `pilot` (`paused`, `run`, `trees`: project to its
   own uncommitted files, `skip`, `fails`, `report`, `digest`), `week_use` (day to
   points of the weekly limit, 20 days), `active_at`, `suggestions` (ideas of Claude, 90 days), `styles`, `style`, `progress`, `input`, `whatsnew`,
   `limit_pause` (window, or `hit` for a refused run, to its reset time),
@@ -253,6 +255,20 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - `task_step` moves a check on at the end of a run; the scheduler repeats it
   every `TASK_EVERY` seconds (restarts, commits made later). Git is looked at
   every `PUSH_POLL` seconds while something is missing (`git_done`).
+- Needs you: `needs_items` gives what is counted and what can wait. `refresher`
+  (own thread, woken by `menu_dirty` from `save`, requests and `menu_tick`)
+  edits an open menu or "Needs you" when its list changed (`refresh_menu`:
+  never a new message, `nav` stays). `menu_draw` keeps it apart from `show`;
+  never take it while holding `lock`. `ask_again` resends an answer question.
+- `stage` (pure) and `stage_of` (reads the disk, never under the lock) give the
+  step line.
+- Commit: only `commit_lead` of a project has a card, for `commit_asking`
+  (`group`, `listed`: the files drawn). `grant_commit` stores exactly those.
+  `send_commit` sends one request for all granted checks to one idle chat
+  (`commit_request`), waits while `commit_blocked`, asks again if a file changed
+  (`tree`) and withdraws the tap if all chats are gone. `commit_over` judges the
+  run, which is quiet (`progress.quiet`) and never joined with a user message.
+  `[[commit]]` (`split_commit`, `offer_commit`) makes a `loose` check.
 - Unless the tracker is the project's own, `compile_rules` allows that command and
   denies editing `ROADMAP.json` and the state folder. In phase `check` the edit
   tools, `git commit` and `git push` are denied too, in the normal work mode.
@@ -318,6 +334,10 @@ Optional:
   summaries also at night (tests)
 - `MENU_GRACE` (default 60 s): a menu used more recently stays open after an
   answer until it has been idle this long
+- `COMMIT_DELAY` (default 120 s): a remembered commit starts this long after
+  the lock ended
+- `REFRESH_SETTLE` (1), `REFRESH_GAP` (3), `REFRESH_QUIET` (5), `REFRESH_TICK`
+  (10): seconds for the self-updating menu; lower only for tests
 - `TAP_GUARD` (default 1 s): see requests under Behaviour; lower only for tests
 - `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
   (default 10 s between status checks; lower only for tests)
@@ -329,4 +349,5 @@ Optional:
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
-`ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD` or `MENU_GRACE`.
+`ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
+`TOUCH_GRACE`, `COMMIT_DELAY` or `REFRESH_*`.

@@ -22,6 +22,8 @@ Telegram chat. The bot serves exactly one Telegram user.
   approval.
 - Tasks are recorded, checked and closed for you; done means committed and
   pushed ([Checking tasks](#checking-tasks)).
+- One commit question per project; a tap in blocked hours is remembered
+  ([Committing](#committing)).
 - Autopilot, off by default: approved tasks start by themselves while your
   limits allow it ([Autopilot](#autopilot)).
 - A Git page per project, `.gitignore` templates and scripted tips.
@@ -92,7 +94,7 @@ claude        # log in, then exit
 ALLOWED_USER=123456789
 #MAX_PARALLEL=5
 #VOICE_LANGUAGES=ru,de,en
-#COMMIT_CHECK=/path/to/program   # exit code other than 0: "blocked", no commit is asked for
+#COMMIT_CHECK=/path/to/program   # exit code other than 0: "blocked", a tapped commit waits
 ```
 
 Restart after a change: `sudo systemctl restart claudebot`. All variables are
@@ -111,8 +113,13 @@ place, `⬅️ Back` returns to where you came from.
 - **Menu:** the active chat, running chats and limits; `🗺 Tasks`, `📁 Projects`,
   `🌙 Autopilot`, `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. A Stop button
   appears only while something runs and says what it stops.
-- **🔔 Needs you:** open questions and requests, plans to approve, tasks to
-  check or commit, kept messages, ideas, offers and interrupted chats.
+- **🔔 Needs you:** open requests and questions (also those with answer
+  buttons), plans to approve, tasks to check or commit (one commit per project),
+  kept messages, offers, interrupted chats (the entry only opens the chat) and a
+  waiting update. These are counted. Ideas and versions that can be closed are
+  listed last as `Can wait`; commits that wait for blocked hours are named
+  below. A tap on a question sends it again at the bottom. The open menu and
+  this page update themselves, silently.
 - **💬 Chats:** grouped by project, the most recently used project first, 6 a
   page. **➕ New:** pick a project, then write.
 - **A chat:** its state and last exchange; what applies of `▶️ Continue`,
@@ -166,7 +173,7 @@ that copies with a tap, without a final newline or a leading `$`.
 Settings → Chats → `Long answers` → `full` shows answers with everything open.
 
 After an answer at most one **card** follows: a plan to approve, work for other
-projects, an idea or a finished version. It says how many more wait in
+projects or an idea. It says how many more wait in
 `🔔 Needs you`. A plan card shows the title, the start of the goal and short
 counts; the complete plan is in one part that opens with a tap.
 
@@ -182,10 +189,15 @@ question.
 
 When an answer ends with a question, buttons below it let you reply with one
 tap. Claude is asked to name the answers in a last line
-`[[reply: Yes | No | Only commit]]` (2 to 6 answers of up to 40 characters);
+`[[reply: Alpha | Beta]]` (2 to 6 answers of up to 40 characters);
 the bot hides that line and shows the buttons. Without it, a closing yes-or-no
 question gets `Yes` / `No` (also in Russian or German). Open questions and "or"
 questions get none.
+
+A chat without a task asks for a commit with a last line `[[commit]]` instead
+(not if commit or push is "never" or both are "when work is finished"). The
+line is hidden and the [commit card](#committing) follows; it gets no
+`Yes` / `No` buttons. Questions are never guessed from their wording.
 
 A tap sends the answer, with the question quoted, to the chat that asked,
 also if another one is active. The message stays, ends with
@@ -319,7 +331,9 @@ Git settings (commit and push: when asked, when work is finished or never;
 message style and language; author; blocked hours) apply to projects with a Git
 repository. They are added to your message when Claude does not have them yet.
 Blocked hours use the system's local time and accept own input such as
-`Mon-Fri 08:00-17:00`. Stricter rules of the system still apply.
+`Mon-Fri 08:00-17:00`. Stricter rules of the system still apply. Claude is also
+asked to end with `[[commit]]` instead of asking about a commit
+([Committing](#committing)).
 
 ## Work settings
 
@@ -366,7 +380,8 @@ remote. Without Git it offers `Add Git`. Buttons:
 - `Pull` (fast-forward only), `Push` (asks first), `Set remote` (`https://` or
   `git@`, never with a password or token in the URL).
 
-Nothing is ever forced, and the bot never deletes a project. Your blocked hours
+The page names up to 30 changed files. Nothing is ever forced, and the bot never
+deletes a project. Your blocked hours
 apply to `Commit all` (only with a remote) and `Push`. A commit or push setting
 of "never" binds Claude only, not your own buttons. Git is run as `git` from
 `PATH`; a refusal from your system is shown to you.
@@ -402,8 +417,13 @@ work. If Git does not ignore the file, the screen warns and offers to fix
   confirmation (`✖ Drop` keeps it in the history instead). Its number is not used
   again. A chat bound to the task is released; while it still has work, stop
   it first.
-- When the last task of a version is done, closing is offered. Closing makes no
-  tag, release or version bump; open tasks are moved first.
+- When the last task of a version is done, closing is offered: on the done card
+  and under `Can wait` in Needs you. Closing makes no tag, release or version
+  bump; open tasks are moved first.
+- A task shows its step, such as `Step 2 of 4: work · Claude` (plan, work,
+  check, commit; for the bot's own project also install), with whose turn it is
+  or until when a commit waits. It is on the plan and check cards, the task page,
+  the chat page and the progress message.
 
 Claude uses the same data through a command of the bot, for example
 `/usr/bin/python3 -I /path/to/bot.py --roadmap list`. It can add, plan and start
@@ -447,16 +467,15 @@ without such a server nothing changes.
   or pull. The message about a finished task counts only the points a check
   found true, else it says who vouched for it.
 - **Your check:** what only a person can judge comes to you with `✅ Correct` and
-  `❌ Wrong`. After `❌`, or as a reply to that message (text, file or voice),
+  `❌ Wrong`. With uncommitted files it also offers `💾 Correct, commit and push`
+  for exactly the files listed (at most 30, else commit after `Correct`). After `❌`, or as a reply to that message (text, file or voice),
   what you write goes to the chat and the task is in progress again. The
   approval stays.
 - **Git:** done means committed and pushed; the bot asks the server itself
   (`git ls-remote`). Files that were changed before the task and are unchanged
   do not count, nor does the task list file. Without a repository or remote that
-  part is not needed. If something is missing, one message offers
-  `💾 Commit and push` (only then does the bot ask Claude to do it, and only when
-  your settings and the machine's lock allow it), `Not part of it` and
-  `✅ Done without it`. The bot never commits or pushes itself.
+  part is not needed. What is missing is asked for on the
+  [commit card](#committing). The bot never commits or pushes itself.
 - **Closing:** the chat of a finished task leaves the list, unless something of
   it is still open. If only answer buttons keep it, it leaves once they are
   gone or after 12 hours without use. A reply to its messages, or any other use,
@@ -465,6 +484,26 @@ without such a server nothing changes.
   does not.
 - **Ideas:** Claude may suggest up to 2 per run (for this project or this bot);
   `➕ Add` records one, `✖️ No` blocks it for 90 days.
+
+## Committing
+
+A project has one commit question at a time, for all its ready tasks and for
+changes of chats without a task. The card lists the files and offers
+`💾 Commit and push`, `Not part of it` and `✅ Done without it` (`✅ Leave it`
+without a task). Only your tap makes the bot ask Claude, and it covers exactly
+the tasks and files of the card. With more than 30 files, or names that do not
+fit, the card says how many more there are, adds `🌿 Git` and its button reads
+`Commit and push all N files`.
+
+- The commit run is quiet: the card shows how it went. If nothing was
+  committed, a new card rings and says why.
+- In blocked hours or under the machine's lock the tap is remembered, also
+  across restarts. The card says until when and offers `↩️ Take it back`. It
+  starts shortly after the time is free.
+- If a tapped file has changed meanwhile, the card asks again.
+- If all chats of the tasks are deleted, commit in a new chat or finish the task
+  without it.
+- With commit or push set to "never" there is no commit step for Claude.
 
 ## Autopilot
 
@@ -705,7 +744,8 @@ lift a level or a pause.
 ## Progress
 
 
-While Claude works, one short message shows the current step, how many steps of
+While Claude works, one short message shows the task's step if the chat has a
+task, the current step, how many steps of
 its list are done, how many messages wait, and the time, with `⛔ Stop` and
 `🔎 Details` (`⏫ Run first` instead while the chat waits for its turn). Details shows for this task the last finished steps (✓/✗), the task
 list, the number of changed files, commands and helpers, waiting messages and

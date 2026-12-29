@@ -54,6 +54,15 @@ python3 -m unittest discover -s tests
 - Fewer chats near a limit: `ParallelPureTests` (levels, waiting order, due jobs)
   and `SlotStateTests` (places, open requests), both in process, and `LevelTests`
   (stored usage, waiting text, `Run first`, open questions, `Stop`, restart).
+- Commits: `CommitTapTests` (files on the card, quiet run, `Correct, commit and
+  push`), `CommitMatterTests` (one question per project, `[[commit]]`, step
+  line), `CommitShownTests` (a tap covers what was shown, deleted chats),
+  `CommitLockTests` (tap while locked, `COMMIT_CHECK` switched by a file,
+  `COMMIT_DELAY`), `CommitWaitTests` and `HoursEndTests` (times). `FlowCountTests`
+  limits the messages and rings of a whole task.
+- `StageTableTests` (step line), `NeedsCountTests` (what is counted),
+  `AskAgainTests` (question sent again) and `RefreshTests` (menu updates itself;
+  `REFRESH_*` shortened).
 - `fake_termbot.py`: a fake approval socket (off, hanging, invalid, refusing or
   dropping). The real term bot and the real Claude CLI are not covered.
 

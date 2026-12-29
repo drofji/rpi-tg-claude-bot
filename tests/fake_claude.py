@@ -195,6 +195,13 @@ for word in words.split():
         if kind != "none":
             ok = {"ok": True, "bad": False, "see": None}[kind]
             tool(["verdict", ident], json.dumps({"points": [{"n": 1, "ok": ok, "why": f"because {kind}"}]}))
+# The file "flow": the work run changes app.txt and the run the commit tap starts commits it.
+if (box / "flow").exists():
+    if words.startswith("The user tapped: commit"):
+        subprocess.run(["git", "add", "-A"], check=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work"], check=True)
+    elif args[args.index("--permission-mode") + 1] != "default" and not words.startswith("Check task"):
+        Path("app.txt").write_text("two\n")
 # "writefile:NAME" changes a file of the project; "needperm" and "needask" ask for something.
 for word in words.split():
     if word.startswith("writefile:"):
