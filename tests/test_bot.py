@@ -4,6 +4,7 @@ import base64
 import hashlib
 import importlib.util
 import html
+import itertools
 import json
 import marshal
 import os
@@ -1051,11 +1052,11 @@ class StyleTests(FeatureCase):
         for text in ("/compact", "/unknown x", "/in 1h later", "/jobs", "/history"):
             self.message(text)
         self.said("Scheduled for")
-        self.said("answer to tools please")    # exported below: the transcript must have it
-        self.sync()
+        self.wait(lambda: len(self.claude_calls()) == 3, "commands")
+        path = self.tmp / "home/.claude/projects/fake" / f"{SID}.jsonl"    # exported below
+        self.wait(lambda: path.read_text().count("\n") >= 3, "written history")
         self.press(f"export:{SID}")
         self.wait(lambda: self.tg.of("sendDocument"), "export")
-        self.wait(lambda: len(self.claude_calls()) == 3, "commands")
         self.assertEqual([c["prompt"] for c in self.claude_calls()[1:]], ["/compact", "/unknown x"])
         self.assertIn("<prompt-style", self.state()["jobs"][0]["prompt"])
         shown = [t for t in self.tg.texts() if "answer to" not in t]
@@ -6528,6 +6529,35 @@ class ChoiceUnitTests(InProcess, unittest.TestCase):
         return {"sid": "s", "id": 4, "text": "Go on?", "base": [[["Details", "dt:r"]]], "open": False,
                 "move": None, "facts": {"decisions": []}, **more}
 
+    def test_the_work_message_never_exceeds_the_limit(self):
+        b = self.bot
+        b.state["sessions"]["s"].update(project="a-project-with-a-rather-long-name", title="long title " * 8)
+        remark = "\u27a1\ufe0f Sent to a-project-with-a-rather-long-name \u00b7 " + "long title " * 4
+        for step, tasks, said, agents, waiting, stage, details, detail in itertools.product(
+                ("ls", "x" * 200, "many words " * 20), (0, 9), (0, 1, 3), (0, 5), (0, 4),
+                (None, (4, 4, "commit and push", "waits until 17:00")), (False, True),
+                ("compact", "normal", "detailed")):
+            progress = b.Progress()
+            progress.steps = [{"id": n, "text": step, "ok": None if n == 11 else True} for n in range(12)]
+            progress.tasks = {str(n): [f"task {n} " + step, "in_progress" if n == 3 else "completed"]
+                              for n in range(tasks)}
+            progress.arrivals = [{"prompt": "p", "line": f"{n} {remark}", "move": None} for n in range(said)]
+            progress.agents_now = {n: ["helper " * 7, step] for n in range(agents)}
+            progress.stage, progress.details = stage, details
+            progress.text = "Claude says " * 60
+            b.queues["s"] = ["a waiting message " * 9] * waiting
+            text = b.progress_text("s", progress, b.Progress.body(progress, "s", detail))
+            self.assertLessEqual(b.height(text), b.MAX_LINES, text)
+            self.assertLessEqual(b.quotes(text), 1, text)
+            self.assertTrue(text.startswith("\u23f3 **" + step[:2]), text)
+            seen = [x for x in text.split("\n") if not x.startswith(b.FOLD)]
+            if stage:
+                self.assertTrue(any(x.startswith("Step 4 of 4") for x in seen), text)
+            if said and not details:
+                self.assertTrue(any(f"{said - 1} \u27a1" in x for x in seen), text)
+            self.assertEqual(sum("\u27a1" in x for x in text.split("\n")), said, text)
+        b.queues.clear()
+
     def test_open_questions_keep_their_details(self):
         b = self.bot
         b.kept_details.update(a=self.entry(id=1), b=self.entry(id=2))
@@ -9369,6 +9399,7 @@ class FlowCountTests(CardCase):
         (self.tmp / "flow").touch()
         self.begin()
         self.add_task(f"roadmapplan:1 taskdone:1 verdict:1:{verdict}")
+        self.said("Saved as #1")    # it belongs to adding the task: not counted
         mark = len(self.tg.history)
         self.tap(f"rmp:{DEMO}:1")
         self.noted("Plan for #1")

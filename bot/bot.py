@@ -1224,7 +1224,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.25.1"
+__version__ = "0.25.2"
 REQUIRES_SYSTEM = 1
 
 
@@ -1535,7 +1535,7 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: tasks, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.25.1**
+WHATS_NEW = """**What's new in 0.25.2**
 Needs you: the right number, live.
 Questions are listed and asked again.
 Tasks show which step they are at.
@@ -4245,15 +4245,19 @@ def question_rows(item):
 HINTS = ("Choose any, then tap Done.", "Tap an answer or just write it.", "Tap an answer.")
 
 
-def request_footer(item):
-    """The footer of a permission request: always one line, so that its height depends on the request only."""
-    sid = item["sid"]
-    tail = "until " + time.strftime("%H:%M", time.localtime(item["deadline"]))
+def short_footer(sid, tail, project):
+    """footer() that always takes one line."""
     found, size = footer(sid, tail), 24
     while height(found) > 1 and size > 1:
-        parts = [shorten(item["project"], 12), shorten(bare(title(sid)), size).replace("`", "'"), tail]
+        parts = [shorten(bare(project), 12).replace("`", "'"), shorten(bare(title(sid)), size).replace("`", "'"), tail]
         found, size = QUIET + " \u00b7 ".join(parts), size - 1
     return found
+
+
+def request_footer(item):
+    """The footer of a permission request: one line, so that its height depends on the request only."""
+    return short_footer(item["sid"], "until " + time.strftime("%H:%M", time.localtime(item["deadline"])),
+                        item["project"])
 
 
 def request_head(item, size):
@@ -5225,7 +5229,7 @@ class Progress:
         with lock:
             waiting = list(queues.get(sid, []))
         with self.lock:
-            out = [f"\u23f3 **{shorten(bare(self.doing()), 100)}**"]
+            out = [f"\u23f3 **{shorten(bare(self.doing()), 2 * LINE - 4)}**"]
             if self.stage:    # cached: only who it is up to is live
                 out.append(stage_line((*self.stage[:3], "your turn") if self.open and self.stage[3] else self.stage))
             second = []
@@ -5265,7 +5269,16 @@ class Progress:
             rest = text + (f"\n{limits}" if limits else "")
         else:
             rest = usage_line() if self.details else ""
-        return tucked("\n".join(out), rest, "\n".join(said), MAX_LINES - 2)    # the footer follows
+        room = MAX_LINES - 1    # the footer follows
+        text = tucked("\n".join(out), rest, "\n".join(said), room)
+        if height(text) > room:    # what it does, its step and the latest remark stay in sight
+            keep = 2 if self.stage else 1
+            last, more_ = (said or [""])[-1], ""
+            if height(last) > 2:
+                last, more_ = cut_line(last, 2)
+            rest = "\n".join(x for x in (*out[keep:], more_, *said[:-1], rest) if x)
+            text = tucked("\n".join(out[:keep]), rest, last, room)
+        return text
 
 
 def undo_rows(sid, move):
@@ -5288,7 +5301,8 @@ def progress_params(sid, progress):
 
 
 def progress_text(sid, progress, body):
-    return f"{body}\n{footer(sid, elapsed(time.time() - progress.start))}"
+    s = state["sessions"].get(sid)
+    return fit(f"{body}\n{short_footer(sid, elapsed(time.time() - progress.start), s['project'] if s else '')}")
 
 
 def elapsed(seconds):
