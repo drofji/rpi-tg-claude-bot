@@ -198,7 +198,10 @@ for word in words.split():
 # The file "flow": the work run changes app.txt and the run the commit tap starts commits it.
 if (box / "flow").exists():
     if words.startswith("The user tapped: commit"):
-        subprocess.run(["git", "add", "-A"], check=True)
+        # "flow" holding "listed": only the files the request names.
+        named = [x for line in words.split("Commit only these files:")[-1].splitlines() if ": " in line
+                 for x in line.split(": ", 1)[1].split(", ")]
+        subprocess.run(["git", "add", *(named if (box / "flow").read_text() == "listed" else ["-A"])], check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "work"], check=True)
     elif args[args.index("--permission-mode") + 1] != "default" and not words.startswith("Check task"):
         Path("app.txt").write_text("two\n")

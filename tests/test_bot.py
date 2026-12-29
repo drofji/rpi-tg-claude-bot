@@ -9878,6 +9878,274 @@ class CommitMatterTests(CardCase):
         self.assertIn("Step 4 of 4: commit \u00b7 your turn", self.card("Commit and push?")[1]["text"])
 
 
+class NextStepCardTests(InProcess, unittest.TestCase):
+    """In process: a card says what each choice leads to."""
+
+    def card(self, phase, points=None, after="ask", files=None, **more):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True, exist_ok=True)
+        cid, c = b.new_check("demo", "u", 1, b.new_session("demo", activate=False))
+        c.update(phase=phase, title="Blue", points=points, **more)
+        with mock.patch.object(b, "commit_step", return_value=True):
+            return plain_of(b.check_card(cid, c, files=files, after=after)[0])
+
+    def test_please_check(self):
+        see = [{"text": "looks right", "why": "", "ok": None}]
+        text = self.card("user", see)
+        self.assertIn("Correct: next the commit, if one is due.\nWrong: tell Claude what to fix.", text)
+        self.assertIn("Correct: then the task is done.", self.card("user", see, "done"))
+        self.assertIn("Correct: the commit is up to you.", self.card("user", see, "own"))
+        self.assertIn("Correct, commit and push: commits the files below, then the task is done.",
+                      self.card("user", see, files=["a.txt"]))
+
+    def test_stuck(self):
+        text = self.card("stuck", [{"text": "blue", "why": "red", "ok": False}])
+        for part in ("Check again: Claude fixes, then rechecks.", "Accept: counts as correct, then commit.",
+                     "Say what to do: Claude gets your words."):
+            self.assertIn(part, text)
+        self.assertIn("Check again: Claude checks once more.", self.card("stuck"))
+
+    def test_a_commit_without_a_task(self):
+        text = self.card("commit", loose=True, open=["a.txt"], why="not committed: a.txt")
+        self.assertIn("Commit and push: Claude does both.\nLeave it: nothing happens, files stay.", text)
+
+
+class OneTapTests(CardCase):
+    """One tap: it covers what was shown, and one card tells the rest. No remote, unless a test adds one."""
+
+    def ready(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+
+    def commits(self):
+        return [c["prompt"] for c in self.claude_calls() if c["prompt"].startswith("The user tapped")]
+
+    def statuses(self):
+        return [t["status"] for t in self.data_()["tasks"]]
+
+    def three(self, count=3):
+        self.ready()
+        for number, title in enumerate(("Blue door", "Green window", "Red roof")[:count], 1):
+            if number > 1:
+                self.tap(f"np:{DEMO}")
+            (self.tmp / "tasknow.json").write_text(json.dumps({"title": title, "acceptance": ["ok"], "now": True}))
+            self.message(f"tasknow writefile:file{number}.txt taskdone:{number}")
+            ids = ", ".join(f"#{n}" for n in range(1, number + 1))
+            self.card("Commit and push?" if number == 1 else f"{ids} \u00b7")
+            self.idle()
+        return self.wait(lambda: len(self.bot_messages("ommit and push?")) == 1
+                         and self.bot_messages("ommit and push?"), "one card")[0]
+
+    def loose(self, name="extra.txt"):
+        self.tap(f"np:{DEMO}")
+        (self.tmp / "answer.txt").write_text("All written.\n[[commit]]")
+        self.message(f"scripted writefile:{name}")
+        self.said("All written.")
+        self.idle()
+        return self.wait(lambda: self.bot_messages("changes without a task") or self.bot_messages("Changes without"),
+                         "card with the rest")[-1]
+
+    def press_commit(self, card):
+        ident, message = card
+        self.tg.calls.clear()
+        self.press(self.data_of(message, "tk:"), message_id=ident)
+
+    def done_card(self, ident, part):
+        self.wait(lambda: part in plain_of(self.tg.chat[ident]["text"]), part, timeout=30)
+        self.idle()
+        time.sleep(0.5)
+        return plain_of(self.tg.chat[ident]["text"]), \
+            [b["text"] for row in self.tg.chat[ident]["buttons"] for b in row]
+
+    def test_three_tasks_no_new_message(self):
+        card = self.three()
+        self.press_commit(card)
+        text, labels = self.done_card(card[0], "#1, #2, #3 are done.")
+        self.assertEqual(self.tg.of("sendMessage"), [])
+        for title in ("Blue door", "Green window", "Red roof"):
+            self.assertIn(title, text)
+        self.assertEqual(labels, [f"\u274c #{n} wrong" for n in (1, 2, 3)] + ["\U0001f512 Close Next"])
+
+    def test_wrong_on_a_joined_task_after_a_restart(self):
+        card = self.three(2)
+        self.press_commit(card)
+        self.done_card(card[0], "#1, #2 are done.")
+        self.restart()
+        data = next(b["callback_data"] for row in self.tg.chat[card[0]]["buttons"] for b in row
+                    if b["text"] == "\u274c #1 wrong")
+        self.press(data, message_id=card[0])
+        self.sync()
+        self.message("the door is green")
+        self.wait(lambda: self.statuses() == ["in_progress", "done"], "reopened", timeout=20)
+        self.wait(lambda: "#2 Green window is done." in plain_of(self.tg.chat[card[0]]["text"]),
+                  "only the other one", timeout=20)
+        self.idle()
+
+    def test_wrong_on_the_tapped_task_hands_the_card_on(self):
+        card = self.three(2)
+        self.press_commit(card)
+        self.done_card(card[0], "#1, #2 are done.")
+        data = next(b["callback_data"] for row in self.tg.chat[card[0]]["buttons"] for b in row
+                    if b["text"] == "\u274c #2 wrong")
+        self.press(data, message_id=card[0])
+        self.sync()
+        self.message("the window is shut")
+        self.wait(lambda: self.statuses() == ["done", "in_progress"], "reopened", timeout=20)
+        self.wait(lambda: "#1 Blue door is done." in plain_of(self.tg.chat[card[0]]["text"]),
+                  "the first one keeps it", timeout=20)
+        self.idle()
+
+    def test_tasks_and_changes_without_a_task(self):
+        self.three(2)
+        card = self.loose()
+        self.press_commit(card)
+        text, _ = self.done_card(card[0], "#1, #2 are done.")
+        self.assertIn("Changes without a task", text)
+        self.assertEqual(self.tg.of("sendMessage"), [])
+
+    def pushed_later(self):
+        """A card with "not pushed" and no file, then a new file, then the tap."""
+        self.repo(remote=True)
+        (self.tmp / "flow").touch()
+        self.begin()
+        (self.demo / "app.txt").write_text("two\n")
+        self.git("commit", "-qam", "by hand")
+        (self.tmp / "answer.txt").write_text("All written.\n[[commit]]")
+        self.message("scripted")
+        card = self.card("commit and push?")
+        self.idle()
+        self.assertNotIn(".txt", card[1]["text"])
+        (self.demo / "new.txt").write_text("not on the card\n")
+        self.press_commit(card)
+        self.wait(self.commits, "asked", timeout=20)
+        return card
+
+    def test_a_card_without_files_only_pushes(self):
+        card = self.pushed_later()
+        self.assertEqual(self.commits()[0],
+                         "The user tapped: push the existing commits in this project. Commit nothing, only push.")
+        ident, message = self.card("New since your tap: new.txt.")
+        self.assertNotEqual(ident, card[0])
+        self.assertFalse(message["silent"])
+        self.idle()
+
+    def test_a_new_file_beside_shown_ones_stays_out(self):
+        self.ready()
+        (self.tmp / "flow").write_text("listed")
+        (self.tmp / "answer.txt").write_text("All written.\n[[commit]]")
+        self.message("scripted writefile:shown.txt")
+        card = self.card("commit and push?")
+        self.idle()
+        (self.demo / "later.txt").write_text("not on the card\n")
+        self.press_commit(card)
+        ident, message = self.card("New since your tap: later.txt.")
+        self.assertFalse(message["silent"])
+        self.assertIn("shown.txt", self.commits()[0])
+        self.assertNotIn("later.txt", self.commits()[0])
+        self.idle()
+
+
+class PartialTapTests(InProcess, unittest.TestCase):
+    """In process: one tap for two tasks, and only one of them gets committed."""
+
+    def run_with(self, failed):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        cards, texts, ids, result = {}, [], iter(range(100, 200)), {}
+
+        def send(text, rows=None, **more):
+            ident = next(ids)
+            cards[ident] = text
+            texts.append((ident, text, more.get("sound")))
+            return {"message_id": ident}
+
+        def replace(ident, text, rows=None, **more):
+            cards[ident] = text
+            return True
+
+        def finished(cid, c, how):
+            b.set_phase(cid, c, "done", how)
+            b.show_check(cid)
+        missing = (False, "not committed: a.txt", ["a.txt"])
+        with mock.patch.object(b, "send", send), mock.patch.object(b, "replace", replace), \
+                mock.patch.object(b, "remove_message"), mock.patch.object(b, "commit_step", return_value=True), \
+                mock.patch.object(b, "commit_blocked", return_value=""), \
+                mock.patch.object(b, "commit_state", lambda c: result.get(c["id"], missing)), \
+                mock.patch.object(b, "finish_check", finished), mock.patch.object(b, "send_work"):
+            found = []
+            for number in (1, 2):
+                cid, c = b.new_check("demo", "u", number, b.new_session("demo", activate=False))
+                c.update(phase="commit", at=number, title=f"T{number}", own=True)
+                b.git_step(cid, c)
+                found.append((cid, c))
+            (first, one), (lead, two) = found
+            card = two["message_id"]
+            b.view.source, b.view.edit = card, None
+            with mock.patch.object(b, "commit_pending", return_value=True):    # Claude is at it
+                b.check_action(f"{lead}:c")
+            result.update({n: (True, "no remote", []) for n in (1, 2) if n != failed})
+            del texts[:]
+            b.git_step(lead, two)
+        asking = found[failed - 1][1]
+        self.assertEqual(len(texts), 1, texts)
+        ident, text, sound = texts[0]
+        self.assertTrue(sound)
+        self.assertEqual(ident, asking["message_id"])
+        self.assertIn("It did not work", cards[ident])
+        return cards, card, ident
+
+    def test_the_other_one_failed(self):
+        cards, card, ident = self.run_with(1)
+        self.assertNotEqual(ident, card)
+        self.assertIn("#2 T2", cards[card])
+        self.assertNotIn("#1", cards[card])
+
+    def test_the_tapped_one_failed(self):
+        cards, _, ident = self.run_with(2)
+        self.assertIn("#1 is done.", cards[ident])
+
+
+class TapAgainTests(InProcess, unittest.TestCase):
+    """In process: without a note of what a card showed, a tap grants nothing."""
+
+    def test_no_list_grants_nothing(self):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        cid, c = b.new_check("demo", "u", 1, b.new_session("demo", activate=False))
+        c.update(phase="commit", title="T", message_id=5)
+        sent, asked = [], []
+
+        def send(text, rows=None, **more):
+            sent.append(text)
+            return {"message_id": 100 + len(sent)}
+        for code in ("c", "i"):
+            c.pop("listed", None)
+            b.view.source, b.view.edit = c["message_id"], None
+            with mock.patch.object(b, "send", send), mock.patch.object(b, "replace", return_value=True), \
+                    mock.patch.object(b, "remove_message"), mock.patch.object(b, "commit_step", return_value=True), \
+                    mock.patch.object(b, "git_done", lambda *a: (False, "not committed: a.txt", ["a.txt"])), \
+                    mock.patch.object(b, "send_work", lambda *a: asked.append(a)):
+                b.check_action(f"{cid}:{code}")
+            self.assertFalse(c["granted"] or c["ignored"])
+            self.assertIn("Please tap again.", sent[-1])
+            self.assertEqual(c["listed"], {cid: ["a.txt"]})
+        self.assertEqual(asked, [])
+
+    def test_an_empty_list_counts(self):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        cid, c = b.new_check("demo", "u", 1, b.new_session("demo", activate=False))
+        c.update(phase="commit", title="T", listed={cid: []}, open=["new.txt"], files=["new.txt"])
+        self.assertEqual(b.card_files(cid, c, [c]), [])
+        c["only"] = []
+        self.assertNotIn("new.txt", b.commit_request([c]))
+        other = {"id": 2, "only": ["b.txt"]}
+        text = b.commit_request([c, other])
+        self.assertIn("#2: b.txt\n#1: nothing to commit, only push", text)
+        self.assertNotIn("new.txt", text)
+
+
 NEW, OLD = "a" * 40, "b" * 40
 
 

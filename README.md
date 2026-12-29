@@ -467,7 +467,7 @@ without such a server nothing changes.
   or pull. The message about a finished task counts only the points a check
   found true, else it says who vouched for it.
 - **Your check:** what only a person can judge comes to you with `✅ Correct` and
-  `❌ Wrong`. With uncommitted files it also offers `💾 Correct, commit and push`
+  `❌ Wrong`; the card says what follows each choice. With uncommitted files it also offers `💾 Correct, commit and push`
   for exactly the files listed (at most 30, else commit after `Correct`). After `❌`, or as a reply to that message (text, file or voice),
   what you write goes to the chat and the task is in progress again. The
   approval stays.
@@ -491,12 +491,15 @@ A project has one commit question at a time, for all its ready tasks and for
 changes of chats without a task. The card lists the files and offers
 `💾 Commit and push`, `Not part of it` and `✅ Done without it` (`✅ Leave it`
 without a task). Only your tap makes the bot ask Claude, and it covers exactly
-the tasks and files of the card. With more than 30 files, or names that do not
+the tasks and files of the card. A card without files only pushes. With more than 30 files, or names that do not
 fit, the card says how many more there are, adds `🌿 Git` and its button reads
 `Commit and push all N files`.
 
-- The commit run is quiet: the card shows how it went. If nothing was
-  committed, a new card rings and says why.
+- The commit run is quiet: the card shows how it went, also for several tasks,
+  with `❌ #1 wrong` for up to three of them. If something was not committed, a
+  new card rings and says why.
+- Files that appeared after the card was drawn are not committed; a new card
+  asks about them.
 - In blocked hours or under the machine's lock the tap is remembered, also
   across restarts. The card says until when and offers `↩️ Take it back`. It
   starts shortly after the time is free.
