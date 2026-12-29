@@ -1,8 +1,25 @@
 """A small stand-in for the Telegram Bot API, on a free local port."""
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def nesting(text):
+    """Why Telegram refuses the tags of this HTML: a quote in a quote, or anything in code."""
+    open_ = []
+    for closing, name in re.findall(r"<(/?)(blockquote|pre|code|b|i|a|u|s)\b[^>]*>", text):
+        if closing:
+            if not open_ or open_.pop() != name:
+                return "Bad Request: can't parse entities: unmatched tag"
+            continue
+        if name == "blockquote" and name in open_:
+            return "Bad Request: can't parse entities: nested blockquote"
+        if "code" in open_ or "pre" in open_ and not (name == "code" and open_[-1] == "pre"):
+            return "Bad Request: can't parse entities: a tag inside code"
+        open_.append(name)
+    return "Bad Request: can't parse entities: unclosed tag" if open_ else None
 
 
 def styles(markup):
@@ -24,6 +41,8 @@ class FakeTelegram:
         self.chat = {}         # message id -> what the user sees: from, text, buttons, keyboard
         self.no_style = False  # True: refuse button colours, as an old Bot API would
         self.refused = []      # (method, description) of refused calls
+        self.unedited = []     # (len(history), message id) of every text edit that failed
+        self.taps = []         # (len(history), callback data): when the user tapped
         self.reject = None     # refuse new messages whose text contains this
         self.reject_edit = None    # refuse edits whose new text contains this
         self.keyboard = None   # (message id, button texts) the client shows below the chat
@@ -64,12 +83,17 @@ class FakeTelegram:
                                             "parameters": {"retry_after": 0.05}})
                 if fault == "502":
                     return self.reply(502, b"<html>Bad Gateway</html>", "text/html")
+                if fault and method == "editMessageText":
+                    with fake.cond:
+                        fake.unedited.append((len(fake.history), params.get("message_id")))
                 if fault == "400":
                     return self.reply(400, {"ok": False, "description": "Bad Request"})
                 refused = fake.refusal(method, params)
                 if refused:
                     with fake.cond:
                         fake.refused.append((method, refused))
+                        if method == "editMessageText":
+                            fake.unedited.append((len(fake.history), params.get("message_id")))
                     return self.reply(400, {"ok": False, "description": refused})
                 result = fake.result(method, params)
                 time.sleep(fake.delays.get(method, 0))    # the call hangs
@@ -92,6 +116,8 @@ class FakeTelegram:
         """Why the real Telegram would refuse to change a message, or None."""
         if self.no_style and any(styles(params.get("reply_markup", {}))):
             return "Bad Request: BUTTON_STYLE_INVALID"
+        if params.get("parse_mode") == "HTML" and nesting(params.get("text", "")):
+            return nesting(params["text"])
         if method == "sendMessage" and self.reject and self.reject in params.get("text", ""):
             return "Bad Request: refused"
         if method == "editMessageText" and self.reject_edit and self.reject_edit in params.get("text", ""):
@@ -168,6 +194,8 @@ class FakeTelegram:
             update["update_id"] = self.next_update
             self.next_update += 1
             self.updates.append(update)
+            if "callback_query" in update:
+                self.taps.append((len(self.history), update["callback_query"]["data"]))
             self.cond.notify_all()
 
     def texts(self, *methods):

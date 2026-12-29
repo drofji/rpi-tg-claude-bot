@@ -42,7 +42,8 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   the four fixed buttons), `menu` and `notice` (message ids of the only menu and
   remark), `pages` (ids of the last 50 menu messages: only these are edited by a
   tap), `nav` (the live menu and its path, for `⬅️ Back`), `cards` (the last 20
-  cards after answers: kind, ident, message ids), `asks` (kept message to its
+  cards after answers: kind, ident, message ids), `digests` (the last 5 autopilot
+  summaries: text, buttons, what was tapped), `asks` (kept message to its
   project question), `nostyle` (bot version in which Telegram refused button
   colours), `decided` (chat id to the decisions no message lists yet), `menu_files`
   (files that go with the menu page), `cleanup` (auto-delete on or off, default on), `cleanup_since` (no chat
@@ -101,9 +102,14 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   again (same request id, the old message is deleted).
 - Requests of one chat are shown one at a time (`open_request`, `settle`):
   the oldest is the front, the others are `waiting` (no message, no time limit).
-  With the tidy chat a decided message is handed over to the next request; its
-  allow and deny buttons count only after `TAP_GUARD`. The counter lives in
+  With the tidy chat a decided permission message is handed over to the next
+  request; its allow and deny buttons count only after `TAP_GUARD`. The counter lives in
   `series` (memory only). `close_requests` marks all as `dropped` first.
+- A permission request higher than `MAX_LINES` (`whole_request`, `unread`) has
+  only `Read all` (`rq:ID:v`, `read_all`) and `Deny`. `decide` refuses `y` and
+  `a` for it, and `Always` skips waiting ones. `item["read"]` is set only after
+  the whole request was shown. Decided permission requests become receipt lines
+  (`put_receipt`); questions and plans keep their text (`kept_text`).
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
@@ -125,8 +131,10 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Formatting: `tidy` turns Claude's Markdown into lines before `chunks`; fenced
   code only loses its list indentation. Lines starting with `> ` become a quote, lines starting
   with `FOLD` (a private-use character, removed from all incoming text) an
-  expandable one; `pieces` keeps the prefix. `fold` shortens long answers
-  (setting `fold`), `tile` and `fact` build the screens. If Telegram refuses the
+  expandable one, `CODE` after `FOLD` marks a line of code in it; `pieces` keeps
+  the prefix. `fold` shortens long answers (setting `fold`), `fit` holds every
+  message of `send`, `show` and `replace` to `MAX_LINES` (`height`) unless
+  `full`; opened permission requests pass it. `tile` and `fact` build the screens. If Telegram refuses the
   HTML, `post_html` tries without quotes, then as plain text. Fenced code and
   whole-line commands (`bare_command`) become monospace that copies with a tap.
 - The active chat determines the active project. Looking at a project changes
@@ -145,6 +153,15 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Decisions of the user are noted in `decided` when they are made (a quiet check
   run: `choices` of its check; a job after a usage limit: `decided`) until a
   "Details" has them.
+- An open answer question is `replies[sid]`; its `rid` names the stored
+  "Details" of the message. `close_answer` notes the user's answer there as
+  `choice`: from then on the message ends with it and has no buttons. Only
+  `deliver_message` passes `typed` to `submit`.
+- Height: `height`, `fold` (answers), `fit` (guard of `send`, `show`,
+  `replace`; also leaves at most one folded quote) and `tucked(top, rest, tail)`
+  for pages: `rest` goes into the quote only if the whole is too high. A new
+  page puts state, target and warnings into `top`. `dp:SID:1` and `dp:SID:0`
+  open and close `Details` on a chat page (`show_chat_details`).
 - With `tidy`, `deliver` and `finish_message` close the menu (`nav.close` while it
   is younger than `MENU_GRACE` or waits for input; the scheduler closes it).
 - With `tidy`, only message ids the bot recorded itself, or the id of the
@@ -164,6 +181,12 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Cards: after a run `next_card` sends at most one (plan, offer, idea, finished
   version); the rest stays unmarked and is listed in Needs you. An offer is
   final once marked `shown`. An open task check is its own card.
+- Decided cards: `settle_message` edits the last part to one line (`one_line`),
+  forgets the card and removes the other parts in a tidy chat; if the edit
+  fails, a notice carries the line. Check cards keep their text (`tap_card`,
+  key `tapped` of the check, dropped with the next question); `tap_digest` does
+  the same for the autopilot summary, `tapped_below` for Retry, Continue and
+  Send again (also noted as `choice` of the stored details).
 - Sound: `send`, `notice` and `show` are silent unless `sound=True`; only answers,
   questions, permission requests and errors ring.
 - Colours are never stored: `keyboard` derives them from the callback

@@ -1209,7 +1209,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -1423,7 +1423,7 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "planfirst": ("Make a plan before a big task.", {}),
     "subsessions": ("What happens if Claude starts another Claude in the shell.",
                     {"ask": "you are asked", "allow": "without asking", "deny": "never"}),
-    "phone": ("Answers that fit one phone screen; details when you ask.", {}),
+    "phone": ("Short answers of about 8 lines; details when you ask.", {}),
     "verify": ("Claude tests its work before it says it is done.", {}),
     "readme": ("Claude updates README files with its changes.", {}),
     "buttons": ("Claude asks something? You can answer with a button.", {}),
@@ -1442,7 +1442,7 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
                 "without use.", {}),
     "queue": ("Messages sent while Claude works wait until the task ends. All at once: Claude gets them together. "
               "Later ones count more. One by one: each gets its own answer.", {}),
-    "fold": ("Long answers show their start. Tap to open the rest.",
+    "fold": ("Over 10 lines, an answer shows its start. Tap for the rest.",
              {"folded": "short, tap to read more", "full": "everything is open"}),
     "tasktime": ("A task running longer than this is stopped.", {}),
 }
@@ -1503,27 +1503,23 @@ BLOCK_TAG = re.compile(r"</?(prompt-style|git-rules|work-rules|roadmap-rules|roa
                        r"|memory-rules"
                        r"|project-rules|quoted-message|session-context|task-feedback)\b", re.I)
 GATED_TOOLS = ("Edit", "Write", "NotebookEdit", "ExitPlanMode")    # denied while a task is planned
-HELP = """**How it works**
-Just write what Claude should do. The right chat gets it.
-If the bot is not sure, it asks you where it belongs.
-Below the chat stay four buttons: Chats, New, Needs you, Menu.
-A lost keyboard comes back with /start.
-Details under an answer shows steps, files and limits.
-Wrong chat moves a message to another chat.
-Reply to an old message to write to its chat.
-Claude asks for permission with buttons. Stop ends a running task.
-Menu has tasks, projects, autopilot, later, usage and settings.
-Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.
-You can also send files and voice messages."""
-WHATS_NEW = """**What's new in 0.23.0**
-Answers start with the text, the rest is behind Details.
-Four fixed buttons and one menu. Conversations are now Chats.
-One card at a time, everything else waits in Needs you.
-Only answers, questions and errors make a sound.
-Permissions are one short question, with Always under More.
-Finished chats leave the list by themselves.
-Near the usage limit messages wait and go on 20 minutes after the reset.
-Close to a limit fewer chats work at once, Run first lets one go ahead."""
+HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right chat gets it.",
+                  "Buttons below: Chats, New,", "Needs you, Menu.", "Details under an answer: steps, files.",
+                  *("\ue000" + x for x in (    # the folded rest
+                      "If the bot is not sure, it asks where your message belongs.",
+                      "A lost keyboard comes back with /start.", "Wrong chat moves a message to another chat.",
+                      "Reply to an old message to write to its chat.",
+                      "Claude asks for permission with buttons.", "Stop ends a running task.",
+                      "Menu: tasks, projects, autopilot, later, usage, settings.",
+                      "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
+                      "You can also send files and voice messages."))])
+WHATS_NEW = """**What's new in 0.24.0**
+Messages have at most 10 lines.
+Your choice shows at the end.
+Its buttons go.
+Long command? Read all, then allow.
+Chats, New, Needs you, Menu: 4 buttons.
+Near the usage limit, messages wait."""
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1570,15 +1566,20 @@ QUOTE_SIZE = 500
 TIDY_INPUT = 300    # longer typed input stays in a tidy chat
 FOLD = "\ue000"    # starts a line of a folded quote; removed from all incoming text
 QUIET = "\ue001"    # starts a quiet line (italic, no quote); removed from all incoming text
-# Button colours by callback name, see button_style(). Red means "stops or destroys".
 RAW = "\ue002"    # starts a quoted line that is shown as written, without any formatting
+CODE = "\ue003"    # after FOLD: a line of code in a folded quote, shown as written and tappable to copy
+# A message is at most MAX_LINES high; 40 characters to a line is an estimate for a phone.
+LINE, MAX_LINES, FOLDED_LINES = 40, 10, 3    # FOLDED_LINES: what a collapsed quote counts
+# Button colours by callback name, see button_style(). Red means "stops or destroys".
 COLOURS = {**dict.fromkeys(("rq:y", "rmu", "rms", "tk:y", "tk:c", "ap:c", "ap:y", "pj:s", "pj:a", "su:y",
                             "cont"), "success"),
            **dict.fromkeys(("retry", "ib", "updyes", "guy", "wy", "iy", "ia", "rmcy", "rmcm", "rmfy", "rmp",
                             "tk:r"), "primary"),
            **dict.fromkeys(("stop", "delyes", "stdy", "wcy", "sry", "rd", "rmky", "iry", "idy"), "danger")}
 LATE = ("rq", "su", "qa", "first")    # callbacks answered after their action, with a toast
-ANSWER_CHARS, ANSWER_LINES, HEAD_CHARS, HEAD_LINES = 900, 22, 500, 16    # see fold()
+HEAD_CHARS, HEAD_LINES = 500, 4    # message_tile() and the visible start of fold()
+NOTE_ICONS = ("\u2705", "\u274c", "\u23ed", "\u23f3", "\U0001f501", "\u25b6", "\U0001f6ab", "\u26a0", "\u26d4",
+              "\u23f8")    # a last line starting with one stays visible, see fit()
 # Messages starting with these carry results and are never overwritten by a menu.
 
 WORK_ROLES = ("work", "plan", "check")    # the runs of sessions in runs.jsonl
@@ -1776,9 +1777,34 @@ def unprefixed(line):
     return re.sub(r"^(?:> |>$)+", "", line.replace(FOLD, "").replace(QUIET, ""))
 
 
+def literal(line):
+    """Text shown exactly as written: no markers, nothing that could start a tag or a code block."""
+    for mark_ in (FOLD, QUIET, RAW, CODE, "\0"):
+        line = line.replace(mark_, "")
+    return line.replace("```", "`\u200b`\u200b`")
+
+
 def line_html(line, kind):
     line = unprefixed(line) if kind else line.replace(FOLD, "").replace(QUIET, "")
-    return html.escape(line[1:].replace("\0", ""), quote=False) if line.startswith(RAW) else inline(line)
+    if line.startswith(RAW):
+        return html.escape(line[1:].replace("\0", "").replace(CODE, ""), quote=False)
+    return inline(line.replace(CODE, ""))
+
+
+def is_code_line(line):
+    return unprefixed(line).startswith(CODE)
+
+
+def group_html(group, kind):
+    """The lines of one quote or stretch; code lines that follow each other become one tappable run."""
+    out = []
+    for code, found in itertools.groupby(group, is_code_line):
+        if not code:
+            out += [line_html(x, kind) for x in found]
+            continue
+        body = "\n".join(html.escape(literal(unprefixed(x)), quote=False) for x in found)
+        out.append(f"<code>{body}</code>" if body.strip() else body)
+    return "\n".join(out)
 
 
 def to_html(text, quotes=True):
@@ -1791,7 +1817,7 @@ def to_html(text, quotes=True):
             continue
         if i % 3 == 2:
             # without the final newline, pasting does not run the command
-            code = html.escape(part.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").rstrip("\n"), quote=False)
+            code = html.escape(part.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").rstrip("\n"), quote=False)
             lang = (split[i - 1] or "").split()[:1]
             if lang and re.fullmatch(r"[A-Za-z0-9_+#-]+", lang[0]):
                 code = f'<code class="language-{lang[0]}">{code}</code>'
@@ -1799,7 +1825,7 @@ def to_html(text, quotes=True):
             continue
         done = []
         for kind, group in itertools.groupby(part.split("\n"), line_kind):
-            found = "\n".join(line_html(x, kind) for x in group)
+            found = group_html(group, kind)
             if kind == "quiet":
                 found = "\n".join(f"<i>{x}</i>" if x else x for x in found.split("\n"))
             elif kind and quotes and found.strip():
@@ -1909,7 +1935,7 @@ def dedent_fences(parts):
 
 def tidy(text):
     """Claude's Markdown as the lines the bot shows. Fenced code only loses its list indentation."""
-    text = text.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace("\r\n", "\n")
+    text = text.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").replace("\r\n", "\n")
     parts = re.split(r"(```.*?(?:```|\Z))", unquote_code(text), flags=re.S)
     return "".join(part if i % 2 else tidy_text(part) for i, part in enumerate(dedent_fences(parts))).strip("\n").rstrip()
 
@@ -1945,45 +1971,6 @@ def text_blocks(text):
     return found
 
 
-def fold(text):
-    """A long answer: its start stays visible, the rest becomes folded sections. Nothing is left out."""
-    if len(text) <= ANSWER_CHARS and text.count("\n") < ANSWER_LINES:
-        return text
-    found = text_blocks(text)
-    head, size, lines_ = [], 0, 0
-    while found:
-        kind, part = found[0]
-        size += len(part) + 2
-        lines_ += part.count("\n") + 2
-        if any(k != "heading" for k, _ in head) and (size > HEAD_CHARS or lines_ > HEAD_LINES):
-            break
-        head.append(found.pop(0))
-    while found and len(head) > 1 and head[-1][0] == "heading":
-        found.insert(0, head.pop())
-    question = []
-    if found and found[-1][0] == "text" and found[-1][1].rstrip(" *_)\"'").endswith("?"):
-        question = [found.pop()[1]]
-    if not found:
-        return text
-    sections = [["**More**", []]] if found[0][0] != "heading" else []
-    for kind, part in found:
-        if kind == "heading":
-            sections.append([part, []])
-        else:
-            sections[-1][1].append((kind, part))
-    folded = []
-    for heading, body in sections:
-        out = [heading]
-        for is_code, group in itertools.groupby(body, lambda b: b[0] == "code"):
-            if is_code:
-                out += [part for _, part in group]
-            else:
-                joined_ = "\n\n".join(part for _, part in group)
-                out += [FOLD + line for line in joined_.split("\n")]
-        folded.append("\n".join(out))
-    return "\n\n".join(["\n\n".join(part for _, part in head), *folded, *question])
-
-
 def fact(label_, value):
     return f"**{label_}:** {value}"
 
@@ -1994,7 +1981,7 @@ def quote_lines(lines_, prefix="> "):
     for line in lines_:
         if line is None or line == "":
             continue
-        for part in str(line).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace("```", "'''").split("\n"):
+        for part in str(line).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").replace("```", "'''").split("\n"):
             out.append(prefix + part if part or prefix == FOLD else ">")
     return out
 
@@ -2002,7 +1989,7 @@ def quote_lines(lines_, prefix="> "):
 def raw_lines(values, prefix="> "):
     """Quote lines that show these texts exactly as they are; nothing in them is formatting."""
     return [prefix + RAW + part for value in values
-            for part in str(value).replace(FOLD, "").replace(QUIET, "").replace(RAW, "")
+            for part in str(value).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "")
             .replace("```", "`\u200b`\u200b`").split("\n")]
 
 
@@ -2014,7 +2001,7 @@ def tile(title_, *lines_):
 
 def bare(text):
     """For bold text: without the characters that would end it."""
-    return str(text).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace("*", "").replace("```", "'''")
+    return str(text).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").replace("*", "").replace("```", "'''")
 
 
 def units(text):
@@ -2024,7 +2011,7 @@ def units(text):
 
 def pieces(line, size, quoting=True):
     """Cut a long line; every piece of a quoted line stays quoted."""
-    marks = ("\ue000\ue002", "> \ue002", "\ue000", "\ue001", "> ")    # FOLD, RAW, QUIET
+    marks = ("\ue000\ue003", "\ue000\ue002", "> \ue002", "\ue000", "\ue001", "> ")    # FOLD, CODE, RAW, QUIET
     prefix = next((p for p in marks if quoting and line.startswith(p)), "")
     line, size = line[len(prefix):], size - len(prefix)
     while units(line) > size:
@@ -2057,6 +2044,231 @@ def chunks(text, size=3500):
                 fence = None if fence else piece[piece.index("```"):][:40]
     if body().strip():
         yield body()
+
+
+def seen_line(line):
+    """A line as it is seen: without prefixes and markup."""
+    line = re.sub(r"^(?:> |>$)+", "", line.replace(FOLD, "").replace(QUIET, ""))
+    if line.startswith((RAW, CODE)):
+        return line[1:]
+    line = re.sub(r"\[([^\]\n]+)\]\(https?://(?:[^\s()]|\([^\s()]*\))+\)", r"\1", line)
+    return line.replace("**", "").replace("`", "")
+
+
+def wrapped(line):
+    """Lines of a phone that one visible line takes."""
+    return max(1, -(-units(line) // LINE)) if line.strip() else 0
+
+
+def height(text):
+    """Lines of a phone that a message of the bot's markup takes; a collapsed quote counts as FOLDED_LINES."""
+    total = quote = 0
+    for i, part in enumerate(re.split(r"```(?:[^\n`]*\n)?(.*?)```", text, flags=re.S)):
+        for line in part.split("\n"):
+            if not i % 2 and line.startswith(FOLD):
+                quote += wrapped(seen_line(line))
+                continue
+            found = wrapped(line if i % 2 else seen_line(line))
+            if found:    # the empty rest beside a code fence does not end a quote
+                total, quote = total + min(quote, FOLDED_LINES) + found, 0
+    return total + min(quote, FOLDED_LINES)
+
+
+def balanced(text):
+    """Whether a cut after this leaves bold, code and links whole."""
+    return not (text.count("**") % 2 or text.count("`") % 2 or text.count("[") != text.count("]")
+                or text.count("](") and text.count("(") != text.count(")"))
+
+
+def cut_line(line, most):
+    """(start, rest) of a long line: the start takes at most `most` lines and ends with a sentence
+    or a word. start is "" if it cannot be cut."""
+    if most < 1:
+        return "", line
+    for pattern in (r"[.!?:](?=\s)", r"\S(?=\s)"):
+        for end in reversed([m.end() for m in re.finditer(pattern, line[:most * LINE * 2])]):
+            head = line[:end]
+            if wrapped(seen_line(head)) <= most and balanced(head) and line[end:].strip():
+                return head, line[end:].lstrip()
+    return "", line
+
+
+def last_sentence(text):
+    """(all before, the last sentence) of a long question; ("", text) if it cannot be split."""
+    for end in reversed([m.end() for m in re.finditer(r"[.!?:](?=\s)|\n", text)]):
+        head, tail = text[:end].rstrip(), text[end:].strip()
+        if head and tail and balanced(head) and balanced(tail):
+            return head, tail
+    return "", text
+
+
+def is_question(line):
+    return line_kind(line) is None and line.rstrip(" *_)\"'").endswith("?")
+
+
+def quoted_lines(kind, part):
+    """Lines of the one folded quote for a code block or a line of the text."""
+    if kind == "code":
+        found = re.fullmatch(r"```(?:[^\n`]*\n)?(.*?)(?:```)?", part, flags=re.S)
+        return [FOLD + CODE + literal(x) for x in found[1].rstrip("\n").split("\n")]
+    if part.startswith(FOLD):
+        return [part]
+    if part.startswith(QUIET):
+        return [FOLD + part[1:]]
+    part = "" if part == ">" else part[2:] if part.startswith("> ") else part
+    return [FOLD + (part if part.strip() else "")]
+
+
+def one_quote(items):
+    """(kind, part) pairs as the lines of one folded quote, without empty lines at its ends."""
+    out = []
+    for kind, part in items:
+        for line in quoted_lines(kind, part):
+            if line != FOLD or out and out[-1] != FOLD:
+                out.append(line)
+    while out and out[-1] == FOLD:
+        out.pop()
+    return out
+
+
+def fold(text, budget=MAX_LINES):
+    """A long answer: its start stays visible, then one folded quote with the rest, then the closing
+    question. Nothing is left out."""
+    if height(text) <= budget:
+        return text
+    found = text_blocks(text)
+    question, asked = "", []
+    if found and found[-1][0] == "text" and found[-1][1].rstrip(" *_)\"'").endswith("?"):
+        question = found.pop()[1]
+        if height(question) > FOLDED_LINES:
+            before, question = last_sentence(question)
+            if before:
+                asked = [("text", before)]
+            if height(question) > FOLDED_LINES:
+                asked, question = asked + [("text", question)], ""
+        found += asked
+    most = max(1, min(HEAD_LINES, budget - FOLDED_LINES - height(question)))
+    head, used = [], 0
+    while found:
+        kind, part = found[0]
+        size = height(part)
+        if used + size <= most:
+            head.append(found.pop(0))
+            used += size
+            continue
+        if kind == "text" and not any(k != "heading" for k, _ in head):    # the start itself is long
+            lines_, start = part.split("\n"), []
+            while lines_ and used + height(lines_[0]) <= most:
+                used += height(lines_[0])
+                start.append(lines_.pop(0))
+            if not start and lines_:
+                first, rest = cut_line(lines_[0], most - used)
+                if first:
+                    start, lines_[0] = [first], rest
+            if start:
+                head.append(found.pop(0))
+                head[-1] = ("text", "\n".join(start))
+                if lines_:
+                    found.insert(0, ("text", "\n".join(lines_)))
+        break
+    while head and head[-1][0] == "heading":
+        found.insert(0, head.pop())
+    if not found:
+        return text
+    items, before = [], None
+    for kind, part in found:
+        items += [("line", "")] if items and before != "heading" else []
+        before = kind
+        items += [("code", part)] if kind == "code" else [("line", x) for x in part.split("\n")]
+    start = "\n\n".join(part for _, part in head)
+    rest = "\n".join(one_quote(items))
+    return "\n\n".join(x for x in ("\n".join(filter(None, [start, rest])), question) if x)
+
+
+def fit(text, full=False, budget=MAX_LINES):
+    """The guard of every message: a higher one keeps its start, its last lines that ask or say what
+    happened and its footer; all between goes into one folded quote. full: a text the user asked to see."""
+    if full or height(text) <= budget and quotes(text) <= 1:
+        return text
+    items = []
+    for i, part in enumerate(re.split(r"(```.*?```)", text, flags=re.S)):
+        if i % 2:
+            items.append(("code", part))
+            continue
+        lines_ = part.split("\n")
+        if i:    # the newline that ends the fence is no line of its own
+            lines_ = lines_[1:] if lines_[0] == "" else lines_
+        if lines_ and lines_[-1] == "":
+            lines_ = lines_[:-1]
+        items += [("line", x) for x in lines_]
+    tail = []
+    while items and items[-1][0] == "line" and (not items[-1][1].strip() or items[-1][1].startswith(QUIET)):
+        tail.insert(0, items.pop()[1])
+    while items and items[-1][0] == "line":
+        line = items[-1][1]
+        if not line.strip():
+            tail.insert(0, items.pop()[1])
+            continue
+        note = line_kind(line) is None and seen_line(line).startswith(NOTE_ICONS)
+        if not (note or is_question(line)):
+            break
+        room = FOLDED_LINES + 1 - height("\n".join(x for x in tail if not x.startswith(QUIET)))
+        if height(line) > min(room, FOLDED_LINES):
+            before, sentence = last_sentence(line)
+            if is_question(line) and before and height(sentence) <= room:
+                items[-1] = ("line", before)
+                tail = sentence.split("\n") + tail
+            break
+        tail.insert(0, items.pop()[1])
+    while tail and not tail[0].strip():
+        tail.pop(0)
+    most = max(0, budget - FOLDED_LINES - height("\n".join(tail)))
+    head, used = [], 0
+    while items:
+        kind, part = items[0]
+        if kind == "line" and part.startswith(FOLD):
+            break
+        size = height(part)
+        if used + size <= most:
+            head.append(items.pop(0))
+            used += size
+            continue
+        if kind == "line" and not any(k == "line" and x.strip() and not is_heading(x) for k, x in head):
+            quote = "> " if part.startswith("> ") else ""
+            raw = RAW if part[len(quote):].startswith(RAW) else ""
+            mark_ = QUIET if part.startswith(QUIET) else quote + raw
+            first, rest = cut_line(part[len(mark_):], most - used)
+            if first:
+                head.append(("line", mark_ + first))
+                items[0] = ("line", mark_ + rest)
+        break
+    while head and (head[-1][0] == "line" and not head[-1][1].strip()
+                    or len(head) > 1 and head[-1][0] == "line" and is_heading(head[-1][1])):
+        items.insert(0, head.pop())
+    start = "\n".join(part for _, part in head)
+    rest = "\n".join(one_quote(items))
+    found = "\n".join(x for x in (start, rest) if x)
+    return "\n\n".join(x for x in (found, "\n".join(tail)) if x)
+
+
+def quotes(text):
+    """How many folded quotes a text of the bot's markup has."""
+    return len(re.findall(f"(?m)(?:^{FOLD}.*(?:\n|$))+", re.sub(r"```.*?```", "```\n```", text, flags=re.S)))
+
+
+def tucked(top, rest, tail="", room=MAX_LINES):
+    """A page or card: top stays in sight, rest too while all fits, else rest goes into the one folded
+    quote. tail: what stays below it."""
+    whole = "\n".join(x for x in (top, rest, tail) if x)
+    if height(whole) <= room and quotes(whole) <= 1:
+        return whole
+    items = []
+    for i, part in enumerate(re.split(r"(```.*?```)", rest, flags=re.S)):
+        if i % 2:
+            items.append(("code", part))
+        elif part.strip():
+            items += [("line", x) for x in part.strip("\n").split("\n")]
+    return "\n".join(x for x in (top, "\n".join(one_quote(items)), tail) if x)
 
 
 def button_style(data):
@@ -2100,11 +2312,12 @@ def post_html(method, part, plain_too=True, **params):
         except TelegramError as e:
             if e.network or e.code == 429 or "not modified" in str(e) or n == len(forms) - 1 and not plain_too:
                 raise
-    return api(method, text=part.replace(FOLD, "").replace(QUIET, "").replace(RAW, ""), **params)
+    return api(method, text=part.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, ""), **params)
 
 
-def replace(message_id, text, rows=None):
-    """Edit a message; False if that failed."""
+def replace(message_id, text, rows=None, full=False):
+    """Edit a message; False if that failed. full: see fit()."""
+    text = fit(text, full)
     try:
         post_html("editMessageText", text, False, _attempts=2, chat_id=ALLOWED, message_id=message_id,
                   link_preview_options={"is_disabled": True}, reply_markup=keyboard(rows or []))
@@ -2127,11 +2340,11 @@ def queue_parts(found):
         write_json(OUTBOX_FILE, (read_outbox() + found)[-100:])
 
 
-def send(text, rows=None, about=None, ids=None, sound=False, size=3500):
+def send(text, rows=None, about=None, ids=None, sound=False, size=3500, full=False):
     """Send a message. What cannot be delivered now is kept in the outbox.
     about: the session it belongs to; ids: collects the message ids of the parts.
-    sound: the first part rings, everything else is silent."""
-    parts = list(chunks(text, size)) or ["(empty)"]
+    sound: the first part rings, everything else is silent. full: see fit()."""
+    parts = list(chunks(fit(text, full), size)) or ["(empty)"]
     markups = [{} if sound and not n else {"disable_notification": True} for n in range(len(parts))]
     if rows:
         markups[-1]["reply_markup"] = keyboard(rows)
@@ -2316,17 +2529,43 @@ def card_ids(kind, ident, fallback=None):
                     [fallback] if fallback else [])
 
 
-def settle_message(ids, text):
-    """A card that is dealt with: removed in a tidy chat, else it keeps only this text."""
+def one_line(text, most=2):
+    """Plain words as a line of at most `most` phone lines, shown as written."""
+    text = " ".join(literal(visible_text(hide_secrets(bare(text)))).replace("`", "'").split())
+    size = most * LINE
+    while True:
+        line = RAW + shorten(text, size)
+        if height(line) <= most or size <= 8:
+            return line
+        size -= 3
+
+
+def settle_message(ids, text, gone=False):
+    """A decided card becomes its choice and target, without buttons, and stays. A list: one line for each
+    entry. Further parts go in a tidy chat. gone: nothing was decided, a tidy chat removes it all."""
+    line = "\n".join(one_line(t, 1) for t in text) if isinstance(text, list) else one_line(text)
     with lock:
         for message_id in ids:
             state["cards"].pop(str(message_id), None)
         save()
-    if state["tidy"]:
+    if not ids:
+        return
+    if gone and state["tidy"]:
         for message_id in ids:
             remove_message(message_id)
-    elif ids:
-        replace(ids[-1], text)
+        return
+    last = ids[-1]
+    for message_id in ids[:-1]:
+        if state["tidy"]:
+            remove_message(message_id)
+        else:
+            set_buttons(message_id, [])
+    if not replace(last, line, []):
+        if state["tidy"]:
+            remove_message(last)
+        else:
+            set_buttons(last, [])
+        notice(line)
 
 
 def finish_card(text):
@@ -2337,13 +2576,14 @@ def finish_card(text):
         settle_message(card["ids"], text)
 
 
-def show(text, rows=None, name=None, page=None, sound=False, about=None):
+def show(text, rows=None, name=None, page=None, sound=False, about=None, full=False):
     """Menus and confirmations replace the message whose button was pressed.
     page: the callback that draws this page again, or (place, callback); without it this is a dialog."""
     old, view.edit = getattr(view, "edit", None), None
     message_id = old
-    if not (message_id and units(text) < 3500 and replace(message_id, text, rows)):
-        msg = send(text, rows, sound=sound, about=about)
+    text = fit(text, full)
+    if not (message_id and units(text) < 3500 and replace(message_id, text, rows, full=full)):
+        msg = send(text, rows, sound=sound, about=about, full=full)
         message_id = msg["message_id"] if msg else None
     elif about:
         remember(about, message_id)
@@ -2521,7 +2761,8 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("routes", {}), ("moves", {}), ("routed", {}), ("opened", 0),
                     ("checks", {}), ("suggestions", {}), ("pilot", {}), ("week_use", {}), ("active_at", 0),
                     ("review", {}), ("limit_pause", {}), ("pages", []), ("nostyle", ""), ("cards", {}), ("memory", {}), ("nav", {}),
-                    ("kb", 0), ("asks", {}), ("decided", {}), ("menu_files", []), ("first", "")):
+                    ("kb", 0), ("asks", {}), ("decided", {}), ("menu_files", []), ("first", ""),
+                    ("digests", {})):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
@@ -2539,7 +2780,7 @@ state["pages"] = [x for x in state["pages"] if type(x) is int][-50:]
 if not isinstance(state["nostyle"], str):
     state["nostyle"] = ""
 for name in ("routes", "moves", "routed", "checks", "suggestions", "pilot", "week_use", "review", "cards", "memory",
-             "nav", "asks", "decided"):
+             "nav", "asks", "decided", "digests"):
     if not isinstance(state[name], dict):
         state[name] = {}
 state["decided"] = {k: [x for x in v if isinstance(x, str)] for k, v in state["decided"].items() if isinstance(v, list)}
@@ -2811,22 +3052,27 @@ def show_stats(days=7):
     found = run_stats(run_lines(), days, time.time())
     work, tasks, router, pilot = (found[n] for n in ("work", "tasks", "router", "autopilot"))
 
-    def part(name, samples, *facts):
-        return tile(name, *facts) if samples >= STATS_MIN else tile(name, f"Not enough data yet ({samples})")
+    more = []
+
+    def part(name, samples, summary, *facts):
+        if samples < STATS_MIN:
+            return f"**{name}:** Not enough data yet ({samples})"
+        more.extend([f"**{name}**", *facts])
+        return f"**{name}:** {summary}"
     text = [f"\U0001f4c8 **Statistics** \u00b7 {days} days",
-            part("Work", work["runs"], fact("Runs", work["runs"]), fact("OK", f"{work['ok_percent']}%"),
+            part("Work", work["runs"], f"{work['runs']} runs, {work['ok_percent']}% OK",
                  fact("Median", f"{work['median_minutes']} min"), fact("Not allowed", work["denials"])),
             part("Tasks", tasks["first_checks"] + tasks["reported_wrong"],
-                 fact("Passed at first check", f"{tasks['passed_first']} of {tasks['first_checks']}"),
+                 f"{tasks['passed_first']} of {tasks['first_checks']} passed first",
                  fact("Reported wrong", tasks["reported_wrong"])),
             part("Choosing the chat", sum(router[n] for n in ("by_rule", "by_model", "asked", "failed")),
-                 fact("By rule", router["by_rule"]), fact("By model", router["by_model"]),
+                 f"{router['by_rule']} rule, {router['by_model']} model",
                  fact("Asked", router["asked"]),
                  fact("Wrong chat", f"rule {router['wrong_rule']}, model {router['wrong_model']}")),
-            part("Autopilot", pilot["done"] + pilot["stuck"], fact("Done", pilot["done"]),
-                 fact("Stuck", pilot["stuck"]), fact("5-hour limit points per task", pilot["points_per_task"]))]
-    show("\n".join(text), [[(f"{n} days", f"stats:{n}") for n in (7, 30)], back("usage")], "stats",
-         page=("stats", f"stats:{days}"))
+            part("Autopilot", pilot["done"] + pilot["stuck"], f"{pilot['done']} done, {pilot['stuck']} stuck",
+                 fact("5-hour limit points per task", pilot["points_per_task"]))]
+    show(tucked("\n".join(text), "\n".join(more)),
+         [[(f"{n} days", f"stats:{n}") for n in (7, 30)], back("usage")], "stats", page=("stats", f"stats:{days}"))
 
 
 def review_due(now):
@@ -3104,8 +3350,8 @@ def work_text(project, planning=False):
         text.append(f"- At most {value['parallel']} subagents at once.")
         if value["nested"] == "no":
             text.append("- Subagents start no subagents.")
-    for name, line in (("phone", "- Phone reader: max ~900 characters; result first, short "
-                        'headed blocks, "**Label:** value" lines; no tables, no unasked long code; offer details. '
+    for name, line in (("phone", "- Phone reader: max 8 short lines; result first, only essentials, lists, "
+                        "simple sentences; no tables, no unasked code; offer details. "
                         "Commands: one per ```sh block, no $/comments."),
                        ("verify", "- Test before claiming done; report failures honestly."),
                        ("readme", "- Update the README of what you changed.")):
@@ -3349,7 +3595,7 @@ def history(sid, tail=None):
         if isinstance(content, list):
             content = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
         content = (visible(content) if e["type"] == "user" else strip_reply(content))
-        content = content.replace(FOLD, "").replace(QUIET, "").strip()
+        content = content.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").strip()
         if content and not content.startswith(("<command-", "<local-command")):
             out.append((e["type"], content))
     return out
@@ -3698,15 +3944,16 @@ def show_usage(note=""):
     for name, percent, reset in usage_windows():
         filled = min(10, round(percent / 10))
         text.append(tile(WINDOWS[name][1], f"{mark(percent)} {'▓' * filled}{'░' * (10 - filled)} {percent}%",
-                         fact("Resets", f"{when(reset)} ({duration(reset - time.time())} left)") if reset else None))
+                         fact("Resets", f"{when(reset)}, {duration(reset - time.time())} left") if reset else None))
+    age = ""
     if len(text) == 1:
         text.append("No data yet.")
     elif state["usage"].get("at"):
-        text.append(f"Data from {duration(time.time() - state['usage']['at'])} ago.")
+        age = f"Data from {duration(time.time() - state['usage']['at'])} ago."
     for extra in (pause_line() or level_line(), note):
         if extra:
             text.append(extra)
-    show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("\U0001f4c8 Statistics", "stats:7")],
+    show(tucked("\n".join(text), age), [[("🔄 Refresh", "usagerefresh"), ("\U0001f4c8 Statistics", "stats:7")],
                            back()], "usage", page="usage")
 
 
@@ -3904,8 +4151,9 @@ def open_request(sid, channel, progress, event):
             "kind": kind, "channel": channel, "progress": progress, "agent": bool(request.get("agent_id")),
             "description": str(request.get("description") or given.get("description") or ""),
             "deadline": answer_deadline(project), "message_id": None, "text": "", "shown": False,
+            "read": False, "receipt": None, "line": None,
             "index": 0, "answers": {}, "chosen": [], "patterns": patterns, "rules": rules, "closed": {},
-            "done": [], "files": [], "final": None, "more": False, "always": False, "plan_file": None,
+            "done": [], "files": [], "tidy": False, "more": False, "always": False, "plan_file": None,
             "sending": threading.Lock(),
             "waiting": False, "dropped": False, "handed": None, "guard": False, "since": None}
     with lock:
@@ -3960,12 +4208,98 @@ def question_rows(item):
     return rows + [[("✏️ Own answer", f"rq:{rid}:w:{n}"), ("Skip", f"rq:{rid}:s:{n}")]]
 
 
-def compose(item, more=None):
+HINTS = ("Choose any, then tap Done.", "Tap an answer or just write it.", "Tap an answer.")
+
+
+def request_footer(item):
+    """The footer of a permission request: always one line, so that its height depends on the request only."""
+    sid = item["sid"]
+    tail = "until " + time.strftime("%H:%M", time.localtime(item["deadline"]))
+    found, size = footer(sid, tail), 24
+    while height(found) > 1 and size > 1:
+        parts = [shorten(item["project"], 12), shorten(bare(title(sid)), size).replace("`", "'"), tail]
+        found, size = QUIET + " \u00b7 ".join(parts), size - 1
+    return found
+
+
+def request_head(item, size):
+    """The first line of a permission request; size: how much of Claude's description it has."""
+    ask_ = {"Bash": "Run this command?", "Edit": "Change this file?", "NotebookEdit": "Change this file?",
+            "Write": "Write this file?"}.get(item["tool"]) or f"Use {bare(plain(item['tool'], 60))}?"
+    head = f"\U0001f510 **{ask_}**" + (" (a helper asks)" if item["agent"] else "")
+    if item["description"] and size:
+        head += " " + plain(item["description"], size)
+    return head
+
+
+def code_height(text):
+    """Lines of a phone that a code block takes; here empty lines and tabs count too."""
+    return sum(max(1, -(-units(x.expandtabs(8)) // LINE)) for x in text.rstrip("\n").split("\n"))
+
+
+def needs_file(body):
+    return units(body) >= 2500 or "```" in body
+
+
+def whole_request(item, body, extra):
+    """The lines of a permission request that shows all the user allows within MAX_LINES, or None."""
+    if needs_file(body):
+        return None
+    spare = 1 + bool(item["receipt"])    # the counter and the receipt of the request before
+    for size in (200, 40, 0):
+        out = [request_head(item, size), f"```\n{body}\n```", *([extra] if extra else []), request_footer(item)]
+        if height("\n".join([out[0], *out[2:]])) + code_height(body) + spare <= MAX_LINES:
+            return out
+    return None
+
+
+def unread(item):
+    """A permission request that is cut and was not opened: nothing may allow it."""
+    if item["kind"] != "permission" or item.get("read"):
+        return False
+    body, extra = request_body(item["tool"], item["input"])
+    return whole_request(item, body, extra.replace("```", "'''")) is None
+
+
+def cut_request(item, body, extra):
+    """The start of a request that is too high, and how much of it is left."""
+    head = request_head(item, 40)
+    if height(head) > 2:
+        head = request_head(item, 0)
+    room = max(1, MAX_LINES - 3 - bool(item["receipt"]) - height(head))    # counter, warning, footer
+    lines_ = body.rstrip("\n").split("\n")
+    seen, used = [], 0
+    for line in lines_:
+        if used + code_height(line) > room:
+            break
+        used += code_height(line)
+        seen.append(line)
+    complete = len(seen)
+    if not seen:
+        start = lines_[0][:room * LINE]
+        while start and code_height(start) > room:
+            start = start[:-5]
+        seen = [start]
+    shown_ = "\n".join(seen)
+    if complete < len(lines_) and len(lines_) > 1:
+        number, word = len(lines_) - complete, "line"
+    else:
+        number, word = len(body.rstrip("\n")) - len(shown_) or len(extra), "character"
+    warning = f"\u26a0\ufe0f {number} more {word}{'s' if number != 1 else ''}" if number \
+        else "\u26a0\ufe0f Not shown as written"
+    code = shown_.replace("```", "`\u200b`\u200b`")
+    return [head, f"```\n{code}\n```", warning, request_footer(item)]
+
+
+def compose(item, more=None, read=None):
     """(message text, button rows, file as (name, content) or None)
-    more: show what "More" holds, by default as the message is now."""
+    more: show what "More" holds; read: show a request that is too high in full; both by default as
+    the message is now."""
     rid, kind, given = item["rid"], item["kind"], item["input"]
     more = item["more"] if more is None else more
+    read = item.get("read") if read is None else read
     until = footer(item["sid"], "until " + time.strftime("%H:%M", time.localtime(item["deadline"])))
+    before = item["receipt"] + "\n" if item["receipt"] else ""
     file = None
     if kind == "question":
         questions, n = item["input"]["questions"], item["index"]
@@ -3993,7 +4327,8 @@ def compose(item, more=None):
             hint = "Tap an answer or just write it." if typed else "Tap an answer."
         above = "\n".join(item["done"]) + "\n\n" if item["done"] else ""
         text = "\n".join(filter(None, [head, body, hint, until]))
-        return counter(item) + above + text, question_rows(item), file
+        # One line stays free for the answer of the user.
+        return fit(before + counter(item) + above + text, False, MAX_LINES - 1), question_rows(item), file
     if kind == "plan":
         body = visible_text(given.get("plan") or json.dumps(given, indent=1, ensure_ascii=False))
         if units(body) > 2500:
@@ -4006,30 +4341,31 @@ def compose(item, more=None):
         rows = [[("\u2705 Approve", f"rq:{rid}:y")],
                 [("\u2705 Approve, ask before commands", f"rq:{rid}:e")],
                 [("\U0001f501 Keep planning", f"rq:{rid}:w")]]
-        return f"{counter(item)}\U0001f4cb **Claude has a plan**\n{body}\n\n{until}", rows, file
+        text = f"{before}{counter(item)}\U0001f4cb **Claude has a plan**\n{body}\n\n{until}"
+        return fit(text, False, MAX_LINES - 1), rows, file
     body, extra = request_body(item["tool"], given)
-    ask_ = {"Bash": "Run this command?", "Edit": "Change this file?", "NotebookEdit": "Change this file?",
-            "Write": "Write this file?"}.get(item["tool"]) or f"Use {bare(plain(item['tool'], 60))}?"
-    head = f"\U0001f510 **{ask_}**" + (" (a helper asks)" if item["agent"] else "")
-    if item["description"]:
-        head += " " + plain(item["description"], 200)
-    out = [head]
-    if units(body) > 2500 or "```" in body:
-        file = ("request.txt", body)
-        out.append(f"{len(body)} characters, complete in the file above.")
-    else:
-        out.append(f"```\n{body}\n```")
-    if extra:
-        out.append(extra.replace("```", "'''"))
+    extra = extra.replace("```", "'''")
+    out = whole_request(item, body, extra)
+    if out is None and not read:
+        rows = [[("\U0001f440 Read all", f"rq:{rid}:v"), ("\u274c Deny", f"rq:{rid}:n")]]
+        return before + counter(item) + "\n".join(cut_request(item, body, extra)), rows, None
+    if out is None:    # the user opened it
+        if needs_file(body):
+            file = ("request.txt", body)
+            shown_ = f"{len(body)} characters, complete in the file."
+        else:
+            shown_ = f"```\n{body}\n```"
+        out = [request_head(item, 200), shown_, *([extra] if extra else []), request_footer(item)]
+    top = before + counter(item)
     if not more:
         rows = [[("\u2705 Allow", f"rq:{rid}:y"), ("\u274c Deny", f"rq:{rid}:n"),
                  ("More \u2026", f"rq:{rid}:m")]]
-        return counter(item) + "\n".join(out + [until]), rows, file
+        return top + "\n".join(out), rows, file
     rows = [[("\u270f\ufe0f Deny and say why", f"rq:{rid}:w")], [("\u2b05\ufe0f Back", f"rq:{rid}:b")]]
-    text = counter(item) + "\n".join(out + [until])
+    text = top + "\n".join(out)
     if item["patterns"]:
         always = [f"Always allows in {item['project']}:", "```\n" + "\n".join(item["patterns"]) + "\n```"]
-        full = counter(item) + "\n".join(out + always + [until])
+        full = top + "\n".join(out[:-1] + always + out[-1:])
         if units(full) <= 3500:    # "Always" is only offered below all it would allow
             text, rows = full, [[("\u2705 Always", f"rq:{rid}:a")], *rows]
     return text, rows, file
@@ -4049,6 +4385,11 @@ def show_more(rid, more):
         edit_request(item, more)
 
 
+def opened_by_user(item):
+    """Whether the user asked to see all of this message, so that it is not folded."""
+    return item["kind"] == "permission" and bool(item.get("read") or item["more"])
+
+
 def edit_request(item, more):
     """Write the request anew into the message that shows it. Call with item["sending"] held."""
     with lock:
@@ -4061,7 +4402,7 @@ def edit_request(item, more):
         with lock:
             if index in item["closed"]:
                 return
-        if not replace(message_id, text, rows):
+        if not replace(message_id, text, rows, full=item["kind"] == "permission" and bool(item["read"] or more)):
             return
     except Exception as e:    # the message stays as it is
         log("request not changed:", type(e).__name__, e)
@@ -4072,6 +4413,38 @@ def edit_request(item, more):
         taken = any(i["message_id"] == message_id for i in requests.values())
     if note is not None and not taken:
         close_item(item, message_id, note)
+
+
+def read_all(rid):
+    """"Read all": the whole request in its message. Only after it was shown can it be allowed."""
+    with lock:
+        item = requests.get(rid)
+    if not item or item["kind"] != "permission":
+        return
+    with item["sending"]:
+        with lock:
+            if rid not in requests or item["waiting"] or item["dropped"] or item["message_id"] is None \
+                    or item["read"]:
+                return
+            message_id, index = item["message_id"], item["index"]
+        try:
+            text, rows, file = compose(item, False, read=True)
+            if file:
+                sent = send_file(*file, "text/plain")
+                if not isinstance(sent, dict):
+                    raise TelegramError("file not sent")
+                remember(item["sid"], sent.get("message_id"))
+                item["files"].append(sent.get("message_id"))
+            if not replace(message_id, text, rows, full=True):
+                raise TelegramError("request not shown")
+        except Exception as e:
+            log("request not opened:", type(e).__name__, e)
+            return say_toast("That did not work. Try again.")
+        with lock:    # a second tap on the same place must not allow it
+            item.update(read=True, guard=True, since=time.monotonic(), text=text, more=False, always=False)
+            note = None if rid in requests else item["closed"].get(index)
+        if note is not None:
+            close_item(item, message_id, note)
 
 
 def present(rid, again=False):
@@ -4096,7 +4469,8 @@ def send_request(rid, item, again):
             if index in item["closed"]:
                 return
             item["text"] = text
-        if not again and old and not file and units(text) < 3500 and replace(old, text, rows):
+        full = opened_by_user(item)
+        if not again and old and not file and units(text) < 3500 and replace(old, text, rows, full=full):
             msg = {"message_id": old}
         else:
             stale = []
@@ -4110,7 +4484,7 @@ def send_request(rid, item, again):
                         item["plan_file"] = sent.get("message_id")
                     else:
                         item["files"].append(sent.get("message_id"))
-            msg = send(text, rows, about=item["sid"], sound=not again)
+            msg = send(text, rows, about=item["sid"], sound=not again, full=full)
             if msg and old:
                 remove_message(old)
             for file_id in stale:
@@ -4143,26 +4517,62 @@ def send_request(rid, item, again):
         close_item(item, msg["message_id"], note)
 
 
-def close_message(message_id, text, note):
+def close_message(message_id, text, note, full=False):
     """Show the decision below the request and take its buttons away."""
     if message_id and text:
-        replace(message_id, text + "\n\n" + shorten(note, 300).replace("```", "'''"))
+        replace(message_id, text + "\n\n" + shorten(note, 300).replace("```", "'''"), full=full)
+
+
+def kept_text(text, line):
+    """A question or plan that is dealt with: its text stays, the line about the answer is the last one."""
+    lines_ = [re.sub(r" \u00b7 until \d\d:\d\d$", "", x) if x.startswith(QUIET) else x
+              for x in text.split("\n") if x.replace(FOLD, "") not in HINTS]
+    return fit("\n".join(lines_).rstrip("\n"), False, MAX_LINES - height(line)) + "\n" + line
+
+
+def put_receipt(item, message_id):
+    """Tidy chat: one message per run holds the last 3 decisions about permission requests, until the
+    answer is there. message_id: the message that becomes it, None: the one there is gets the new lines."""
+    progress = item["progress"]
+    with progress.lock:
+        old = progress.receipt_id
+        target = message_id or old
+        lines_ = list(progress.receipts) or [x for x in (item["line"], item["receipt"]) if x][:1]
+        if message_id:
+            progress.receipt_id = message_id
+            if message_id not in progress.shrunk:
+                progress.shrunk.append(message_id)
+        if old and old != target and old in progress.shrunk:
+            progress.shrunk.remove(old)
+    if not target or not lines_:
+        return
+    if not replace(target, "\n".join(lines_), [], full=True):
+        set_buttons(target, [])
+    if old and old != target:
+        remove_message(old)
 
 
 def close_item(item, message_id, note):
-    """Close the message of a request. A tidy chat removes it and its files; "final" holds the text
-    that stays instead until the answer is there."""
-    final = item["final"]
-    if final is None:
-        return close_message(message_id, item["text"], note)
-    if message_id and not final:
-        remove_message(message_id)
+    """Close the message of a request. A question or plan stays with the answer. A permission request
+    shrinks to one line; in a tidy chat it joins the receipt and its files go."""
+    if item["kind"] != "permission":
+        if message_id and item["text"]:
+            if not replace(message_id, kept_text(item["text"], note), [], full=True):
+                set_buttons(message_id, [])
+        elif message_id:
+            set_buttons(message_id, [])
+        return
+    if not item["tidy"]:
+        if message_id and item["line"]:
+            if not replace(message_id, item["line"], [], full=True):
+                set_buttons(message_id, [])
+        else:
+            close_message(message_id, item["text"], note, opened_by_user(item))
+        return
+    if item["line"] or item["receipt"]:
+        put_receipt(item, message_id)
     elif message_id:
-        replace(message_id, final)
-        progress = item["progress"]
-        with progress.lock:
-            if message_id not in progress.shrunk:
-                progress.shrunk.append(message_id)
+        remove_message(message_id)
     for file_id in item["files"] + [item["plan_file"]]:
         if file_id:
             remove_message(file_id)
@@ -4198,8 +4608,13 @@ def settle(rid, note, response=None, decision=None, expired=False):
         if expired and item["kind"] != "question":
             with progress.lock:
                 progress.unanswered.add("the plan" if item["kind"] == "plan" else item["tool"])
-        if state["tidy"]:
-            item["final"] = f"{note}\n{footer(sid)}" if expired else ""
+        item["tidy"] = state["tidy"]
+        if item["kind"] == "permission":
+            item["line"] = decision["receipt"] if decision else \
+                receipt_line("\u23f3 No answer in time, not allowed", item) if expired else None
+            if item["line"]:
+                with progress.lock:
+                    progress.receipts = (progress.receipts + [item["line"]])[-3:]
         handed, item["handed"] = item["handed"], None
         if handed:    # its turn came, but it was never displayed: the message still is the earlier one's
             message_id = None
@@ -4208,11 +4623,17 @@ def settle(rid, note, response=None, decision=None, expired=False):
         if head and head["waiting"]:
             following = head["rid"]
             head.update(waiting=False, deadline=answer_deadline(head["project"]))
-            handover = bool(not item["waiting"] and decision and state["tidy"] and item["shown"] and message_id)
+            # A question or a plan stays in the chat: only a permission request gives its message on.
+            handover = bool(not item["waiting"] and decision and item["kind"] == "permission"
+                            and state["tidy"] and item["shown"] and message_id)
             if handover:    # the same message goes on with the next request
-                head.update(message_id=message_id, handed=(item, message_id, note), guard=True)
+                head.update(message_id=message_id, handed=(item, message_id, note), guard=True,
+                            receipt=item["line"])
         if not any(i["sid"] == sid for i in requests.values()):
             series.pop(sid, None)
+        if item["tidy"] and item["kind"] == "permission" and item["line"] and message_id and not handover:
+            with progress.lock:    # before Claude goes on: its answer takes the receipt away
+                progress.shrunk.append(message_id)
     if response:
         item["channel"].answer(item["ident"], response)
     log("request closed:", item["tool"], response["behavior"] if response else "without reply")
@@ -4231,9 +4652,10 @@ def settle(rid, note, response=None, decision=None, expired=False):
     return True
 
 
-def decided(chose, lines):
-    """chose: said to the user after the tap, lines: for "Details" of the answer."""
-    return {"chose": chose, "lines": list(lines)}
+def decided(chose, lines, receipt=None):
+    """chose: said to the user after the tap, lines: for "Details" of the answer, receipt: what a
+    permission request shrinks to."""
+    return {"chose": chose, "lines": list(lines), "receipt": receipt}
 
 
 def toast(text):
@@ -4242,15 +4664,30 @@ def toast(text):
         view.toast = text
 
 
-def quoted(item):
-    """The requested call in a few words, without secrets."""
+def called(item):
+    """The requested call in one line, without secrets."""
     given = item["input"]
     found = next((given[k] for k in ("command", "file_path", "url", "pattern", "query", "path")
                   if isinstance(given.get(k), str)), "")
     if item["tool"] != "Bash":
         found = f"{item['tool']} {found}".strip()
-    found = " ".join(visible_text(hide_secrets(found)).split()).replace("`", "'")
-    return f"`{shorten(found, 80)}`"
+    return " ".join(visible_text(hide_secrets(found)).split()).replace("`", "'")
+
+
+def quoted(item):
+    """The requested call in a few words, as code."""
+    return f"`{shorten(called(item), 80)}`"
+
+
+def receipt_line(lead, item):
+    """What a permission request shrinks to: the decision and the start of the call, shown as written."""
+    text, most = literal(called(item)), 1 if units(lead) < 25 else 2
+    size = 60
+    while True:
+        line = f"{RAW}{lead}: {shorten(text, size)}"
+        if height(line) <= most or size <= 8:
+            return line
+        size -= 3
 
 
 def why(text):
@@ -4274,7 +4711,7 @@ def close_request(channel, ident):
         settle(rid, "⛔ Not needed any more.")
 
 
-def answer_question(rid, index, text, skipped=False):
+def answer_question(rid, index, text, skipped=False, typed=False):
     """Take the answer to question `index`; a second tap finds another index. True if taken."""
     with lock:
         item = requests.get(rid)
@@ -4286,7 +4723,7 @@ def answer_question(rid, index, text, skipped=False):
             chosen = [q["options"][i]["label"] for i in sorted(item["chosen"])]
             text = ", ".join(chosen + [text] if text else chosen)
         item["answers"][q["question"]] = text
-        note = "➡️ Skipped." if skipped else f"➡️ {text}"
+        note = "\u23ed\ufe0f Skipped" if skipped else choice_line("You wrote" if typed else "Your answer", text)
         chosen_ = "Skipped" if skipped else f"You chose: {plain(text, 100)}"
         more = index + 1 < len(questions)
         label_ = plain(q.get("header") or q["question"], 60)
@@ -4365,12 +4802,16 @@ def decide(rid, code):
     if not item:
         return
     kind, allow = item["kind"], {"behavior": "allow", "updatedInput": item["input"]}
+    if code in ("y", "a") and unread(item):    # whatever button the callback came from
+        return say_toast("Read it all first.")
     if kind == "permission" and code == "y":
-        if settle(rid, "✅ Allowed.", allow, decided("Allowed", [f"✅ Allowed: {quoted(item)}"])):
+        if settle(rid, "✅ Allowed.", allow, decided("Allowed", [f"✅ Allowed: {quoted(item)}"],
+                                                    receipt_line("\u2705 Allowed", item))):
             toast("Allowed")
     elif kind == "permission" and code == "n":
         if settle(rid, "❌ Not allowed.", deny("The user denied this. Do not try it another way."),
-                  decided("Not allowed", [f"❌ Not allowed: {quoted(item)}"])):
+                  decided("Not allowed", [f"❌ Not allowed: {quoted(item)}"],
+                          receipt_line("\u274c Not allowed", item))):
             toast("Not allowed")
     elif kind == "permission" and code == "a" and item["patterns"]:
         with lock:    # only for the request that is still open, and only below the shown patterns
@@ -4381,7 +4822,7 @@ def decide(rid, code):
                        if r["action"] == "allow" and not r.get("hours")} & set(stored)
             covered = [i for i in requests.values()
                        if i["sid"] == item["sid"] and i["waiting"] and i["kind"] == "permission"
-                       and i["patterns"] and set(i["patterns"]) <= allowed]
+                       and i["patterns"] and set(i["patterns"]) <= allowed and not unread(i)]
             for other in covered:
                 other["dropped"] = True    # it never gets a turn
         allow["updatedPermissions"] = [{"type": "addRules", "rules": item["rules"], "behavior": "allow",
@@ -4392,19 +4833,20 @@ def decide(rid, code):
         if len(stored) < len(item["patterns"]):
             note = "✅ Allowed. Some rules were not saved: the project has too many."
             line = f"✅ Allowed, some rules not saved: {quoted(item)}"
-        if settle(rid, note, allow, decided("Always allowed", [line])):
+        receipt = receipt_line("\u2705 Always allowed" if stored else "\u2705 Allowed", item)
+        if settle(rid, note, allow, decided("Always allowed", [line], receipt)):
             toast("Always allowed" if len(stored) == len(item["patterns"]) else "Allowed, some rules not saved")
         for other in covered:
             settle(other["rid"], note, {"behavior": "allow", "updatedInput": other["input"]},
-                   decided("Always allowed", [f"✅ Always in {other['project']}: {quoted(other)}"]))
+                   decided("Always allowed", [f"✅ Always in {other['project']}: {quoted(other)}"],
+                           receipt_line("\u2705 Always allowed", other)))
     elif kind == "plan" and code in ("y", "e"):
         mode = "auto" if code == "y" else "acceptEdits"
         allow["updatedPermissions"] = [{"type": "setMode", "mode": mode, "destination": "session"}]
-        how = "Claude goes on in Auto" if code == "y" else "Claude asks before commands"
-        if settle(rid, f"✅ Approved, {how}.", allow, decided("Plan approved", ["➡️ Plan: approved"])):
+        if settle(rid, "\u2705 Approved", allow, decided("Plan approved", ["➡️ Plan: approved"])):
             toast("Plan approved")
     elif kind == "plan" and code == "n":
-        if settle(rid, "❌ Not approved.", deny("The user does not approve the plan. Do not carry it out. "
+        if settle(rid, "\u274c Not approved", deny("The user does not approve the plan. Do not carry it out. "
                                                "Stop and wait for the next message."),
                   decided("Not approved", ["➡️ Plan: not approved"])):
             toast("Not approved")
@@ -4435,6 +4877,8 @@ def request_action(arg):
     with lock:
         if item["message_id"] is None:    # sent from the outbox
             item["message_id"], item["shown"] = view.source, True
+    if code == "v":
+        return read_all(rid)
     if code in ("m", "b"):
         return show_more(rid, code == "m") if item["kind"] == "permission" else None
     if code == "w":
@@ -4477,16 +4921,17 @@ def input_request(pending, text):
         return False
     touch(item["sid"])
     if item["kind"] == "question":
-        taken = answer_question(item["rid"], item["index"], text)
+        taken = answer_question(item["rid"], item["index"], text, typed=True)
     elif item["kind"] == "plan":
-        taken = settle(item["rid"], f"🔁 Keep planning: {text}",
+        taken = settle(item["rid"], choice_line("You wrote", text),
                        deny(f"The user wants to keep planning: {text} Revise the plan and call ExitPlanMode "
                             "again."),
                        decided("Keep planning", [f"➡️ Plan: keep planning: {why(text)}"]))
     else:
         taken = settle(item["rid"], f"✏️ Not allowed, because: {text}",
                        deny(f"The user denied this and says: {text}"),
-                       decided("Not allowed", [f"✏️ Not allowed, because: {why(text)} ({quoted(item)})"]))
+                       decided("Not allowed", [f"✏️ Not allowed, because: {why(text)} ({quoted(item)})"],
+                               receipt_line("\u274c Not allowed", item)))
     if not taken:
         view.failed = True
     return True
@@ -4507,7 +4952,7 @@ def answer_by_text(text):
     if not state["tidy"] or len(text) > TIDY_INPUT:    # otherwise the message goes and the result shows it
         notice("➡️ Taken as your answer to the question.")
     remember(sid, getattr(view, "message_id", None))
-    if not answer_question(rid, index, text):
+    if not answer_question(rid, index, text, typed=True):
         view.failed = True
     follow_typed(sid, text)
     return True
@@ -4531,7 +4976,8 @@ def expire_requests():
         else:
             why = ("No answer in time, so this was not allowed. Do not retry it; finish what is possible "
                    "and say what is missing.")
-        note = "⏳ No answer in time." if kind == "question" else "⏳ No answer in time, so it was not allowed."
+        note = "\u23f3 No answer in time, so it was not allowed." if kind == "permission" \
+            else "\u23f3 No answer in time"
         settle(rid, note, deny(why), expired=True)
 
 
@@ -4618,6 +5064,7 @@ class Progress:
         self.arrivals, self.batch = [], []    # of the prompts of this run
         # What the user decided, for the answer, and the messages that then can go.
         self.choices, self.shrunk, self.unanswered = [], [], set()
+        self.receipts, self.receipt_id = [], None    # see put_receipt()
         self.sid, self.last = None, None    # its chat, and the "Details" of its latest message
         # Time spent waiting for the user does not count as work.
         self.open, self.waited, self.since, self.began, self.resumed = 0, 0.0, None, None, 0.0
@@ -4645,6 +5092,7 @@ class Progress:
             if len(self.choices) > 20:
                 out.append(f"\u2026 and {len(self.choices) - 20} more")
             shrunk, self.shrunk, self.choices = self.shrunk, [], []
+            self.receipts, self.receipt_id = [], None
         if self.sid and not self.quiet:    # "Details" has them now
             take_carried(self.sid)
         return out, shrunk
@@ -4770,16 +5218,16 @@ class Progress:
                     more.append(tile("Now reading", *self.batch))
                 if detail == "detailed" and self.text:
                     more.append(tile("Claude", shorten(hide_secrets(self.text), 500)))
-            said = list(dict.fromkeys(a["line"] for a in self.arrivals if a["line"]))[-3:]
+            said = list(dict.fromkeys(a["line"] for a in self.arrivals if a["line"] and a.get("say", True)))[-3:]
         if more:
             text = "\n".join(more)
             while units(text) > 3000:
                 text = text[:len(text) - 100] + "\u2026"
             limits = usage_line()
-            out.append(text + (f"\n{limits}" if limits else ""))
-        elif self.details and usage_line():
-            out.append(usage_line())
-        return "\n".join(out + said)
+            rest = text + (f"\n{limits}" if limits else "")
+        else:
+            rest = usage_line() if self.details else ""
+        return tucked("\n".join(out), rest, "\n".join(said), MAX_LINES - 2)    # the footer follows
 
 
 def undo_rows(sid, move):
@@ -4951,16 +5399,27 @@ def take_slot(sid, progress):
             slot_free.notify_all()
 
 
-def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False, origin=None):
+def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False, origin=None, typed=None):
+    """typed: what the user themself wrote or said, only for their own messages; it is noted below an
+    open question. The question is over either way, its message changes after the prompt is on its way."""
+    with lock:
+        asked = state["replies"].pop(sid, None) if sid in state["sessions"] else None
+        if asked:
+            save()
+    try:
+        pass_on(sid, prompt, announce, line, move, force, due, origin)
+    finally:
+        if asked:
+            end_question(asked, choice_line("You wrote", typed) if typed else None)
+
+
+def pass_on(sid, prompt, announce, line, move, force, due, origin):
     """announce: the user wrote it. line: what the work message says about it. move: it was routed.
     force: the user starts it although the pause is not over. due: it is the next of the waiting ones.
     origin: who asks, see prompt_step(); else "user" if announce."""
     with lock:
         if sid not in state["sessions"]:
             return
-        asked = sid in state["replies"]
-    if asked:
-        withdraw(sid)    # a new message: the buttons of the last question no longer count
     if not prompt.startswith(("/", TERM_PREFIX)) and prompt != CONTINUE:
         note_context(sid, request=visible(prompt))
     with lock:
@@ -5582,20 +6041,24 @@ def add_late_decisions(progress):
         entry = kept_details.get(progress.last)
         if not entry:
             return
+        chosen, sid = bool(entry.get("choice")), entry["sid"]
         facts = entry["facts"]
         facts["decisions"] = list(facts.get("decisions") or []) + decisions
         save_details()
         message_id, text, rows = entry["id"], details_text(entry), answer_rows(progress.last)
-        opened = entry["open"]
-    if message_id and opened:
-        replace(message_id, text, rows)
+        opened, full = entry["open"], entry.get("full", False)
+    if chosen:    # it has no Details button any more: the next answer lists them too
+        note_decided(sid, progress, decisions)
+    elif message_id and opened:
+        replace(message_id, text, rows, full=full)
+        show_choice(progress.last)    # in case the user answered meanwhile
     for message_id in shrunk:
         remove_message(message_id)
 
 
 def output_block(text):
     """The end of what a program said, as code."""
-    text = redact(text.replace(FOLD, "").replace(QUIET, "").replace(RAW, "")).replace("```", "'''").strip()
+    text = redact(text.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "")).replace("```", "'''").strip()
     return f"```\n{text[-800:]}\n```"
 
 
@@ -5617,7 +6080,10 @@ kept_details = load_details()    # id -> what "Details" below a message shows
 
 def save_details():
     """Call with the lock held."""
-    for old in list(kept_details)[:-DETAILS_KEPT]:
+    asked = state["replies"].values()    # an open question keeps its entry, to show the answer there
+    rids, ids = {q.get("rid") for q in asked}, {q.get("message_id") for q in asked} - {None}
+    spare = [r for r, e in kept_details.items() if r not in rids and e.get("id") not in ids]
+    for old in spare[:-DETAILS_KEPT]:
         del kept_details[old]
     try:
         write_json(DETAILS_FILE, kept_details, mode=0o600)
@@ -5625,7 +6091,7 @@ def save_details():
         log("details not saved:", repr(e))
 
 
-def keep_details(sid, message_id, last_part, base, progress, move=None, rid=None, decisions=()):
+def keep_details(sid, message_id, last_part, base, progress, move=None, rid=None, decisions=(), full=False):
     """Note what "Details" below a message shows; its id. The last part of the message is the one with
     the button, base its rows without answer buttons."""
     rid = rid or uuid.uuid4().hex[:12]
@@ -5642,26 +6108,27 @@ def keep_details(sid, message_id, last_part, base, progress, move=None, rid=None
              "limits": usage_line()}
     with lock:
         kept_details[rid] = {"sid": sid, "id": message_id, "text": last_part, "base": base, "open": False,
-                             "move": move, "facts": facts}
+                             "move": move, "facts": facts, "full": full}
         save_details()
     return rid
 
 
-def details_text(entry):
-    """The message as it is shown now: closed, or with the details between its text and the footer."""
-    text = entry["text"]
-    if not entry["open"]:
-        return text
-    facts = entry["facts"]
-    lines_ = text.split("\n")
-    at = next((n for n in reversed(range(len(lines_))) if lines_[n].startswith(QUIET)), len(lines_))
-    head, tail = "\n".join(lines_[:at]).rstrip("\n"), "\n".join(lines_[at:])
+def first_line(text):
+    """The first line of an answer, at most two lines of a phone."""
+    line = next((x for x in text.split("\n") if seen_line(x).strip() and not x.startswith("```")), "")
+    line = line[1:] if line.startswith((FOLD, QUIET)) else line
+    if wrapped(seen_line(line)) <= 2:
+        return line
+    return cut_line(line, 2)[0] or shorten(seen_line(line), 70)
+
+
+def detail_lines(facts, budget=3000):
+    """What "Details" tells about a run, within budget; decisions are never left out."""
     decisions, files = list(facts.get("decisions") or []), list(facts.get("files") or [])
     steps, earlier = list(facts.get("steps") or []), facts.get("earlier") or 0
     limits = facts.get("limits")
     if len(files) > 8:
         files = files[:8] + [f"and {len(files) - 8} more"]
-    budget = max(900, 3900 - units(text))
 
     def block():
         out = ["**Decisions**", *decisions] if decisions else []
@@ -5671,8 +6138,8 @@ def details_text(entry):
         if steps or earlier:
             out += ["**Steps**", f"\u2026 {earlier} earlier steps" if earlier else None, *steps]
         out += [f"**Time:** {facts.get('time')}", f"**Limits:** {limits}" if limits else None]
-        return "\n".join(quote_lines(out, FOLD))
-    while units(block()) > budget:    # the oldest steps go first, decisions are never left out
+        return [x for x in out if x]
+    while units("\n".join(block())) > budget:    # the oldest steps go first, decisions are never left out
         if steps:
             steps, earlier = steps[1:], earlier + 1
         elif files:
@@ -5682,13 +6149,49 @@ def details_text(entry):
             decisions = [shorten(d, size) + ("`" if shorten(d, size).count("`") % 2 else "") for d in decisions]
         else:
             break
-    return "\n\n".join(x for x in (head, block(), tail) if x)
+    return block()
+
+
+def details_text(entry):
+    """The message as it is shown now: closed, or with the details between its text and the footer.
+    Once the user answered it is closed for good and ends with their answer."""
+    text = entry["text"]
+    choice = entry.get("choice")
+    if choice:
+        return fit(text, entry.get("full", False), MAX_LINES - height(choice)) + "\n" + choice
+    if not entry["open"]:
+        return text
+    facts = entry["facts"]
+    lines_ = text.split("\n")
+    at = next((n for n in reversed(range(len(lines_))) if lines_[n].startswith(QUIET)), len(lines_))
+    quoted_ = [n for n in range(at) if lines_[n].startswith(FOLD)]
+    if quoted_:    # the facts continue the quote that is there
+        at = quoted_[-1] + 1
+    else:    # above the closing question
+        last = next((n for n in reversed(range(at)) if lines_[n].strip()), None)
+        if last is not None and is_question(lines_[last]):
+            at = last
+    head, tail = "\n".join(lines_[:at]).rstrip("\n"), "\n".join(lines_[at:]).lstrip("\n")
+
+    def block(budget):
+        return "\n".join(quote_lines(detail_lines(facts, budget), FOLD))
+    budget = max(900, 3900 - units(text))
+    if quoted_:
+        found = "\n".join(x for x in (head, block(budget)) if x) + ("\n\n" + tail if tail else "")
+    else:
+        found = "\n\n".join(x for x in (head, block(budget), tail) if x)
+    if height(found) <= MAX_LINES:
+        return found
+    # open and too high: the first line, one quote with the facts, and what stays at the end
+    return "\n".join(x for x in (first_line(text), block(budget), tail) if x)
 
 
 def answer_rows(rid):
     """The buttons of a message with "Details", as they are now."""
     with lock:
         entry = kept_details[rid]
+        if entry.get("choice"):
+            return []
         question = state["replies"].get(entry["sid"])
         rows = []
         if question and entry["id"] and question["message_id"] == entry["id"]:
@@ -5705,7 +6208,39 @@ def answer_rows(rid):
     return rows
 
 
+def show_choice(rid):
+    """Put the noted answer of the user below the message and take all its buttons away."""
+    with lock:
+        entry = kept_details.get(rid)
+        if not entry or not entry.get("choice") or not entry["id"]:    # not sent yet: see deliver()
+            return
+        message_id, text = entry["id"], details_text(entry)
+    if not replace(message_id, text, [], full=True):    # full: the answer stays the last line
+        set_buttons(message_id, [])
+
+
+def close_answer(rid, line):
+    """Note the answer below its question. False if the stored text is gone."""
+    with lock:
+        entry = kept_details.get(rid)
+        if not entry:
+            return False
+        entry.update(choice=line, open=False)
+        save_details()
+    show_choice(rid)
+    return True
+
+
 def toggle_details(rid):
+    with lock:
+        entry = kept_details.get(rid)
+        chosen = bool(entry and entry.get("choice"))
+        if chosen and not entry["id"]:    # it was sent from the outbox
+            entry["id"] = view.source
+            save_details()
+    if chosen:    # an old button: nothing opens any more
+        show_choice(rid)
+        return say_toast("That is already settled.")
     with lock:
         entry = kept_details.get(rid)
         if entry:
@@ -5719,38 +6254,43 @@ def toggle_details(rid):
                     save()
             entry["open"] = not entry["open"]
             message_id, text, rows = entry["id"], details_text(entry), answer_rows(rid)
+            full = entry.get("full", False)
             save_details()
     if not entry:
         return say_toast("These details are gone.")
-    if not replace(message_id, text, rows):
+    if not replace(message_id, text, rows, full=full):
         with lock:
             entry["open"] = not entry["open"]
             save_details()
         return say_toast("These details are gone.")
     with lock:    # the question may have been closed meanwhile
+        chosen = bool(kept_details.get(rid, {}).get("choice"))
         now_ = answer_rows(rid) if rid in kept_details else rows
+    if chosen:
+        return show_choice(rid)
     if now_ != rows:
         set_buttons(message_id, now_)
 
 
-def message_with_details(sid, body, rows, progress, start, decisions, sound):
-    """Send body with its footer and "Details". (last message, ids of all parts, its rows, id of the details)"""
-    text = f"{body}\n\n{footer(sid, elapsed(time.time() - start))}"
+def message_with_details(sid, body, rows, progress, start, decisions, sound, full=False):
+    """Send body with its footer and "Details". (last message, ids of all parts, its rows, id of the details)
+    One line stays free for what is added later, so that the stored text is the shown one."""
+    text = fit(f"{body}\n\n{footer(sid, elapsed(time.time() - start))}", full, MAX_LINES - 1)
     rid = uuid.uuid4().hex[:12]
     rows = rows + [[("\U0001f50e Details", f"dt:{rid}")]]
     last = (list(chunks(text, 3000)) or [text])[-1]
     base = [row for row in rows if not row[0][1].startswith("qa:")]
     with lock:
         move = progress.newest_move()
-    keep_details(sid, None, last, base, progress, move=move, rid=rid, decisions=decisions)
+    keep_details(sid, None, last, base, progress, move=move, rid=rid, decisions=decisions, full=full)
     progress.last = rid
     with lock:    # withdraw() takes the answer buttons away and leaves these
         question = state["replies"].get(sid)
         if question and any(d.startswith(f"qa:{question['token']}:") for row in rows for _, d in row):
-            question["rows"] = base
+            question["rows"], question["rid"] = base, rid
             save()
     ids = []
-    msg = send(text, rows, about=sid, ids=ids, sound=sound, size=3000)
+    msg = send(text, rows, about=sid, ids=ids, sound=sound, size=3000, full=full)
     if msg:
         with lock:
             if rid in kept_details:
@@ -5767,7 +6307,9 @@ def finish_message(sid, text, rows, progress, start, sound=False):
     extra = "\n".join([term_appendix(progress, ""), *limit_warnings()]).strip("\n")
     if extra:
         text += f"\n\n{extra}"
-    msg = message_with_details(sid, text, rows, progress, start, decisions, sound)[0]
+    s = state["sessions"].get(sid)
+    full = effective(s and s["project"], "fold") == "full"
+    msg = message_with_details(sid, text, rows, progress, start, decisions, sound, full)[0]
     if msg:
         clear_notice()
         retire_menu()
@@ -5778,6 +6320,10 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
     """Send one answer of a run."""
     text = result.get("result") or "\n".join(map(str, result.get("errors") or []))
     if progress.pilot or progress.quiet:
+        with progress.lock:    # no answer is shown that would take the receipt away
+            done, progress.shrunk = progress.shrunk, []
+        for message_id in done:
+            remove_message(message_id)
         return note_context(sid, answer=str(text))
     rows = []
     if compacted is not None and prompt.startswith("/compact"):    # not when Claude did it by itself
@@ -5799,8 +6345,9 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
         offering = any(o["sid"] == sid and not o["shown"] for o in state["offers"].values())
     answer = text
     text = tidy(text)
-    if not error and effective(project, "fold") == "folded":
-        text = fold(text)
+    full = effective(project, "fold") == "full"
+    if not error and not full:
+        text = fold(text, MAX_LINES - 2)    # room for the footer and a later line
     if text.count("```") % 2:    # what follows must not become code
         text += "\n```"
     text = f"\u26a0\ufe0f {text or 'Something went wrong.'}" if error else text or "Done."
@@ -5817,7 +6364,7 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
         if labels:    # the rows below the answer buttons are set once the details have their id
             token = offer_reply(sid, answer, labels, [])
             rid_rows = reply_rows(token, labels) if token else []
-    msg, ids, base = message_with_details(sid, body, rid_rows + rows, progress, start, decisions, True)
+    msg, ids, base = message_with_details(sid, body, rid_rows + rows, progress, start, decisions, True, full)
     note_context(sid, answer=answer, answer_ids=ids)
     if token:
         with lock:
@@ -5827,7 +6374,12 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
                 entry.update(rows=base, message_id=msg and msg["message_id"])
                 save()
         if msg and not current:    # a new message arrived while this one was sent
-            set_buttons(msg["message_id"], base)
+            with lock:
+                chosen = bool(kept_details.get(progress.last, {}).get("choice"))
+            if chosen:
+                show_choice(progress.last)
+            else:
+                set_buttons(msg["message_id"], base)
     if msg:
         clear_notice()
         retire_menu()
@@ -6295,6 +6847,10 @@ def drop_offers(sid):
             save()
 
 
+def started_line(item):
+    return f"✅ Started in {item['project']}: {item['prompt']}"
+
+
 def offer_page(oid, offer):
     """(text, rows) of the card of an offer as it is now."""
     items = offer["items"]
@@ -6306,9 +6862,11 @@ def offer_page(oid, offer):
                     shorten(" ".join(items[0]["prompt"].split()), 200))
         rows = [[("▶️ Start", f"pj:{oid}:s:0"), ("👀 Read", f"pj:{oid}:r:0")], here + [no]]
     else:
-        text = tile(f"📂 **Also for {len(items)} projects?**", *(
-            f"**{bare(i['project'])}**" + (" · ▶️ started" if i["sid"] else "")
-            + f": {shorten(' '.join(i['prompt'].split()), 80)}" for i in items))
+        size = 80 if len(items) <= 3 else 34
+        text = "\n".join([f"📂 **Also for {len(items)} projects?**",
+                          *(one_line(started_line(i), 1) for i in items if i["sid"]),
+                          *quote_lines(f"**{bare(i['project'])}**: {shorten(' '.join(i['prompt'].split()), size)}"
+                                       for i in items if not i["sid"])])
         rows = [[(f"▶️ Start all ({len(waiting)})", f"pj:{oid}:a:0"), ("👀 Choose", f"pj:{oid}:l:0")], here + [no]]
     return f"{text}\n{footer(offer['sid'])}", rows
 
@@ -6339,7 +6897,7 @@ def redraw_offer(oid, offer):
         if offer["message_id"]:
             replace(offer["message_id"], *offer_page(oid, offer))
     else:
-        settle_message(card_ids("offer", oid, offer["message_id"]), "▶️ Started.")
+        settle_message(card_ids("offer", oid, offer["message_id"]), [started_line(i) for i in offer["items"]])
 
 
 def choose_offer(oid, offer):
@@ -6370,6 +6928,8 @@ def send_raw(text, rows):
     for n, part in enumerate(parts):
         chat_count += 1
         markup = {"reply_markup": keyboard(rows)} if n == len(parts) - 1 else {}
+        if sum(map(wrapped, part.split("\n"))) > MAX_LINES:    # as it is, in one folded quote
+            markup["entities"] = [{"type": "expandable_blockquote", "offset": 0, "length": units(part)}]
         yield api("sendMessage", chat_id=ALLOWED, text=part, link_preview_options={"is_disabled": True},
                   disable_notification=True, **markup)["message_id"]
 
@@ -6433,7 +6993,7 @@ def do_here(oid):
     if why:
         return notice(why)
     touch(sid)
-    close_offer(oid, offer, "💬 Doing it in the chat that asked.")
+    close_offer(oid, offer, "✅ Doing it in this chat: " + ", ".join(i["project"] for i in offer["items"]))
     submit(sid, prompt)
 
 
@@ -6475,10 +7035,9 @@ def offer_action(arg):
     elif kind == "x":
         with lock:
             state["offers"].pop(oid, None)
-            started = any(item["sid"] for item in offer["items"])
             save()
-        return close_offer(oid, offer, "✖️ Closed. What has started keeps running." if started
-                           else "✖️ Closed. Nothing started.")
+        return close_offer(oid, offer, [started_line(i) if i["sid"] else f"❌ Not now: {i['project']}: {i['prompt']}"
+                                        for i in offer["items"]])
     elif kind == "l":
         return choose_offer(oid, offer)
     else:
@@ -6494,7 +7053,7 @@ def split_reply(text):
     found = REPLY_MARKER.fullmatch(last.strip())
     if not found or head.count("```") % 2:    # inside a code block it is code
         return text, []
-    labels = list(dict.fromkeys(x.replace(FOLD, "").replace(QUIET, "").strip() for x in found[1].split("|")))
+    labels = list(dict.fromkeys(x.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").strip() for x in found[1].split("|")))
     if not (2 <= len(labels) <= 6 and all(1 <= len(x) <= 40 for x in labels)):
         labels = []
     labels = [x for x in labels if not x.startswith("/")]    # a button never sends a command
@@ -6556,14 +7115,44 @@ def set_buttons(message_id, rows):
     quiet("editMessageReplyMarkup", chat_id=ALLOWED, message_id=message_id, reply_markup=keyboard(rows))
 
 
-def withdraw(sid):
+def question_rid(question):
+    """The "Details" of the message that asks, or None. Questions of earlier versions have no "rid".
+    Call with the lock held."""
+    if question.get("rid") in kept_details:
+        return question["rid"]
+    ident = question.get("message_id")
+    return next((r for r, e in kept_details.items() if ident and e.get("id") == ident), None)
+
+
+def choice_line(word, said):
+    """What the user chose or wrote, as the last line of the question: one short line, shown as written."""
+    text = " ".join(literal(visible_text(hide_secrets(str(said)))).split()).replace("`", "'")
+    size = 60
+    while True:
+        line = f"{RAW}\u2705 {word}: {shorten(text, size)}"
+        if height(line) <= 2:
+            return line
+        size -= 5
+
+
+def end_question(question, line=None):
+    """A question that is taken from state["replies"] loses its buttons; with line it shows the answer."""
+    with lock:
+        rid = question_rid(question)
+    if line and rid and close_answer(rid, line):
+        return
+    if question["message_id"]:
+        set_buttons(question["message_id"], question["rows"])
+
+
+def withdraw(sid, line=None):
     """The question of a session no longer counts. Never call this while holding lock."""
     with lock:
         entry = state["replies"].pop(sid, None)
         if entry:
             save()
-    if entry and entry["message_id"]:
-        set_buttons(entry["message_id"], entry["rows"])
+    if entry:
+        end_question(entry, line)
 
 
 def tap_reply(arg):
@@ -6572,6 +7161,10 @@ def tap_reply(arg):
         sid = next((k for k, e in state["replies"].items() if e["token"] == token), None)
         entry = state["replies"].get(sid)
         if entry and number_.isdigit() and int(number_) < len(entry["labels"]) and touch(sid):
+            rid = question_rid(entry)
+            if rid and not kept_details[rid]["id"]:    # it was sent from the outbox
+                kept_details[rid]["id"] = view.source
+                save_details()
             del state["replies"][sid]
             answered.append(token)
             save()
@@ -6579,6 +7172,11 @@ def tap_reply(arg):
             entry = None
     if not entry:
         if token not in answered:
+            with lock:
+                done = next((r for r, e in kept_details.items() if e["id"] == view.source and e.get("choice")), None)
+            if done:
+                show_choice(done)
+                return notice("That is already settled.")
             markup = view.markup.get("inline_keyboard", [])
             set_buttons(view.source, [[(b["text"], b["callback_data"]) for b in row] for row in markup
                                       if not any(b.get("callback_data", "").startswith("qa:") for b in row)])
@@ -6586,14 +7184,17 @@ def tap_reply(arg):
         return
     choice = entry["labels"][int(number_)]
     pilot_leave(sid)
-    set_buttons(view.source, entry["rows"])
     say_toast(f"You chose: {choice}")
     question = entry["question"].replace("\n", " ")
     prompt = styled(sid, f'{choice}\n\n(Answer by button to: "{question}")')
     line = f"Your answer: {bare(choice)}"
     with lock:    # before the submit, so that its run finds it; "keep": also in the answer's Details
-        arrivals.setdefault(sid, []).append({"prompt": prompt, "line": line, "move": None, "keep": True})
-    submit(sid, prompt)
+        # "say": the work message repeats it only where the question cannot show it.
+        arrivals.setdefault(sid, []).append(
+            {"prompt": prompt, "line": line, "move": None, "keep": True, "say": rid is None})
+    submit(sid, prompt)    # first: the answer never waits for the edit
+    if not rid or not close_answer(rid, choice_line("Your answer", choice)):
+        set_buttons(view.source, entry["rows"])
 
 
 # ---------------------------------------------------------------- Schedule
@@ -6907,8 +7508,13 @@ def show_jobs(page=0, note=""):
                 for n, j in enumerate(shown, first) if j["kind"] == "limit"]
     rows = times + [group[i:i + 3] for group in (starting, removing) for i in range(0, len(group), 3)]
     rows += nav + [back()]
-    show((f"{note}\n" if note else "") + "\n".join(text) + "".join(f"\n\n{entry}" for entry in listed), rows,
-         page=("jobs", f"jobs:{page}"))
+    found = (f"{note}\n" if note else "") + "\n".join(text) + "".join(f"\n\n{entry}" for entry in listed)
+    if shown and height(found) > MAX_LINES:    # one line each, the whole texts and the help in the quote
+        brief_ = [f"{n}. {shorten(when(j['at']).replace('today ', '') + ' ' + ' '.join(job_words(j).split()), 32)}"
+                  for n, j in enumerate(shown, first)]
+        found = tucked("\n".join(([note] if note else []) + [text[0], *brief_]),
+                       "\n\n".join(listed + ["\n".join(text[1:])]))
+    show(found, rows, page=("jobs", f"jobs:{page}"))
 
 
 def drop_jobs(test):
@@ -7062,7 +7668,8 @@ def receive_file(msg, sid):
         save()
     caption = (msg.get("caption") or "").strip()
     if caption:
-        submit(sid, styled(sid, with_uploads(sid, caption)), move=take_move(sid, msg), line=msg.get("_line"))
+        submit(sid, styled(sid, with_uploads(sid, caption)), move=take_move(sid, msg), line=msg.get("_line"),
+               typed=caption)
     elif not msg.get("_quiet"):    # else its text is on the way
         if msg.get("_move"):
             with lock:
@@ -7120,7 +7727,8 @@ def receive_voice(msg, sid, waiting=None):
     caption = (msg.get("caption") or "").strip()
     text = f"{text}\n\n{caption}" if caption else text
     if msg.get("_routed") or not take_later(sid, text):
-        submit(sid, styled(sid, with_uploads(sid, text)), move=take_move(sid, msg), line=msg.get("_line"))
+        submit(sid, styled(sid, with_uploads(sid, text)), move=take_move(sid, msg), line=msg.get("_line"),
+               typed=text)
 
 
 def stop(sid):
@@ -7130,6 +7738,7 @@ def stop(sid):
         pilot_pause("you stopped it")
         notice("\u23f8 Autopilot paused.", [[("\U0001f319 Autopilot", "ap")]])
     task_stopped(sid)
+    withdraw(sid)
     waiting = drop_jobs(lambda j: j["sid"] == sid and j["kind"] in ("limit", "update"))
     with lock:
         if state["interrupted"].pop(sid, None):
@@ -7182,7 +7791,7 @@ def send_keyboard(text):
     view.keys_tried = True
     markup = {"reply_markup": {"keyboard": [[{"text": t} for t in row] for row in KEYS],
                                "resize_keyboard": True, "is_persistent": True}}
-    parts, sent = list(chunks(text)), []
+    parts, sent = list(chunks(fit(text))), []
     for n, part in enumerate(parts):
         try:
             extra = markup if n == len(parts) - 1 else {}
@@ -7264,6 +7873,8 @@ def show_tasks(page=0):
     shown, nav, count, page = paginate(found, page, "tasks")
     text = tile(f"🗺 **Tasks**{count}", *[line for line, _ in shown]) if found \
         else "🗺 No tasks yet. Open a project, then Tasks."
+    if height(text) > MAX_LINES:
+        text = tucked(f"🗺 **Tasks**{count}", "\n".join(line for line, _ in shown))
     rows = [[button] for _, button in shown if button]
     show(text, rows + nav + [back()], page=("tasks", f"tasks:{page}"))
 
@@ -7293,7 +7904,10 @@ def chat_rows(sid):
     if binding and binding["phase"] == "plan":
         rows.append([("✅ End planning", f"rmq:{key(project)}:{binding['id']}")])
     git = [("💾 Commit", f"gc:{key(project)}")] if is_repo(project) else []
-    rows.append(git + [("📜 History", f"hist:{sid}")])
+    with lock:
+        noted = last_details(sid) and sum(map(len, rows)) + len(git) < 5    # a menu has at most 10
+    details = [("\U0001f50e Details", f"dp:{sid}:1")] if noted else []
+    rows.append(git + details + [("📜 History", f"hist:{sid}")])
     rows.append([("✏️ Rename", f"retitle:{sid}")])
     rows.append([("📁 Project", f"p:{key(project)}")])
     rows.append([("🗑 Delete", f"del:{sid}")])
@@ -7304,6 +7918,24 @@ def chat_page(sid, text):
     """The page of a chat with the given text."""
     show(f"{text}\n{footer(sid)}", chat_rows(sid), page=f"use:{sid}", about=sid)
     return True
+
+
+def last_details(sid):
+    """What "Details" knows of the newest answer of a chat, or None. Call with the lock held."""
+    return next((e for e in reversed(list(kept_details.values())) if e["sid"] == sid), None)
+
+
+def show_chat_details(sid, opened):
+    """The "Details" of a chat page: the first line of the last answer, then one quote."""
+    with lock:
+        entry = last_details(sid)
+    if not entry or not opened:
+        return show_session(sid)
+    rows = [[("\U0001f50e Details", f"dp:{sid}:0") if data == f"dp:{sid}:1" else (text, data) for text, data in row]
+            for row in chat_rows(sid)]
+    head = tile(f"💬 **{bare(label(sid))}**", first_line(entry["text"]))
+    text = tucked(head, "\n".join(quote_lines(detail_lines(entry["facts"]), FOLD)), footer(sid))
+    show(text, rows, page=(f"use:{sid}", f"dp:{sid}:1"), about=sid)
 
 
 def open_place(place):
@@ -7340,7 +7972,8 @@ def gone(name, arg):
         return "This project is gone."
     if name in ("npa", "npl") and first not in state["waiting"]:
         return "That is already settled."
-    if (name in ("use", "hist") or name == "retitle" and arg) and arg not in state["sessions"]:
+    if (name in ("use", "hist") or name == "retitle" and arg) and arg not in state["sessions"] \
+            or name == "dp" and first not in state["sessions"]:
         return "This chat is gone."
     if name == "cont" and arg not in state["interrupted"]:
         return "Nothing to continue."
@@ -7356,7 +7989,7 @@ def tap(data):
     if not problem:
         return action(name, arg)
     state.pop("input", None)
-    if name in ("use", "hist", "retitle"):
+    if name in ("use", "hist", "retitle", "dp"):
         show_sessions()
     elif name == "cont":
         show_menu()
@@ -7424,7 +8057,7 @@ def summary(group):
 
 def settings_text():
     found = [fact(title_, summary(group)) for group, title_ in GROUPS.items()]
-    return tile("⚙️ **Settings**", *found) + "\nFor all projects. One project can differ: open it, then Settings."
+    return tile("⚙️ **Settings**", *found) + "\nPer project: open it, then Settings."
 
 
 def show_settings():
@@ -7460,7 +8093,7 @@ def project_settings_text(project):
     found = differences(project)
     text = ["Different from the common settings:"] + found if found \
         else ["Nothing, this project uses the common settings."]
-    return tile(f"⚙️ **{project}** settings", *text)
+    return tucked(f"⚙️ **{project}** settings", "\n".join(quote_lines(text)))
 
 
 def show_group(project, group, note=""):
@@ -7554,7 +8187,12 @@ def show_options(project, name):
         text.append("Helpers are off, so this has no effect.")
     if not project and overriding(name):
         text.append("📌 Own value in: " + ", ".join(overriding(name)))
-    show("\n".join(text), rows, name="page", page=f"so:{scope}:{name}")
+    # the value in use first, then what the setting and its options do
+    at = next(n for n, x in enumerate(text) if x.startswith("Now: "))
+    head, rest = [text[0], *text[at:]], text[1:at]
+    if name == "termbot" and term_note():
+        head, rest = [*head, rest[-1]], rest[:-1]
+    show(tucked("\n".join(head), "\n".join(rest)), rows, name="page", page=f"so:{scope}:{name}")
 
 
 def settings_action(name, arg):
@@ -7611,14 +8249,14 @@ def show_instructions(project, note=""):
     common = state["config"]["common"]["instructions"]
     rows = [[("✏️ Edit" if own else "➕ Add", f"we:{scope}")]] + ([[("🗑 Clear", f"wc:{scope}")]] if own else [])
     rows.append(back(f"sg:{scope}:habits"))
-    text = [f"{note}✏️ **Own instructions**" + (f" · {project}" if project else ""),
-            "Claude gets both: the common text and the project's."]
+    head = f"{note}✏️ **Own instructions**" + (f" · {project}" if project else "")
+    text = ["Claude gets both: the common text and the project's."]
     if project:
         text.append(f"🌐 Common:\n{common}" if common else "🌐 Common: none")
         text.append(f"📌 This project:\n{own}" if own else "📌 This project: none")
     else:
         text.append(own or "None yet.")
-    show("\n".join(text), rows, page=f"wv:{scope}")
+    show(tucked(head, "\n".join(text)), rows, page=f"wv:{scope}")
 
 
 def input_instructions(pending, text):
@@ -7665,9 +8303,9 @@ def work_action(name, arg):
             for setting, value in values.items():
                 set_value(project, setting, value)
             return show_group(project, "work", f"✅ Saved: profile {title_}")
-        text = [f"**{title_}**" + (f" · {project}" if project else " · all projects")]
-        text += [f"{SETTINGS[n][0]}: {value_label(n, v)}" for n, v in values.items()]
-        show("\n".join(text), [[("✅ Set", f"wy:{scope}:{rest}")], [("Cancel", f"wp:{scope}")]])
+        head = f"**{title_}**" + (f" · {project}" if project else " · all projects")
+        text = [f"{SETTINGS[n][0]}: {value_label(n, v)}" for n, v in values.items()]
+        show(tucked(head, "\n".join(text)), [[("✅ Set", f"wy:{scope}:{rest}")], [("Cancel", f"wp:{scope}")]])
     else:
         show_profiles(project)
 
@@ -7692,14 +8330,13 @@ def show_rules(project, page=0):
     rows = [[(shorten(rule_line(r, m), 58), f"rv:{scope}:{r['id']}")] for r, m in shown] + nav
     rows.append([("➕ Add", f"rn:{scope}"), ("💡 Suggestions", f"rs:{scope}")])
     rows.append(back(f"sg:{scope}:perm"))
-    text = [f"📜 **Command rules**{count}" + (f" · {project}" if project else ""),
-            "A rule names a command: `npm *` = every npm command.",
+    head = f"📜 **Command rules**{count}" + (f" · {project}" if project else "") \
+        + ("" if items else "\nNo rules yet.")
+    text = ["A rule names a command: `npm *` = every npm command.",
             "Each rule is deny, ask me or allow. It can count at certain hours.", "Deny wins over ask, ask wins over allow."]
     if project:
         text.append("Marks: common, only this project, or switched off here.")
-    if not items:
-        text.append("No rules yet.")
-    show("\n".join(text), rows, page=(f"ru:{scope}", f"ru:{scope}:{page}"))
+    show(tucked(head, "\n".join(text)), rows, page=(f"ru:{scope}", f"ru:{scope}:{page}"))
 
 
 def find_rule(project, ident):
@@ -7810,8 +8447,8 @@ def show_rule_set(project, ident):
               for action, text in RULE_SETS[ident][1]]
     rows = [[("➕ Add all", f"rs:{scope}:{ident}:add")]] if missing_rules(project, ident) else []
     rows.append(back(f"rs:{scope}"))
-    show(f"**{RULE_SETS[ident][0]}**" + (f" · {project}" if project else "")
-         + "\n✓ already has a rule. It stays as it is.\n```\n" + "\n".join(lines_) + "\n```", rows,
+    show(tucked(f"**{RULE_SETS[ident][0]}**" + (f" · {project}" if project else "")
+                + "\n✓ already has a rule. It stays as it is.", "```\n" + "\n".join(lines_) + "\n```"), rows,
          page=f"rs:{scope}:{ident}")
 
 
@@ -8011,7 +8648,7 @@ def own_note(project, name):
 
 def show_style(style):
     item = state["styles"][style]
-    show(f"**{item['name']}**\n\n{item['text']}",
+    show(tucked(f"**{item['name']}**", item["text"]),
          [[(("✅ " if style == state["style"] else "") + "Use it", f"st:{style}")],
           [("Rename", f"stn:{style}"), ("Edit text", f"stt:{style}")],
           [("🗑 Delete", f"std:{style}")], back("style")], page=("stv", f"stv:{style}"))
@@ -8201,7 +8838,10 @@ def last_exchange(sid):
     earlier = items[-1][0] == "user"    # the answer is older than the message
     said = None if answer is None else message_tile("🤖 Claude" + (" (earlier)" if earlier else ""),
                                                     tidy(answer), 1200)
-    return "\n".join(p for p in ((said, asked) if earlier else (asked, said)) if p)
+    found = "\n".join(p for p in ((said, asked) if earlier else (asked, said)) if p)
+    if FOLD in found:    # one quote holds both
+        found = "\n".join(one_quote([("line", x) for x in found.split("\n")]))
+    return found
 
 
 def bring_requests(sid):
@@ -8222,7 +8862,7 @@ def show_session(sid, last=None, note=""):
         last = last or used_at(s)
         working = sid in running
     head = tile(f"💬 **{bare(label(sid))}**", session_status(sid, last))
-    chat_page(sid, "\n".join([head, note or last_exchange(sid)]))
+    chat_page(sid, tucked(head, note or last_exchange(sid), room=MAX_LINES - 1))
     if working:
         bring_requests(sid)
 
@@ -8379,18 +9019,20 @@ def ask_project(pid, note=""):
             del state["asks"][gone_pid]
         save()
     if old:
-        settle_message([old], "📁 Asked again below.")
+        settle_message([old], "📁 Asked again below.", gone=True)
 
 
 def settle_ask(pid, text):
-    """The question for kept messages is answered."""
+    """The question for kept messages is answered. False if no message of it is known."""
     with lock:
         asked = state["asks"].pop(pid, None)
         save()
     if asked:
         settle_message([asked], text)
     if view.source and view.source not in (asked, state.get("menu")) and view.source not in state["pages"]:
-        replace(view.source, text)
+        replace(view.source, one_line(text), [])
+        return True
+    return bool(asked)
 
 
 def show_new(page=0):
@@ -8451,7 +9093,7 @@ def send_waiting(project, pid):
         return notice("That is already settled.")
     if not project:
         return ask_project(pid, "This project is gone.\n")
-    settle_ask(pid, f"➕ New chat in **{bare(project)}**.")
+    settle_ask(pid, f"✅ Sent to a new chat in {project}")
     deliver_kept(messages, sid)
 
 
@@ -8477,9 +9119,8 @@ def send_waiting_named(pid):
         return notice("That is already settled.")
     if not 2 <= len(names) <= 5:
         return ask_project(pid)
-    text = f"➕ New chats in {', '.join(f'**{bare(n)}**' for n in names)}."
-    settle_ask(pid, text)
-    notice(text + " Open them under Chats.")
+    if not settle_ask(pid, f"✅ Sent to new chats in {', '.join(names)}"):
+        notice(f"➕ New chats in {', '.join(f'**{bare(n)}**' for n in names)}. Open them under Chats.")
     for sid in sids:
         deliver_kept(messages, sid)
         with lock:    # after the delivery, which counts as the user's message and clears it
@@ -8495,8 +9136,8 @@ def drop_waiting(pid):
     if not messages:
         return notice("That is already settled.")
     text = "Not sent: " + ("your message." if len(messages) == 1 else f"your {len(messages)} messages.")
-    settle_ask(pid, text)
-    notice(text)
+    if not settle_ask(pid, f"❌ {text}"):
+        notice(text)
 
 
 def show_history(sid):
@@ -8505,7 +9146,8 @@ def show_history(sid):
         return notice("This chat has no history yet. Write a message to start.")
     texts = [("👤 " if r == "user" else "🤖 ") + (t if len(t) < 600 else t[:600] + " …")
              for r, t in items[-4:]]
-    show(f"📜 **{label(sid)}** (last {len(texts)} of {len(items)})\n\n" + "\n\n".join(texts),
+    texts = [t + "\n```" if t.count("```") % 2 else t for t in texts]    # a cut block of code is closed
+    show(tucked(f"📜 **{label(sid)}** (last {len(texts)} of {len(items)})", "\n\n".join(texts)),
          [[("📄 Full history as file", f"export:{sid}")], back()], page=f"hist:{sid}", about=sid)
 
 
@@ -8695,8 +9337,8 @@ def commit_line():
 
 
 def show_modes():
-    text = "\n".join(["**Work mode**"] + explain("mode", options("mode")) + [f"Now: {MODES[state['mode']][0]}"])
-    show(text + own_note(active_project(), "mode"),
+    head = f"**Work mode**\nNow: {MODES[state['mode']][0]}" + own_note(active_project(), "mode")
+    show(tucked(head, "\n".join(explain("mode", options("mode")))),
          [[(("✅ " if m == state["mode"] else "") + t, f"m:{m}")] for m, (t, _) in MODES.items()]
          + [back("sg:-:claude")], name="page", page="mode")
 
@@ -8924,10 +9566,10 @@ def show_git(project, note="", sound=False):
         text.append(f"{count(behind, 'new commit')} on the server")
     if info["upstream"] and not ahead and not behind:
         text.append("Same as the server")
-    text.append(fact("Remote (server)", info["remote"] or "none"))
+    more = [fact("Remote (server)", info["remote"] or "none")]
     commit = commit_line()
     if commit:
-        text.append(fact("Commit/push", commit))
+        more.append(fact("Commit/push", commit))
     blocked = git_blocked(project, "push")
     if blocked:
         text.append(blocked)
@@ -8946,8 +9588,13 @@ def show_git(project, note="", sound=False):
     if files > 9:
         changed.append(f"… {files - 9} more")
     listed = "\n".join(["", "```", *changed, "```"]) if changed else ""
-    show(head + tile(f"🌿 **{project}**", *text) + listed
-         + "\nCommit saves a version here, Push sends it to the server.",
+    help_ = "Commit saves a version here, Push sends it to the server."
+    found = head + tile(f"🌿 **{project}**", *text, *more) + listed + "\n" + help_
+    if height(found) > MAX_LINES:    # the result and the state stay, all else goes into the quote
+        first, _, output = note.partition("\n")
+        top = "\n".join(x for x in (first, tile(f"🌿 **{project}**", *text)) if x)
+        found = tucked(top, "\n".join(x for x in (output, *more, listed.strip("\n"), help_) if x))
+    show(found,
          rows + [[("🔗 Set remote", f"gr:{scope}")]] + end, page=page, sound=sound)
 
 
@@ -9014,17 +9661,18 @@ def ask_commit(project, note=""):
     if info["conflicts"]:
         return notice("There are merge conflicts. Fix them first, for example with Claude.")
     files = info["files"]
-    text = [f"{note}**Commit all in {project}**", "```", *[shorten(f, 100) for f in files[:40]]]
+    head = [f"{note}**Commit all in {project}** \u00b7 {plural(len(files), 'file')}"]
+    text = ["```", *[shorten(f, 100) for f in files[:40]]]
     listing = None
     if len(files) > 40:
         text.append(f"and {len(files) - 40} more (full list in the file)")
         listing = send_file("changed-files.txt", "\n".join(files), "text/plain")
     text.append("```")
     secret = [shorten(p, 100) for p in info["paths"] if looks_secret(p)]
-    if secret:
-        text.append("⚠️ These look like secrets: " + ", ".join(secret[:20])
+    if secret:    # above the list, so that it is seen
+        head.append("⚠️ These look like secrets: " + ", ".join(secret[:20])
                     + (f" and {len(secret) - 20} more" if len(secret) > 20 else ""))
-    ask_input("commit", "\n".join(text) + "\n", f"gg:{key(project)}", scope=key(project), digest=info["digest"])
+    ask_input("commit", tucked("\n".join(head), "\n".join(text), room=MAX_LINES - 1) + "\n", f"gg:{key(project)}", scope=key(project), digest=info["digest"])
     keep_menu_file(listing)
 
 
@@ -9371,17 +10019,17 @@ def show_ignore(project, note=""):
         return show(REFUSED, [back(f"gg:{scope}")], page=page)
     rules, found = ignore_rules(text), detect_types(project)
     out = [f"{note}\n"] if note else []
-    out += [f"📄 **.gitignore** · {project}",
-            f"Files listed here are never committed by Git. File: {project}/.gitignore"]
+    out += [f"📄 **.gitignore** · {project}"]
+    more = [f"Files listed here are never committed by Git. File: {project}/.gitignore"]
     exists = (PROJECTS / project / ".gitignore").exists()
     if not exists:
         out.append("The file does not exist yet.")
     else:
         out.append(f"Now in the file ({plural(len(rules), 'rule')}):")
         if rules:
-            out.append(block(rules[:SHOWN_RULES]))
+            more.append(block(rules[:SHOWN_RULES]))
         if len(rules) > SHOWN_RULES:
-            out.append(f"… and {len(rules) - SHOWN_RULES} more")
+            more.append(f"… and {len(rules) - SHOWN_RULES} more")
     rows = []
     missing = line_count(recommended_lines(project, text))
     if missing:
@@ -9394,8 +10042,8 @@ def show_ignore(project, note=""):
         rows.append([("🧹 Remove duplicates", f"id:{scope}")])
     if len(rules) > SHOWN_RULES:
         rows.append([("📄 Whole file", f"if:{scope}")])
-    out.append("✅ complete\n◐ partly\n➕ not added")
-    show("\n".join(out), rows + [back(f"gg:{scope}")], name="page", page=page)
+    more.append("✅ complete\n◐ partly\n➕ not added")
+    show(tucked("\n".join(out), "\n".join(more)), rows + [back(f"gg:{scope}")], name="page", page=page)
 
 
 def suggested_templates(found):
@@ -9421,7 +10069,9 @@ def show_template(project, ident, note=""):
     label_, lines = IGNORES[ident]
     rules, new = ignore_rules(text), missing_lines(text, [ident])
     out = [f"{note}\n"] if note else []
-    out += [f"📄 **{label_}** · {project}", ABOUT[ident]]
+    out += [f"📄 **{label_}** · {project}"]
+    top = len(out)
+    out.append(ABOUT[ident])
     for line in lines:
         by = coverage(rules, line)
         state_ = "+ new" if by is None else f"✓ covered by `{by}`" if by else "✓ already there"
@@ -9433,7 +10083,8 @@ def show_template(project, ident, note=""):
         rows.append([("🗑 Remove these lines", f"ir:{scope}:{ident}")])
     above = f"gi:{scope}" if ident in suggested_templates(detect_types(project)) else f"im:{scope}"
     rows.append(back(above))
-    show("\n".join(out), rows, name="page", page=(f"iv:{scope}", f"iv:{scope}:{ident}"))
+    show(tucked("\n".join(out[:top]), "\n".join(out[top:])), rows, name="page",
+         page=(f"iv:{scope}", f"iv:{scope}:{ident}"))
 
 
 def add_ignore(project, ids, name):
@@ -9454,7 +10105,7 @@ def preview_recommended(project):
     lines = recommended_lines(project, text) if text is not None else []
     if not lines:
         return show_ignore(project)
-    show(f"{block(lines)}\n{plural(line_count(lines), 'line')} are added at the end, nothing is removed.",
+    show(tucked(f"{plural(line_count(lines), 'line')} are added at the end, nothing is removed.", block(lines)),
          [[(f"✅ Add {plural(line_count(lines), 'line')}", f"iy:{scope}")], back(f"gi:{scope}")],
          name="page")
 
@@ -9480,7 +10131,7 @@ def preview_removal(project, what, note=""):
         head = "These repeated lines are removed. The last copy of each stays. Git ignores the same files."
         yes = ("🧹 Yes, remove", f"idy:{scope}:{digest_of(data)}")
         cancel = ("Cancel", f"gi:{scope}")
-    show(f"{note}{head}\n{block(rule_of(lines[n]) for n in drop)}", [[yes], [cancel]], name="page")
+    show(tucked(f"{note}{head}", block(rule_of(lines[n]) for n in drop)), [[yes], [cancel]], name="page")
 
 
 def remove_ignore(project, what, expected):
@@ -9644,7 +10295,7 @@ def show_tips(project):
         text.append(f"{number_}. {tip}")
         row = [(f"{number_} · {label_}", f"ta:{scope}:{ident}")] if label_ else []
         rows.append(row + [(f"✖️ Hide {number_}", f"tx:{scope}:{ident}")])
-    show("\n\n".join(text), rows + [back(f"p:{scope}")], page=f"tp:{scope}")
+    show(tucked(text[0], "\n\n".join(text[1:])), rows + [back(f"p:{scope}")], page=f"tp:{scope}")
 
 
 def apply_tip(project, ident):
@@ -9783,7 +10434,7 @@ def version_label(name):
 
 def plain_line(value):
     """Task text must not turn into a hidden link."""
-    return str(value).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace("](", "] (")
+    return str(value).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").replace("](", "] (")
 
 
 def part_lines(project, heading, lines_):
@@ -9891,7 +10542,7 @@ def roadmap_list(project, ref, page=0, note=""):
     shown, nav, count, page = paginate(tasks, page, f"rml:{scope}:{ref}")
     head = [fact("Version", f"{bare(version_label(name))} · {version['status']}"),
             fact("Tasks", f"{sum(t['status'] in ROADMAP_OPEN for t in tasks)} open of {len(tasks)}{count}")]
-    head += [f"{ROADMAP_MARKS[t['status']]} #{t['id']} {plain_line(t['title'])}"
+    head += [f"{ROADMAP_MARKS[t['status']]} #{t['id']} {shorten(plain_line(t['title']), 30)}"
              + (" ⚠️ started without your approval" if not foreign and unapproved(data, t) else "") for t in shown]
     rows = [roadmap_task_row(scope, t) for t in shown] + nav
     warning, fix = ("", []) if foreign else roadmap_warning(project, data)
@@ -9963,7 +10614,11 @@ def roadmap_page(project, task_id, note=""):
     rows.append(back(f"rml:{scope}:{ref}:0"))
     if note:
         out.insert(0, note)
-    show("\n\n".join(out) + warning, [[b for b in row if len(b[1].encode()) <= 64] for row in rows], name="page",
+    found = "\n\n".join(out) + warning
+    if height(found) > MAX_LINES or quotes(found) > 1:    # the task stays, all about it goes into the quote
+        top = 2 if note else 1
+        found = tucked("\n".join(out[:top]), "\n\n".join(out[top:]), warning.strip("\n"))
+    show(found, [[b for b in row if len(b[1].encode()) <= 64] for row in rows], name="page",
          page=f"rmt:{ident}")
 
 
@@ -10112,8 +10767,8 @@ def roadmap_close_page(project, ref, page=0, note="", post=False, tail=""):
     busy_ = [t for t in tasks if t["status"] == "in_progress"]
     shown, nav, count, _ = paginate(tasks, page, f"rmc:{scope}:{ref}")
     lines_ = [fact("Version", bare(name)), fact("Still open", f"{len(tasks) or 'nothing'}{count}")]
-    lines_ += [f"{ROADMAP_MARKS[t['status']]} #{t['id']} {plain_line(t['title'])}" for t in shown]
-    text = [roadmap_tile(project, *lines_, title_="🔒 Close version")]
+    listed = [f"{ROADMAP_MARKS[t['status']]} #{t['id']} {shorten(plain_line(t['title']), 30)}" for t in shown]
+    text = [roadmap_tile(project, *lines_, *listed, title_="🔒 Close version")]
     rows = [roadmap_task_row(scope, t) for t in shown] + nav
     add = ("➕ Add", f"rma:{scope}:{ref}")
     digest = roadmap_open_digest(data, name)[:8]
@@ -10134,6 +10789,9 @@ def roadmap_close_page(project, ref, page=0, note="", post=False, tail=""):
     text.append("Closing makes no tag, release or version bump.")
     rows.append([("🗺 Tasks", f"rm:{scope}")] if post else back(f"rml:{scope}:{ref}:0"))    # a card has no way back
     found = "\n\n".join(([note] if note else []) + text)
+    if height(found) > MAX_LINES - bool(tail):    # the version and the question stay
+        top = "\n".join(([note] if note else []) + [roadmap_tile(project, *lines_, title_="🔒 Close version")])
+        found = tucked(top, "\n".join(listed + text[-1:]), "\n".join(text[1:-1]), MAX_LINES - bool(tail))
     if post:
         send_card("close", f"{data['uid']}/{name}", found + tail, rows)
     else:
@@ -10497,13 +11155,13 @@ def roadmap_go(project, task_id, digest, approve, start):
         return roadmap_page(project, ident, f"⚠️ {user_words(e)}.")
     pilot_unskip(data["uid"], task["id"])
     if not start:
-        finish_card(f"✅ Approved: #{ident}.")
+        finish_card(f"✅ Plan approved: #{ident} {task['title']}")
         return roadmap_page(project, ident, "✅ Approved. Start it whenever you like.")
     for other in planning_sessions(project, task["id"]):
         with lock:
             state["sessions"][other]["task"]["phase"] = "work"
     sid = bind_session(project, task["id"], "work")
-    finish_card(f"▶️ Started #{task['id']}.")
+    finish_card(f"✅ Started in {project}: #{task['id']} {task['title']}")
     chat_page(sid, f"▶️ Started #{task['id']} in **{bare(project)}**.")
     submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"), origin="bot")
 
@@ -10600,12 +11258,22 @@ def send_plan(project, data, task, sid, more):
     digest, ident = roadmap_digest(task), f"{key(project)}:{task['id']}"
     planning = planning_sessions(project, task["id"])
     about = planning[0] if planning else sid
-    title_ = bare(plain_line(task["title"]))
+    whole = bare(plain_line(task["title"]))
+    title_ = shorten(whole, 56)
+    plan = task.get("plan") or {}
     out = [f"📋 **Plan for #{task['id']}: {title_}**"]
+    if plan.get("goal"):    # its start; the whole plan is in the quote below
+        out += raw_lines([shorten(" ".join(plan["goal"].split()), 72)], "")
+    counts = " \u00b7 ".join(f"{name}: {len(plan[part])}" for part, name in PLAN_TITLES.items() if plan.get(part))
+    out += [counts] if counts else []
+    blocks = plan_text(project, task)
     if title_ != task["title"] or "`" in title_:    # the heading cannot show it as it is
-        out.append("\n".join(raw_lines([task["title"]])))
-    out += plan_text(project, task)
-    text = "\n\n".join(out) + "\n" + (footer(about) if about else QUIET + project)
+        blocks = ["\n".join(["**Title**", *raw_lines([task["title"]])])] + blocks
+    quoted_ = []
+    for block in blocks:
+        quoted_ += [FOLD] if quoted_ else []
+        quoted_ += [FOLD + re.sub(f"^(?:> |{FOLD})", "", x) for x in block.split("\n")]
+    text = "\n".join(out + quoted_) + "\n" + (footer(about) if about else QUIET + project)
     only = "✅ Approve for autopilot" if pilot_on(project) else "✅ Approve only"
     send_card("plan", f"{data['uid']}:{task['id']}", text + more,
               [[("✅ Approve and start", f"rmu:{ident}:{digest[:8]}")], [(only, f"rmy:{ident}:{digest[:8]}")],
@@ -10743,7 +11411,7 @@ def roadmap_action(name, arg):
             roadmap_move(path, first, target)
             # "Later version" leaves the card of the plan; the choice is made on another message.
             settle_message(card_ids("plan", f"{data['uid']}:{task['id']}"),
-                           f"➡️ #{task['id']} moved to version {bare(target)}.")
+                           f"✅ Moved to version {target}: #{task['id']} {task['title']}")
             roadmap_page(project, first, f"➡️ Now in version {bare(target)}.")
         elif name in ("rmx", "rmd", "rmo", "rmh"):
             try:
@@ -10761,7 +11429,7 @@ def roadmap_action(name, arg):
         elif name == "rme":
             task = roadmap_find(roadmap_load(path), first)
             ask_input("rmchange", cancel=f"rmt:{scope}:{task['id']}", scope=scope, task=task["id"])
-            finish_card(f"✏️ Changing the plan of #{task['id']}.")
+            finish_card(f"✏️ Changing the plan: #{task['id']} {task['title']}")
         elif name in ("rmy", "rmu", "rms"):
             roadmap_go(project, first, second, name != "rms", name != "rmy")
         elif name == "rmw":
@@ -11258,10 +11926,14 @@ def show_check(cid, again=False):
             return
         text, rows = check_card(cid, c)
         old, sid, phase = c["message_id"], c["sid"], c["phase"]
+        if again:    # the user asks for it: with its buttons
+            c.pop("tapped", None)
+        tap = c.get("tapped")
+        line = tap["line"] if tap and tap["phase"] == phase else None
         if c.get("pilot") and not again and phase != "done":
             return    # the digest and "Needs you" tell about it
         # The card of a task checked by its own session follows that answer: no sound of its own.
-        ring = not again and c.get("rang") != phase and (
+        ring = not again and not line and c.get("rang") != phase and (
             phase in ("user", "stuck") or phase == "commit" and not c["granted"] and not c.get("own"))
         fresh = again or not old or ring
         if not fresh and c.get("card") == text:
@@ -11269,8 +11941,9 @@ def show_check(cid, again=False):
         if ring:
             c["rang"] = phase
     message_id = old
-    if fresh or not replace(old, text, rows):
-        msg = send(text, rows, about=sid, sound=ring)
+    seen, rows = (kept_text(text, line), []) if line else (text, rows)    # no new question: no buttons
+    if fresh or not replace(old, seen, rows):
+        msg = send(seen, rows, about=sid, sound=ring)
         message_id = msg and msg["message_id"]
         if message_id and old and state["tidy"]:    # the new one first
             remove_message(old)
@@ -11282,10 +11955,23 @@ def show_check(cid, again=False):
             save()
 
 
+def tap_card(cid, c, label_):
+    """The card of a check stays, says what was tapped and loses its buttons at once. show_check brings
+    them back with the next question."""
+    line = choice_line("You tapped", label_)
+    with lock:
+        c["tapped"] = {"phase": c["phase"], "line": line, "at": time.time()}
+        save()
+        message_id, text = c["message_id"], c.get("card") or check_card(cid, c)[0]
+    if message_id and not replace(message_id, kept_text(text, line), []):
+        set_buttons(message_id, [])
+
+
 def set_phase(cid, c, phase, why=""):
     with lock:
         if c["phase"] != phase:
             c.pop("rang", None)
+            c.pop("tapped", None)
         c.update(phase=phase, why=why, at=time.time())
         if phase not in ("user", "stuck"):
             c["asked"] = []
@@ -11523,6 +12209,13 @@ def step_check(cid, c, sid, ran):
         if ran or c["at"] < STARTED:
             ask_user(cid, c, "stuck", "the chat ended without reporting it done")
     elif phase == "commit":
+        tap = c.get("tapped")
+        if tap and not c["granted"] and (ran or tap["at"] < STARTED):    # still missing: it asks again
+            with lock:
+                for one in {cid, *c.get("group", [])}:
+                    if one in state["checks"]:
+                        state["checks"][one].pop("tapped", None)
+                        state["checks"][one]["card"] = None
         if ran or sid is not None or time.time() - c.get("polled", 0) >= PUSH_POLL \
                 or c["granted"] and not commit_blocked(c["project"]):
             git_step(cid, c)
@@ -11569,13 +12262,13 @@ def check_action(arg):
               "r": ("stuck",), "a": ("stuck",), "s": ("stuck",)}
     if phase not in needed.get(code, ()):
         return notice("That is already settled.")
+    if view.source and view.source != c["message_id"]:
+        with lock:
+            c["message_id"] = view.source    # an older copy was tapped: it is the message now
     if c.get("pilot"):
         if code == "c":
             return pilot_commit(c["project"])
         pilot_leave(c["sid"])    # the user decides: from here on an attended task
-    if view.source and view.source != c["message_id"]:
-        with lock:
-            c["message_id"] = view.source    # an older copy was tapped: it is the message now
     if code in ("n", "s"):
         view.edit = None    # the card stays
         ask_input("taskwrong", cancel="cancel", cid=cid)
@@ -11584,6 +12277,8 @@ def check_action(arg):
                 c["asked"] = (c["asked"] + [view.shown])[-10:]
                 save()
         return
+    tap_card(cid, c, {"c": "Commit and push", "i": "Not part of it", "d": "Done without it", "y": "Correct",
+                      "r": "Check again", "a": "Accept"}[code])
     if code == "c":
         with lock:
             c["granted"] = True
@@ -11592,6 +12287,8 @@ def check_action(arg):
     elif code == "i":
         with lock:
             c["ignored"] = sorted({*c["ignored"], *c.get("open", [])})
+            c.pop("tapped", None)    # what is still missing now is a new question
+            c["card"] = None
             save()
         git_step(cid, c)
     elif code == "d":
@@ -11657,6 +12354,7 @@ def task_feedback(cid, msg):
     base = git_base(c["project"]) if c["phase"] == "done" else c.get("base")
     if c["phase"] != "stuck":    # there the check had already failed
         log_verdict(c, [], wrong=1)
+    old, card = c["message_id"], c.get("card")
     sid, notes = c["sid"], ""
     if not touch(sid):
         sid, notes = successor(sid, c["project"])
@@ -11664,9 +12362,14 @@ def task_feedback(cid, msg):
         state["sessions"][sid]["task"] = {"id": c["id"], "phase": "work", **({"base": base} if base else {})}
         state["sessions"][sid].pop("closed", None)
         c.pop("rang", None)
+        c.pop("tapped", None)
         c.update(again=True, sid=sid, phase="back", round=0, points=None, granted=False, base=base, asked=[],
                  message_id=None, closed=False, why="", at=time.time())
         save()
+    if old and card:    # answered: its buttons go
+        line = choice_line("You wrote", msg.get("text") or msg.get("caption") or "(file)")
+        if not replace(old, kept_text(card, line), []):
+            set_buttons(old, [])
     if c.get("checker"):
         close_session(c["checker"])
     extra = notes + block_of("task-feedback", f"The user says task #{c['id']} is not right yet. Fix it, check it, "
@@ -11708,7 +12411,7 @@ def suggestion_action(arg):
     if not idea:
         return notice("That is already settled.")
     if choice == "n":
-        finish_card(f"✖️ Not added: {shown(idea['title'], 120)}")
+        finish_card(f"❌ Not added: {shown(idea['title'], 120)}")
         return say_toast(f"Not added: {shown(idea['title'], 120)}")
     project = idea["project"]
     path = PROJECTS / project
@@ -11723,7 +12426,7 @@ def suggestion_action(arg):
             idea["status"] = "open"
             save()
         return notice(f"⚠️ {shown(user_words(e))}", failed=True)
-    finish_card(f"➕ Added: {shown(task['title'], 120)}")
+    finish_card(f"✅ Added: #{task['id']} {shown(task['title'], 120)}")
     notice(f"➕ Saved as #{task['id']} in **{bare(project)}**: {shown(task['title'], 120)}",
            [[("\U0001f4cb Plan now", f"rmp:{key(project)}:{task['id']}")]])
 
@@ -11861,7 +12564,12 @@ def show_updates(note=""):
             text, buttons = update_section(name, updates.read_status(name))
             texts.append(text)
             rows += buttons
-    show("\n\n".join([note] * bool(note) + texts), rows + [back()], page="upd")
+    found = "\n\n".join([note] * bool(note) + texts)
+    if height(found) > MAX_LINES:    # the file names are the long rest
+        lines_ = found.split("\n")
+        found = tucked("\n".join(x for x in lines_ if x and not x.startswith("Files: ")),
+                       "\n".join(x for x in lines_ if x.startswith("Files: ")))
+    show(found, rows + [back()], page="upd")
 
 
 def ask(name, line):
@@ -11926,20 +12634,24 @@ def update_action(name, arg):
 
 # ---------------------------------------------------------------- Dispatch
 
-def drop_button(data):
-    """Take only the used button off the tapped message; "Details" must not bring it back."""
-    rows = [[(b["text"], b.get("callback_data", "")) for b in row if b.get("callback_data") != data]
-            for row in view.markup.get("inline_keyboard", [])]
+def tapped_below(line, data=""):
+    """The message whose button was tapped keeps its text, ends with line and loses every button, also
+    the one for "Details". data: that button, to find an answer that was sent from the outbox."""
+    source = view.source
+    if not source:
+        return
     with lock:
-        changed = False
-        for entry in kept_details.values():
-            base = [[b for b in row if b[1] != data] for row in entry["base"]]
-            base = [row for row in base if row]
-            if base != entry["base"]:
-                entry["base"], changed = base, True
-        if changed:
-            save_details()
-    set_buttons(view.source, [row for row in rows if row])
+        rid = next((r for r, e in kept_details.items() if e["id"] == source), None) or next(
+            (r for r, e in kept_details.items() if not e["id"] and any(d == data for row in e["base"]
+                                                                      for _, d in row)), None)
+        if rid:
+            kept_details[rid]["id"] = source
+    if rid:
+        return close_answer(rid, line)
+    # No stored text (e.g. after a restart): what the tap says the message reads.
+    text = "\n".join(RAW + literal(x) for x in getattr(view, "text", "").split("\n"))
+    if not replace(source, kept_text(text, line), []):
+        set_buttons(source, [])
 
 
 def action(name, arg=""):
@@ -12090,6 +12802,9 @@ def action(name, arg=""):
         if not known:
             return notice("This chat is gone.")
         show_session(arg, last)
+    elif name == "dp":
+        sid, _, opened = arg.partition(":")
+        show_chat_details(sid, opened == "1")
     elif name == "hist":
         touch(arg)
         show_history(arg)
@@ -12131,7 +12846,7 @@ def action(name, arg=""):
         if not prompts or not touch(arg):
             return notice("Nothing to continue.")
         if view.source and not view.edit:
-            drop_button(f"cont:{arg}")
+            tapped_below("\u25b6\ufe0f Continued", f"cont:{arg}")
         for prompt in prompts:
             submit(arg, prompt, announce=False, origin="user")    # the user just tapped
         if view.edit or not view.source:    # the page of the chat, or an old keyboard
@@ -12142,7 +12857,7 @@ def action(name, arg=""):
             save()
         if not item or not touch(item["sid"]):
             return notice("Nothing to retry.")
-        drop_button(f"retry:{arg}")
+        tapped_below("\U0001f501 Retried", f"retry:{arg}")
         submit(item["sid"], item["prompt"])
     elif name in ("ib", "ibx"):
         inbox_action(name, arg)
@@ -12255,7 +12970,8 @@ def deliver_message(msg, sid):
         carry(sid, msg)
         if msg.get("_routed") or not take_later(sid, text):
             submit(sid, text if text.startswith("/") else styled(sid, with_uploads(sid, text)),
-                   move=take_move(sid, msg), line=msg.get("_line"))
+                   move=take_move(sid, msg), line=msg.get("_line"),
+                   typed=None if text.startswith("/") else text)
     with lock:
         behind = sid in lanes    # a file or voice message of this session comes first
     if behind:
@@ -12334,7 +13050,7 @@ def answer_reply(msg, text):
     rid, index, sid = found
     touch(sid)
     remember(sid, msg.get("message_id"))
-    if not answer_question(rid, index, text):
+    if not answer_question(rid, index, text, typed=True):
         view.failed = True
     follow_typed(sid, text)
     tidy_up(msg, text)
@@ -12860,12 +13576,17 @@ def route_action(arg):
     note = undo_route(item["wrong"], msgs) if item["wrong"] else ""
     if choice in ("p", "x"):
         if view.source:
-            replace(view.source, ("📁 Choose a project below." if choice == "p" else "✖️ Not sent.") + note)
+            settle_message([view.source], "✅ Another project: choose below." if choice == "p" else "❌ Not sent.")
+        if note:
+            notice(note.strip())
         return ask_project(pid) if choice == "p" else None
     kind, value = option
     sid = new_session(value, activate=False) if kind == "n" else value
     if view.source:
-        replace(view.source, route_line(sid, kind == "n") + note, [[("↪️ Open", f"use:{sid}")]])
+        target = f"a new chat in {value}" if kind == "n" else f"chat: {target_name(sid)}"
+        settle_message([view.source], f"✅ Sent to {target}")
+        if note:
+            notice(note.strip())
     remember(sid, view.source)
     touch(sid)
     for msg, entry in zip(msgs, entries):
@@ -12991,6 +13712,7 @@ def dispatch(update):
             welcome()
             view.source = msg.get("message_id")
             view.markup = msg.get("reply_markup") or {}
+            view.text = str(msg.get("text") or "")
             # Only a menu is redrawn; any other message stays and a new menu opens.
             view.edit = view.source if view.source == state.get("menu") or view.source in state["pages"] else None
             with lock:
@@ -13006,7 +13728,7 @@ def dispatch(update):
         return True
     for field in ("text", "caption"):
         if field in msg:
-            msg[field] = str(msg[field]).replace(FOLD, "").replace(QUIET, "").replace(RAW, "")
+            msg[field] = str(msg[field]).replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "")
     welcome()
     entry = getattr(view, "entry", None)
     if entry and entry.get("route"):    # it waited for the router when the bot stopped
@@ -13657,7 +14379,34 @@ def pilot_commit(project):
             c.update(group=group, polled=0, rang="commit")    # the user has just asked for it
         lead["granted"] = True
         save()
+    tap_digest(project)
+    for k, c in found:
+        if c.get("message_id") and (k == cid or c["message_id"] == getattr(view, "source", None)):
+            tap_card(k, c, "Commit and push")
     git_step(cid, lead)
+
+
+def tap_digest(project):
+    """The digest stays: it says what was tapped, and that button is gone."""
+    data, source = f"ap:c:{key(project)}", getattr(view, "source", None)
+    if not source or view.edit:    # a menu draws itself again
+        return
+    with lock:
+        entry = state["digests"].get(str(source))
+    markup = [[(b["text"], b.get("callback_data", "")) for b in row] for row in view.markup.get("inline_keyboard", [])]
+    rows = entry["rows"] if entry else markup
+    label_ = next((t for row in rows for t, d in row if d == data), None)
+    if label_ is None:
+        return
+    rows = [row for row in ([b for b in row if b[1] != data] for row in rows) if row]
+    if not entry:    # sent by an earlier version
+        return set_buttons(source, rows)
+    with lock:
+        entry["rows"] = rows
+        entry["lines"].append(choice_line("You tapped", label_.split(" ", 1)[-1]))
+        save()
+    if not replace(source, kept_text(entry["text"], "\n".join(entry["lines"])), rows):
+        set_buttons(source, rows)
 
 
 def pilot_digest(working):
@@ -13675,8 +14424,13 @@ def pilot_digest(working):
     for project in dict.fromkeys(r["project"] for r in done):
         text.append(f"**{bare(project)}** · " + " · ".join(
             f"#{r['id']} {shown(r['title'], 60)}" for r in done if r["project"] == project))
-    text += [f"\U0001f514 #{r['id']} {shown(r['title'], 60)}: {shown(r['why'], 200)}"
+    stuck = [f"\U0001f514 #{r['id']} {shown(r['title'], 60)}: {shown(r['why'], 200)}"
              for r in report_ if r["kind"] != "done"]
+    body = "\n".join(stuck)
+    if height("\n".join(text + stuck)) > MAX_LINES:    # what needs the user leads
+        top = stuck[:1] if stuck and height(stuck[0]) <= 3 else []
+        body = "\n".join(stuck[len(top):] + text[1:])
+        text = text[:1] + top
     rows = []
     for project, count in ready.items():
         if "never" in (effective(project, "commit"), effective(project, "push")):
@@ -13684,8 +14438,14 @@ def pilot_digest(working):
         else:
             rows.append([(f"\U0001f4be Commit and push {shorten(project, 25)} ({count})", f"ap:c:{key(project)}")])
     rows.append([("\U0001f514 Needs you", "needs")])
-    if send("\n".join(text), rows, sound=True):
+    sent = tucked("\n".join(text), body)
+    msg = send(sent, rows, sound=True)
+    if msg:
         with lock:
+            digests = state["digests"]
+            digests[str(msg["message_id"])] = {"text": sent, "rows": rows, "lines": []}
+            for old in list(digests)[:-5]:
+                del digests[old]
             found["report"] = found["report"][len(report_):]
             found["digest"] = time.time()
             save()
@@ -13732,7 +14492,11 @@ def pilot_show(note="", page=0):
     rows = [[(("✅ " if pilot_on(p) else "▫️ ") + shorten(p, 40), f"ap:t:{key(p)}")] for p in shown] + nav
     rows.append([("▶️ Resume", "ap:r") if paused else ("⏸ Pause", "ap:p")])
     rows.append(back())
-    show((f"{note}\n\n" if note else "") + "\n\n".join(out) + f"\nTap a project to switch it on or off.{count}",
+    hint = f"Tap a project to switch it on or off.{count}"
+    found = (f"{note}\n\n" if note else "") + "\n\n".join(out) + f"\n{hint}"
+    if height(found) > MAX_LINES:
+        found = tucked("\n".join(([note] if note else []) + out[:1]), "\n".join(out[1:]), hint)
+    show(found,
          rows, name="page", page=("ap", f"ap:l:{page}" if page else "ap"))
 
 
@@ -13751,9 +14515,9 @@ def pilot_confirm(project):
     text = [f"\U0001f319 Autopilot for **{bare(project)}**?",
             "These approved tasks start by themselves:" if tasks
             else "No approved task yet. Tasks you approve later start by themselves."]
-    text += [f"• #{t['id']} {shown(t['title'], 80)}" for t in tasks[:10]]
+    listed = [f"• #{t['id']} {shown(t['title'], 80)}" for t in tasks[:10]]
     scope = key(project)
-    show("\n".join(text), [[("\U0001f319 Turn on", f"ap:y:{scope}")], [("Cancel", f"ap:l:{pilot_page(project)}")]],
+    show(tucked("\n".join(text), "\n".join(listed)), [[("\U0001f319 Turn on", f"ap:y:{scope}")], [("Cancel", f"ap:l:{pilot_page(project)}")]],
          name="page")
 
 
@@ -13893,8 +14657,10 @@ def inbox_action(name, arg):
             save()
     if not entry:
         return notice("That is already settled.")
-    if view.source:
-        replace(view.source, "📨 Sent again." if name == "ib" else "✖️ Dismissed.")
+    if name == "ib":
+        tapped_below("🔁 Sent again")
+    elif view.source:
+        replace(view.source, "✖️ Dismissed.")
 
 
 def shutdown(*_):

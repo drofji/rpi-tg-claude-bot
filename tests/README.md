@@ -17,10 +17,16 @@ python3 -m unittest discover -s tests
   edited: at most 4 buttons (10 on menu pages), one green or blue button, delete
   buttons alone, menus, progress, files and the keyboard silent, one icon a
   line, no internal words (chat, not session) outside code, and no other reply
-  keyboard than the four buttons. A test that must break a rule sets
+  keyboard than the four buttons. Rule 7: at most 10 lines of a phone and one
+  folded quote, counted by the test itself; exempt are requests opened with
+  `Read all` or `More` and, with `Long answers: full`, answers. Rule 8: a message
+  that loses its last choice buttons says what happened; exempt only where just
+  the buttons go (question withdrawn untapped, old button, failed edit, old
+  question whose choice another message names). A test that must break a rule sets
   `unchecked` to its number and says why.
 - `fake_telegram.py` keeps every message with `silent` and `styles`;
-  `no_style = True` refuses button colours like an older Bot API. `history` is
+  `no_style = True` refuses button colours like an older Bot API. Nested quotes and
+  tags inside code are refused. `history` is
   never cleared.
 - `UpdateFrom018Tests` starts the bot on a full state of 0.18.0 and 0.19.0;
   `CleanChatTests` checks what stays in the chat after a run, and that nothing

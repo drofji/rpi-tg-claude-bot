@@ -139,6 +139,94 @@ def faults(method, params, quoted=()):
         yield 6, "another reply keyboard"
 
 
+# Rule 7: no message is higher than 10 lines of a phone. Counted here on what Telegram gets, apart from the bot.
+CHOICES = ("qa:", "rq:", "tk:", "su:", "pj:", "rt:", "rmu:", "rmy:")
+OUTCOMES = "\u2705\u274c\u23ed\u23f3\u26d4\U0001f501\u25b6"
+
+
+def phone_lines(text):
+    return sum((len(line.encode("utf-16-le")) // 2 + 39) // 40 for line in text.split("\n") if line.strip())
+
+
+def shown_height(params):
+    text = params.get("text", "")
+    if any(e["type"] == "expandable_blockquote" for e in params.get("entities", ())):
+        return 3    # send_raw: the whole text is one folded quote
+    if params.get("parse_mode") != "HTML":
+        return phone_lines(text)
+
+    def seen(part):
+        return phone_lines(html.unescape(re.sub(r"<[^>]*>", "", part)))
+    quoted = re.findall(r"<blockquote expandable>(.*?)</blockquote>", text, re.S)
+    rest = re.sub(r"<blockquote expandable>.*?</blockquote>", "", text, flags=re.S)
+    return seen(rest) + sum(min(3, seen(part)) for part in quoted)
+
+
+def buttons_in(params):
+    return [b.get("callback_data", "") for row in params.get("reply_markup", {}).get("inline_keyboard", [])
+            for b in row]
+
+
+def too_high(history, tapped, full):
+    """The calls that break rule 7. tapped: callback data of the user; full: "Long answers: full" is on.
+    Exempt are only what the user opened in full (Read all, More of a request) and, with that setting,
+    the parts of answers: the message with "Details" and the ones sent right before it."""
+    opened = {d.split(":")[1] for d in tapped if d.startswith("rq:") and d.split(":")[2:3] in (["v"], ["m"])}
+    sends = [params for method, params in history if method in ("sendMessage", "editMessageText")]
+    answers, inside = set(), False
+    for n in reversed(range(len(sends))):
+        data = buttons_in(sends[n])
+        inside = any(d.startswith("dt:") for d in data) or inside and not data and "message_id_sent" in sends[n]
+        if full and inside:
+            answers.add(n)
+    for n, params in enumerate(sends):
+        data = buttons_in(params)
+        if n in answers or any(d.startswith("rq:") and d.split(":")[1] in opened for d in data):
+            continue
+        if shown_height(params) > 10 or params.get("text", "").count("<blockquote expandable>") > 1:
+            yield f"rule 7: {shown_height(params)} lines\n    {params.get('text', '')[:600]!r}"
+
+
+def unsaid(history, taps, kept, unedited):
+    """The edits that break rule 8: a message that stays loses its last choice buttons without saying what
+    was chosen or what happened. Exempt are menus, "Asked again below" and, where only the buttons go:
+    - a question withdrawn without an answer: none of its buttons was tapped before;
+    - an old button: the tap was answered with "That is already settled.";
+    - a text edit of this message that failed;
+    - an old question whose text is not known: another message says "Your answer: <that button>"."""
+    shown = {}    # message id -> (text, choice buttons as {data: label})
+    said = [p.get("text", "") for m, p in history if m in ("sendMessage", "editMessageText")]
+    for at, (method, params) in enumerate(history):
+        if method not in ("sendMessage", "editMessageText", "editMessageReplyMarkup"):
+            continue
+        ident = params.get("message_id_sent" if method == "sendMessage" else "message_id")
+        rows = params.get("reply_markup", {}).get("inline_keyboard", [])
+        data = buttons_in(params)
+        text, before = shown.get(ident, ("", {}))
+        if method != "editMessageReplyMarkup":
+            text = params.get("text", "")
+        menu = any(d.startswith("bk:") for d in data)
+        now = {} if menu else {b["callback_data"]: b["text"] for row in rows for b in row
+                               if b.get("callback_data", "").startswith(CHOICES)}
+        shown[ident] = text, now
+        if not before or now or menu or ident not in kept:
+            continue
+        if any(c in text for c in OUTCOMES) or "Asked again below." in text:
+            continue
+        if method == "editMessageReplyMarkup":
+            tapped = [d for when, d in taps if when <= at and d in before]
+            if not tapped and all(d.startswith("qa:") for d in before):
+                continue
+            if tapped and any(m == "answerCallbackQuery" and p.get("text") == "That is already settled."
+                              for m, p in history[at:at + 3]):
+                continue
+            if any(i == ident for _, i in unedited):
+                continue
+            if tapped and any(f"Your answer: {before[d]}" in x for d in tapped for x in said):
+                continue
+        yield f"rule 8: no outcome\n    {method} {text[:600]!r} had {list(before)}"
+
+
 class BotCase(unittest.TestCase):
     env = {}
     unchecked = ()    # numbers of the rules a test may break; say why where this is set
@@ -151,6 +239,17 @@ class BotCase(unittest.TestCase):
         quoted = sorted(echoes + [x for x in typed if len(x) > 10], key=len, reverse=True)
         found = {f"rule {n}: {what}\n    {method} {params.get('text', '')[:300]!r}"
                  for method, params in history for n, what in faults(method, params, quoted) if n not in self.unchecked}
+        with self.tg.cond:
+            taps, unedited = list(self.tg.taps), list(self.tg.unedited)
+            tapped = [d for _, d in taps]
+            kept = {i for i, m in self.tg.chat.items() if not m["deleted"]}
+        config = self.tmp / "state" / "state.json"
+        full = any(d.endswith(":fold:full") for d in tapped) \
+            or config.exists() and '"fold": "full"' in config.read_text()
+        if 7 not in self.unchecked:
+            found |= set(too_high(history, tapped, full))
+        if 8 not in self.unchecked:
+            found |= set(unsaid(history, taps, kept, unedited))
         self.assertFalse(found, "\n".join(sorted(found)[:12]))
 
     def tearDown(self):
@@ -315,8 +414,19 @@ class TaskTests(BotCase):
         self.message("noresult")
         self.said("something broke")
         rid = next(iter(self.state()["retry"]))
-        self.press(f"retry:{rid}", text="⚠️ x")
+        card = self.wait(lambda: next((i for i, m in self.tg.visible("bot") if "something broke" in m["text"]
+                                       and m["buttons"]), None), "error")
+        details = next(b["callback_data"] for row in self.tg.chat[card]["buttons"] for b in row
+                       if b["callback_data"].startswith("dt:"))
+        self.press(f"retry:{rid}", text="⚠️ x", message_id=card)
         self.said("something broke", 2)
+        self.wait(lambda: self.tg.chat[card]["text"].endswith("\U0001f501 Retried"), "noted")
+        self.assertIn("something broke", self.tg.chat[card]["text"])
+        self.assertEqual(self.tg.chat[card]["buttons"], [])
+        self.press(details, text="x", message_id=card)    # an old button brings nothing back
+        self.sync()
+        self.assertTrue(self.tg.chat[card]["text"].endswith("\U0001f501 Retried"))
+        self.assertEqual(self.tg.chat[card]["buttons"], [])
         self.press(f"retry:{rid}")
         self.said("Nothing to retry")
 
@@ -896,11 +1006,14 @@ class DetailsTests(FeatureCase):
         self.assertEqual(len(answers), 2)
         self.assertEqual(self.buttons(self.toggle(answer))[:2], answers)
         self.assertEqual(self.buttons(self.toggle(answer))[:2], answers)
+        details = self.details(answer)
         self.answered("something else")
-        self.wait(lambda: any(p["message_id"] == answer["message_id_sent"]
-                              for p in self.tg.of("editMessageReplyMarkup")), "withdrawn")
-        for _ in range(2):
-            self.assertEqual(self.buttons(self.toggle(answer)), [self.details(answer)])
+        ident = answer["message_id_sent"]
+        self.wait(lambda: self.tg.chat[ident]["text"].endswith("\n\u2705 You wrote: something else"), "noted")
+        self.press(details, text="x", message_id=ident)    # an old button brings nothing back
+        self.sync()
+        self.assertEqual(self.tg.chat[ident]["buttons"], [])
+        self.assertTrue(self.tg.chat[ident]["text"].endswith("You wrote: something else"))
 
     def test_tidy_off_and_open_chat(self):
         answer = self.answered("hello", tidy=False)
@@ -1007,7 +1120,7 @@ class InterfaceTests(FeatureCase):
         self.assertEqual(self.data()[:3], [["sg:-:claude", "sg:-:work"], ["sg:-:habits", "sg:-:git"],
                                            ["sg:-:perm", "sg:-:sess"]])
         self.message("/help")
-        self.assertLessEqual(len(self.last("How it works")["text"].split("\n")), 12)
+        self.assertLessEqual(shown_height({"text": self.last("How it works")["text"], "parse_mode": "HTML"}), 10)
         self.assertEqual(len([t for t in self.tg.texts() if f"new in {VERSION}" in t]), 1)
         self.assertIsNotNone(self.tg.keyboard)
 
@@ -1756,20 +1869,27 @@ class ReviewFixTests(InProcess, unittest.TestCase):
         bot.take_arrivals(self.A, ["x", "y"])
         self.assertEqual([m["message_id"] for m in bot.state["moves"]["m2"]["msgs"]], [1, 2])
 
-    def test_retry_and_continue_leave_the_other_buttons(self):
+    def test_retry_and_continue_take_every_button(self):
         bot = self.bot
         self.patch("submit", lambda *a, **k: None)
-        for name, arg in (("retry", "r1"), ("cont", self.A)):
-            used, other = f"{name}:{arg}", [["Details", "dt:d"]]
+        for name, arg, word in (("retry", "r1", "Retried"), ("cont", self.A, "Continued")):
+            used = f"{name}:{arg}"
             bot.state.update(retry={"r1": {"sid": self.A, "prompt": "p"}}, interrupted={self.A: ["p"]})
-            bot.kept_details["d"] = {"base": [[["Again", used]], *other]}
-            bot.view.source, bot.view.edit = 4, None
-            bot.view.markup = {"inline_keyboard": [[{"text": "Again", "callback_data": used}],
-                                                   [{"text": "Details", "callback_data": "dt:d"}]]}
+            bot.kept_details["d"] = {"sid": self.A, "id": 4, "text": "It stopped.", "open": True, "full": False,
+                                     "base": [[("Again", used)], [("Details", "dt:d")]], "move": None, "facts": {}}
+            bot.view.source, bot.view.edit, bot.view.markup = 4, None, {}
             self.calls.clear()
             bot.action(name, arg)
-            self.assertIn(("set_buttons", 4, [[("Details", "dt:d")]]), self.calls)
-            self.assertEqual(bot.kept_details["d"]["base"], other)
+            sent = next(c for c in self.calls if c[0] == "replace")
+            self.assertEqual(sent[1], 4)
+            self.assertTrue(sent[2].startswith("It stopped.\n") and sent[2].endswith(word), sent)
+            self.assertIn(word, bot.kept_details["d"]["choice"])
+            self.assertEqual(bot.answer_rows("d"), [])    # "Details" brings nothing back
+        # Nothing to start: the buttons stay.
+        self.calls.clear()
+        bot.state["retry"] = {"r2": {"sid": "gone", "prompt": "p"}}
+        bot.action("retry", "r2")
+        self.assertFalse([c for c in self.calls if c[0] in ("replace", "set_buttons")])
 
     def test_rename_stays_with_the_chat_of_its_button(self):
         bot = self.bot
@@ -2548,14 +2668,19 @@ class ApprovalTests(RequestCase):
 
     def test_long_command_is_a_file(self):
         self.start(old_state())
-        view = self.ask_for("asklong", "complete in the file above")
+        view = self.ask_for("asklong", "more characters")
+        self.assertEqual(self.tg.of("sendDocument"), [])
+        self.answer(view, "\U0001f440 Read all")
+        self.wait(lambda: any(d.endswith(":y") for d in self.buttons_of(view)), "opened")
         self.assertIn("x" * 5000, self.tg.of("sendDocument")[0]["body"])
-        self.assertNotIn("xxxx", view["text"])
+        self.assertIn("complete in the file", self.tg.chat[self.ident(view)]["text"])
+        self.assertNotIn("xxxx", self.tg.chat[self.ident(view)]["text"])
+        time.sleep(0.2)
         self.answer(view, "❌ Deny")
         self.said("answer to asklong")
 
     def test_command_that_cannot_be_shown_is_denied(self):
-        self.tg.faults["sendDocument"] = ["400"]
+        self.tg.reject = "Run this command?"
         self.start(old_state())
         self.message("asklong")
         self.said("answer to asklong")
@@ -2642,7 +2767,7 @@ class TimeoutTests(RequestCase):
         view = self.ask_for("askperm", "Run this command?")
         self.said("answer to askperm")
         self.assertIn("No answer in time", self.reply()["message"])
-        self.closed("No answer in time, so it was not allowed.")
+        self.closed("No answer in time, not allowed: ")
         self.said("\U0001f6ab Not allowed: Bash")    # visible in the answer, without a tap
         self.answer(view, "✅ Allow")
         self.sync()
@@ -3571,13 +3696,30 @@ class SessionViewTests(RequestCase):
         self.transcript(SID, ("user", "u" * 400), ("assistant", "```\n" + "a" * 2000), junk=2_100_000)
         self.start(old_state())
         text = self.open()["text"]
-        self.assertIn("<b>👤 You</b>\n<blockquote>" + "u" * 299 + "…</blockquote>", text)
-        self.assertIn("<b>🤖 Claude</b>\n<blockquote expandable>'''\n" + "a" * 100, text)
+        self.assertIn("<blockquote expandable><b>👤 You</b>\n" + "u" * 299 + "…", text)    # too high: one quote
+        self.assertIn("<b>🤖 Claude</b>\n'''\n" + "a" * 100, text)
+        self.assertEqual(text.count("<blockquote expandable>"), 1)
         self.assertIn("'''</blockquote>\n<i>demo \u00b7 ", text)
         self.assertNotIn("ancient", text)
         self.assertLess(len(text), 1900)
         self.tap(f"hist:{SID}")
         self.said("last 3 of 3")
+
+    def test_details_of_a_chat_page(self):
+        self.start(old_state())
+        self.message("hello")
+        self.said("answer to hello")
+        self.idle()
+        view = self.open()
+        self.assertIn(["\U0001f50e Details", "\U0001f4dc History"], self.buttons_of(view))
+        self.press(f"dp:{SID}:1")
+        opened = self.last("Time:")
+        self.assertIn("answer to hello", opened["text"])
+        self.assertEqual(opened["text"].count("<blockquote expandable>"), 1)
+        self.assertIn(f"dp:{SID}:0", self.buttons(opened))
+        self.tg.calls.clear()
+        self.press(f"dp:{SID}:0")
+        self.assertIn(f"dp:{SID}:1", self.buttons(self.last("\U0001f4ac <b>demo")))
 
     def test_working_with_an_earlier_answer(self):
         self.transcript(SID, ("user", "before"), ("assistant", "old answer"))
@@ -3836,7 +3978,7 @@ class SeriesTests(SeriesCase):
         second = self.step("Request 2 of 3", "Blue", "❓")
         self.assertEqual(self.ident(second), ident)
         third = self.step("Request 3 of 3", "❌ Deny")
-        self.assertEqual(self.ident(third), ident)
+        self.assertNotEqual(self.ident(third), ident)    # the question stays with its answer
         self.said("answer to series")
         self.assertEqual(self.results(3), [("r1", "allow"), ("r2", "allow"), ("r3", "deny")])
         self.assertEqual(self.replies(3)[1]["response"]["updatedInput"]["answers"], {"Which colour?": "Blue"})
@@ -3889,8 +4031,11 @@ class SeriesTests(SeriesCase):
     def test_requests_with_files(self):
         self.begin()
         self.series(asked("echo " + "x" * 5000), asked("echo " + "y" * 5000), asked("last"))
-        self.step("Request 1 of 3", "✅ Allow")
-        self.step("Request 2 of 3", "✅ Allow")
+        for number in (1, 2):
+            view = self.step(f"Request {number} of 3", "\U0001f440 Read all")
+            self.wait(lambda: any(d.endswith(":y") for d in self.buttons_of(view)), "opened")
+            time.sleep(0.2)
+            self.press(self.buttons_of(view)[0], text="x", message_id=self.ident(view))
         self.until(lambda: len(self.having("(file)")) <= 1, "first file gone")
         self.step("Request 3 of 3", "✅ Allow")
         self.said("answer to series")
@@ -3904,8 +4049,8 @@ class SeriesTests(SeriesCase):
         first = self.step("Request 1 of 2", "✅ Allow")
         second = self.step("Request 2 of 2", "❌ Deny")
         self.assertNotEqual(self.ident(first), self.ident(second))
-        self.closed("Allowed.")
-        self.closed("Not allowed.")
+        self.closed("Allowed: one")
+        self.closed("Not allowed: two")
         self.assertFalse(self.tg.chat[self.ident(first)]["deleted"] or self.tg.chat[self.ident(second)]["deleted"])
         self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "deny")])
 
@@ -3958,6 +4103,204 @@ class SeriesTests(SeriesCase):
         self.assertNotIn("Always", json.dumps(view))
 
 
+LONG = "\n".join(f"echo {n}" for n in range(40))
+ALLOWING = ("y", "a", "e", "m")
+
+
+class CutRequestTests(SeriesCase):
+    """What is higher than 10 lines cannot be allowed before it was opened."""
+    env = {"TAP_GUARD": "1"}
+
+    def rid(self, view):
+        return self.buttons(view)[0].split(":")[1]
+
+    def codes(self, view):
+        return [d.split(":")[2] for d in self.buttons_of(view)]
+
+    def forge(self, view, codes=ALLOWING):
+        rid = self.rid(view)
+        for code in codes:
+            self.press(f"rq:{rid}:{code}", text="x", message_id=self.ident(view))
+        self.sync()
+
+    def nothing_allowed(self):
+        path = self.tmp / "replies.log"
+        sent = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        self.assertNotIn("allow", [r["response"]["behavior"] for r in sent])
+
+    def open(self, view):
+        self.answer(view, "\U0001f440 Read all")
+        self.wait(lambda: "y" in self.codes(view), "opened")
+
+    def test_cut_then_read_then_allowed(self):
+        self.begin()
+        self.series(asked(LONG, "echo *"))
+        view = self.shown("more lines")
+        self.assertEqual(self.codes(view), ["v", "n"])
+        self.assertNotIn("echo 39", view["text"])
+        self.assertLessEqual(len(view["text"].split("\n")), 10)
+        self.assertIn("\u26a0\ufe0f", view["text"])
+        time.sleep(1.1)
+        self.forge(view)
+        self.toasted("Read it all first.")
+        self.assertEqual(self.codes(view), ["v", "n"])
+        self.nothing_allowed()
+        self.assertEqual(self.state()["config"]["projects"].get("demo", {}).get("rules", []), [])
+        self.open(view)
+        self.assertIn("echo 39", self.tg.chat[self.ident(view)]["text"])
+        self.assertEqual(self.codes(view), ["y", "n", "m"])
+        self.forge(view, ("y",))    # at once: the guard against a double tap
+        self.nothing_allowed()
+        time.sleep(1.1)
+        self.forge(view, ("y",))
+        self.assertEqual(self.results(1), [("r1", "allow")])
+
+    def test_shown_again_it_is_still_cut(self):
+        self.begin()
+        self.series(asked(LONG))
+        view = self.shown("more lines")
+        self.press(f"nd:q:{self.rid(view)}", text="x")
+        self.gone(view)
+        again = [p for p in self.tg.of("sendMessage") if "more lines" in p["text"]]
+        self.assertEqual(len(again), 2)
+        self.assertEqual([d.split(":")[2] for d in self.buttons(again[-1])], ["v", "n"])
+        self.press(f"rq:{self.rid(view)}:n", text="x", message_id=again[-1]["message_id_sent"])
+        self.assertEqual(self.results(1), [("r1", "deny")])
+
+    def test_a_failed_read_all_keeps_it_unread(self):
+        self.begin()
+        self.tg.reject_edit = "echo 39"
+        self.series(asked(LONG))
+        view = self.shown("more lines")
+        self.answer(view, "\U0001f440 Read all")
+        self.toasted("That did not work. Try again.")
+        time.sleep(1.1)
+        self.forge(view)
+        self.assertEqual(self.codes(view), ["v", "n"])
+        self.nothing_allowed()
+
+    def test_a_file_that_cannot_be_sent_keeps_it_unread(self):
+        self.begin()
+        self.tg.faults["sendDocument"] = ["400"]
+        self.series(asked("echo " + "x" * 5000))
+        view = self.shown("more characters")
+        self.answer(view, "\U0001f440 Read all")
+        self.toasted("That did not work. Try again.")
+        time.sleep(1.1)
+        self.forge(view)
+        self.assertEqual(self.codes(view), ["v", "n"])
+        self.nothing_allowed()
+
+    def test_always_does_not_allow_an_unread_one(self):
+        self.begin()
+        self.series(asked("mkdir a", "mkdir *"), asked("mkdir " + LONG, "mkdir *"))
+        first = self.shown("Request 1 of 2")
+        time.sleep(1.1)
+        self.more(first)
+        self.press(self.buttons_of(first)[0], text="x", message_id=self.ident(first))
+        second = self.shown("Request 2 of 2")
+        self.assertEqual(self.ident(second), self.ident(first))
+        self.assertTrue(second["text"].startswith("\u2705 Always allowed: mkdir a\n"), second["text"])
+        self.assertEqual(self.codes(second), ["v", "n"])
+        time.sleep(1.1)
+        self.forge(second)
+        self.assertEqual(self.results(1), [("r1", "allow")])
+        self.assertEqual(len(self.replies(1)), 1)
+
+    def test_a_long_description_alone_does_not_cut(self):
+        self.begin()
+        self.series(["Bash", {"command": "ls", "description": "word " * 60}, {}])
+        view = self.shown("Run this command?")
+        self.assertEqual(self.codes(view), ["y", "n", "m"])
+
+    def test_receipts_hold_the_last_three(self):
+        self.begin()
+        self.series(*[asked(f"make {n}") for n in "abcd"])
+        for n in range(1, 5):
+            view = self.shown(f"Request {n} of 4")
+            if n > 1:
+                before = "abcd"[n - 2]
+                self.assertTrue(view["text"].startswith(f"\u2705 Allowed: make {before}\n"), view["text"])
+            time.sleep(1.1)
+            self.answer(view, "\u2705 Allow")
+        self.until(lambda: self.having("answer to series"), "answer")
+        ident = self.ident(view)
+        last = [p["text"] for p in self.tg.of("editMessageText") if p["message_id"] == ident][-1]
+        self.assertEqual(last, "\n".join(f"\u2705 Allowed: make {n}" for n in "bcd"))
+        self.until(lambda: self.tg.chat[ident]["deleted"], "receipt gone")
+
+    def test_tidy_off_keeps_the_line(self):
+        self.start(old_state(whatsnew=VERSION, tidy=False))
+        self.series(asked(LONG))
+        view = self.shown("more lines")
+        self.open(view)
+        time.sleep(1.1)
+        self.press(self.buttons_of(view)[0], text="x", message_id=self.ident(view))
+        self.until(lambda: self.having("answer to series"), "answer")
+        self.assertTrue(self.tg.chat[self.ident(view)]["text"].startswith("\u2705 Allowed: echo 0"))
+        self.assertEqual(self.tg.chat[self.ident(view)]["buttons"], [])
+        self.assertEqual(self.tg.of("deleteMessage"), [])
+
+
+class KeptQuestionTests(RequestCase):
+    """Claude's questions and plans stay in the chat with what the user answered."""
+
+    def ended(self, view, line):
+        ident = self.ident(view)
+        self.wait(lambda: self.tg.chat[ident]["text"].split("\n")[-1] == line
+                  and not self.tg.chat[ident]["buttons"], f"{line!r}: {self.tg.chat[ident]}")
+        text = self.tg.chat[ident]["text"]
+        self.assertFalse(self.tg.chat[ident]["deleted"])
+        self.assertLessEqual(len(text.split("\n")), 10)
+        self.assertNotIn("until", text)
+        self.assertNotIn("Tap an answer", text)
+        return text
+
+    def test_tapped(self):
+        self.start(old_state())
+        view = self.ask_for("askone linger", "Which colour?")
+        self.answer(view, "Blue", "\u2753")
+        self.assertIn("Which colour?", self.ended(view, "\u2705 Your answer: Blue"))
+
+    def test_typed(self):
+        self.start(old_state())
+        view = self.ask_for("askone linger", "Which colour?")
+        self.message("green **please**")
+        self.ended(view, "\u2705 You wrote: green **please**")
+
+    def test_skipped(self):
+        self.start(old_state())
+        view = self.ask_for("askone linger", "Which colour?")
+        self.answer(view, "Skip", "\u2753")
+        self.ended(view, "\u23ed\ufe0f Skipped")
+
+    def test_plan_approved_and_not(self):
+        self.start(old_state())
+        view = self.ask_for("askplan", "Claude has a plan")
+        self.answer(view, "\u2705 Approve", "\U0001f4cb")
+        self.assertIn("Do the thing.", self.ended(view, "\u2705 Approved"))
+
+    def test_plan_changed(self):
+        self.start(old_state())
+        view = self.ask_for("askplan", "Claude has a plan")
+        self.answer(view, "\U0001f501 Keep planning", "\U0001f4cb")
+        self.said("what should change")
+        self.message("smaller steps")
+        self.ended(view, "\u2705 You wrote: smaller steps")
+
+
+class KeptTimeoutTests(RequestCase):
+    env = {"TIME_FACTOR": "0.0005"}
+
+    def test_no_invented_choice(self):
+        self.start(old_state())
+        view = self.ask_for("askone", "Which colour?")
+        ident = self.ident(view)
+        self.wait(lambda: self.tg.chat[ident]["text"].endswith("\u23f3 No answer in time"), "expired")
+        self.assertEqual(self.tg.chat[ident]["buttons"], [])
+        self.assertNotIn("Your answer", self.tg.chat[ident]["text"])
+
+
 class SeriesTimeTests(SeriesCase):
     env = {"TIME_FACTOR": "0.0007"}    # 1 h -> 2.5 s
 
@@ -3979,7 +4322,7 @@ class SeriesTimeTests(SeriesCase):
         second = self.shown("Request 2 of 2")
         self.assertNotEqual(self.ident(first), self.ident(second))
         self.assertEqual(len(self.replies(1)), 1)
-        self.closed("No answer in time, so it was not allowed.")
+        self.closed("No answer in time, not allowed: ")
         began = time.time()
         self.assertEqual(self.results(2), [("r1", "deny"), ("r2", "deny")])
         self.assertGreater(time.time() - began, 1.5)
@@ -4041,7 +4384,7 @@ class TidyMenuTests(TidyCase):
         self.until(lambda: self.having("answer to /unknown"), "answers")
         self.done()
         self.assertEqual(self.chat("user"), ["hello", "/unknown command"])
-        self.assertEqual(self.having("For all projects"), [])
+        self.assertEqual(self.having("Per project: open it"), [])
         self.assertEqual(len(self.having("answer to")), 2)
 
     def test_typed_input_goes_but_not_after_an_error_or_when_long(self):
@@ -4120,11 +4463,12 @@ class TidyRunTests(TidyCase):
         self.assertEqual([i for i, m in self.tg.visible() if "\u2753" in m["text"]], [ident])
         self.message("my own")
         self.until(lambda: "Waiting for your answer" not in "".join(self.chat()), "going on")
-        self.until(lambda: self.tg.chat[ident]["deleted"], "question removed")
+        self.until(lambda: "You wrote: my own" in self.tg.chat[ident]["text"], "answered")
+        self.assertEqual(self.tg.chat[ident]["buttons"], [])
         self.assertEqual(self.chat("user"), ["askmany linger"])
         self.assertEqual(self.having("Taken as your answer"), [])
         (self.tmp / "release").touch()
-        self.until(lambda: self.having("answer to askmany") and len(self.chat()) == 2, "clean")
+        self.until(lambda: self.having("answer to askmany") and len(self.chat()) == 3, "clean")
         self.assertIn("➡️ One: B\n➡️ Second?: C\n➡️ Third?: my own", self.opened())
 
     def test_permission_shrinks_and_goes_after_the_answer(self):
@@ -4132,7 +4476,8 @@ class TidyRunTests(TidyCase):
         view = self.ask_for("askperm linger", "Run this command?")
         self.assertIn("mkdir abc &amp;&amp; touch x", view["text"])
         self.answer(view, "✅ Allow")
-        self.gone(view)
+        self.until(lambda: self.having("\u2705 Allowed: mkdir abc"), "receipt")
+        self.assertEqual(self.tg.chat[self.ident(view)]["buttons"], [])
         self.until(lambda: len(self.having("⏳ <b>")) == 1, "old progress gone")    # deleted after the new one came
         (self.tmp / "release").touch()
         self.until(lambda: self.having("answer to askperm") and len(self.chat()) == 2, "clean")
@@ -4140,7 +4485,7 @@ class TidyRunTests(TidyCase):
 
     def test_stopped_run_keeps_the_decisions(self):
         self.begin()
-        self.answer(self.ask_for("asklong linger", "complete in the file"), "❌ Deny")
+        self.answer(self.ask_for("asklong linger", "more characters"), "❌ Deny")
         self.until(lambda: not self.asking_left(), "request removed")
         self.until(lambda: not self.having("(file)"), "file gone")
         self.message("/stop")
@@ -4818,15 +5163,17 @@ class RenderTests(InProcess, unittest.TestCase):
         words = " ".join(f"w{n}" for n in range(150))
         text = tidy(f"Result first.\n\n## One\n{words}\n\n```\nrun it\n```\n\n## Two\n{words}\n\nShall I go on?")
         found = fold(text)
-        self.assertTrue(found.startswith("Result first.\n\n**One**\n" + fold_), found[:80])
+        code_ = self.bot.CODE
+        self.assertTrue(found.startswith(f"Result first.\n{fold_}**One**\n{fold_}w0 "), found[:80])
         self.assertTrue(found.endswith("\n\nShall I go on?"))
-        self.assertIn(f"\n```\nrun it\n```\n\n**Two**\n{fold_}w0 ", found)
-        self.assertEqual(found.replace(fold_, "").split(), text.split())
+        self.assertIn(f"\n{fold_}{code_}run it\n{fold_}\n{fold_}**Two**\n{fold_}w0 ", found)
+        self.assertEqual(found.replace(fold_, "").replace(code_, "").split(), text.replace("```", "").split())
         plain_ = fold(tidy("\n\n".join([words[:300]] * 5)))
-        self.assertIn(f"\n\n**More**\n{fold_}", plain_)
-        self.assertEqual(fold("x" * 2000), "x" * 2000)    # one paragraph stays whole
+        self.assertIn(f"\n{fold_}", plain_)
+        self.assertLessEqual(self.bot.height(plain_), self.bot.MAX_LINES)
+        self.assertEqual(fold("x" * 2000), f"{fold_}" + "x" * 2000)    # nothing to cut at: all in the quote
 
-    def test_an_error_answer_is_not_folded(self):
+    def test_a_long_error_answer_is_held_to_ten_lines(self):
         sent, bot = [], self.bot
         deliver = bot.deliver
         scope = vars(bot)
@@ -4835,8 +5182,10 @@ class RenderTests(InProcess, unittest.TestCase):
                                      "offer_retry": lambda sid, prompt, **_: [("Retry", "retry:x")]}):
             for error in (True, False):
                 deliver("none", "p", {"is_error": error, "result": "a.\n\n" + "word\n" * 400}, None, progress, 0)
-        self.assertNotIn(bot.FOLD, sent[0])
-        self.assertIn(bot.FOLD, sent[1])
+        self.assertTrue(sent[0].startswith("\u26a0\ufe0f a."))
+        for found in sent:
+            self.assertIn(bot.FOLD, found)
+            self.assertLessEqual(bot.height(found), bot.MAX_LINES - 1)
 
     def test_long_folded_section_splits_into_valid_parts(self):
         text = self.bot.fold("Start.\n\n## Big\n" + "**bold** `code` 😀 words here\n" * 600 + "😀" * 5000)
@@ -4851,6 +5200,109 @@ class RenderTests(InProcess, unittest.TestCase):
         self.assertEqual("".join(parts).count("😀"), text.count("😀"))
 
 
+class HeightTests(InProcess, unittest.TestCase):
+    """At most MAX_LINES lines on a phone, one folded quote, nothing lost."""
+
+    def words(self, text):
+        for mark_ in (self.bot.FOLD, self.bot.QUIET, self.bot.RAW, self.bot.CODE, "> ", "```"):
+            text = text.replace(mark_, " ")
+        return [w for w in text.split() if w != ">"]
+
+    def quotes(self, text):
+        found = self.bot.to_html(text)
+        parsed = Balanced(found)
+        self.assertEqual((parsed.bad, parsed.open), ([], []), found)
+        return found.count("<blockquote expandable>")
+
+    def sentences(self, n, start=0):
+        return " ".join(f"Sentence number {i} is here." for i in range(start, start + n))
+
+    def test_counting(self):
+        height, fold_ = self.bot.height, self.bot.FOLD
+        self.assertEqual(height("a\n\n\nb"), 2)
+        self.assertEqual(height("x" * 40), 1)
+        self.assertEqual(height("x" * 81), 3)
+        self.assertEqual(height("\U0001f600" * 21), 2)    # counted as Telegram counts
+        self.assertEqual(height("```sh\nls\npwd\n```"), 2)
+        self.assertEqual(height("\n".join([fold_ + "a"] * 9)), 3)
+        self.assertEqual(height(f"a\n{fold_}b\nc"), 3)
+        self.assertEqual(height(f"> **{'x' * 40}**\n\ue001`{'y' * 40}`"), 2)
+        self.assertEqual(height("[x](https://example.com/" + "a" * 80 + ")"), 1)
+        self.assertEqual(height(f"{fold_}{self.bot.CODE}ls\n> {self.bot.RAW}**x**"), 2)
+
+    def test_fold_long_paragraph_headings_code_and_question(self):
+        text = self.bot.tidy(f"{self.sentences(20)}\n\n## Steps\n- one\n- two\n\n```sh\nmake all\nmake test\n```\n\n"
+                             f"## Rest\n{self.sentences(20, 20)}\n\nShall I go on?")
+        found = self.bot.fold(text)
+        self.assertEqual(self.words(found), self.words(text.replace("```sh", "")))
+        self.assertLessEqual(self.bot.height(found), self.bot.MAX_LINES)
+        self.assertEqual(self.quotes(found), 1)
+        self.assertTrue(found.startswith("Sentence number 0 is here."))
+        self.assertTrue(found.split(self.bot.FOLD)[0].rstrip().endswith("."), found[:300])
+        self.assertTrue(found.endswith("\n\nShall I go on?"))
+        self.assertIn("<code>make all\nmake test</code>", self.bot.to_html(found))
+
+    def test_a_long_question_keeps_its_last_sentence(self):
+        text = f"Done.\n\n{self.sentences(20)} Shall I go on?"
+        found = self.bot.fold(text)
+        self.assertTrue(found.endswith("\n\nShall I go on?"), found)
+        self.assertEqual(self.words(found), self.words(text))
+
+    def test_fit(self):
+        fit, fold_ = self.bot.fit, self.bot.FOLD
+        for text in ("short\n> a", self.sentences(3)):
+            self.assertEqual(fit(text), text)
+        long_ = "\n".join(f"line {n}" for n in range(30))
+        self.assertEqual(fit(long_, full=True), long_)
+        text = f"{long_}\n\n{fold_}hidden\n\n\u2705 Your answer: yes\n\n\ue001demo \u00b7 chat"
+        found = fit(text)
+        self.assertEqual(fit(found), found)
+        self.assertEqual(self.quotes(found), 1)
+        self.assertEqual(self.words(found), self.words(text))
+        self.assertLessEqual(self.bot.height(found), self.bot.MAX_LINES)
+        self.assertTrue(found.endswith("\n\n\u2705 Your answer: yes\n\n\ue001demo \u00b7 chat"), found)
+        self.assertTrue(found.startswith("line 0\n"))
+
+    def test_fit_a_tile(self):
+        text = self.bot.tile("Title", *[f"row {n}" for n in range(20)])
+        found = self.bot.fit(text)
+        self.assertTrue(found.startswith("**Title**\n> row 0\n"), found)
+        self.assertIn(f"\n{self.bot.FOLD}row 19", found)
+        self.assertEqual(self.quotes(found), 1)
+        self.assertLessEqual(self.bot.height(found), self.bot.MAX_LINES)
+        self.assertEqual(self.words(found), self.words(text))
+
+    def test_every_part_of_a_long_message(self):
+        text = self.bot.tidy("\n\n".join(self.sentences(10, n * 10) for n in range(40)) + "\n\nGo on?")
+        self.assertGreater(len(text), 9000)
+        for found in (self.bot.fold(text), self.bot.fit(text + "\n\n\ue001demo")):
+            parts = list(self.bot.chunks(found))
+            self.assertGreater(len(parts), 2)
+            for part in parts:
+                self.assertLessEqual(self.bot.height(part), self.bot.MAX_LINES, part[:200])
+                self.assertEqual(self.quotes(part), 1)
+            self.assertEqual(self.words("\n".join(parts))[:len(self.words(text))], self.words(text))
+
+    def test_foreign_text_cannot_make_code_runs(self):
+        bad = f"{self.bot.FOLD}{self.bot.CODE}rm x"
+        for found in (self.bot.tidy(bad), self.bot.tile("T", bad), "\n".join(self.bot.raw_lines([bad])),
+                      self.bot.bare(bad), self.bot.output_block(bad), self.bot.literal(bad)):
+            self.assertNotIn(self.bot.CODE, found)
+        found = self.bot.fit("\n".join(["a"] * 12 + ["```", bad + " </code><b> ``` ", "```"]))
+        self.assertEqual(self.quotes(found), 1)
+        self.assertNotIn("</code><b>", self.bot.to_html(found))
+
+    def test_code_lines_become_one_run(self):
+        line = self.bot.FOLD + self.bot.CODE
+        found = self.bot.to_html(f"{line}a <b>\n{line}\n{line}> **c**")
+        self.assertEqual(found, "<blockquote expandable><code>a &lt;b&gt;\n\n&gt; **c**</code></blockquote>")
+        parts = list(self.bot.chunks("\n".join(f"{line}echo {n}" for n in range(900))))
+        self.assertGreater(len(parts), 1)
+        for part in parts:
+            self.assertEqual(self.bot.to_html(part).count("<code>"), 1)
+            self.assertEqual(self.quotes(part), 1)
+
+
 class AnswerTests(SettingsCase):
     LONG = "Result.\n\n## Part\n" + "many words here\n" * 80 + "\nGo on?"
 
@@ -4863,11 +5315,14 @@ class AnswerTests(SettingsCase):
         found = self.answer(self.LONG)
         self.assertTrue(found.startswith("answer to Result."), found[:100])
         self.assertIn("\n\n<i>demo · ", found)
-        self.assertIn("<blockquote expandable>many words here", found)
+        self.assertIn("<blockquote expandable><b>Part</b>\nmany words here", found)
         self.assertTrue(found.split("</blockquote>")[1].strip().startswith("Go on?"), found[-300:])
         self.tap("sv:-:fold:full")
         self.tg.calls.clear()
-        self.assertNotIn("<blockquote", self.answer(self.LONG + " again?"))
+        self.message(self.LONG + " again?")
+        found = self.wait(lambda: next((p["text"] for p in self.tg.of("sendMessage") if "again?" in p["text"]), None),
+                          "full answer")    # the earlier question is only edited
+        self.assertNotIn("<blockquote", found)
 
     def test_refused_quotes_then_plain_text(self):
         self.start(old_state(whatsnew=VERSION, kb=2, carrier=1))
@@ -5945,6 +6400,185 @@ class ReplyButtonTests(ButtonCase):
         self.assertEqual(len(self.claude_calls()), 1)
 
 
+class AnswerChoiceTests(ButtonCase):
+    """What the user chose or wrote stays as the last line of the question, without any button."""
+
+    def shown(self, message):
+        with self.tg.cond:
+            found = self.tg.chat[message["message_id_sent"]]
+            return found["text"], [b["callback_data"] for row in found["buttons"] for b in row]
+
+    def ends(self, message, line):
+        self.wait(lambda: self.shown(message)[0].endswith("\n" + line), f"{line!r} in {self.shown(message)}")
+        text, buttons = self.shown(message)
+        self.assertEqual(buttons, [])
+        return text
+
+    def ask(self, labels="Yes | No"):
+        self.start(old_state())
+        return self.answer(f"Commit and push?\n[[reply: {labels}]]")
+
+    def work(self):
+        return [p["text"] for p in self.tg.of("sendMessage") + self.tg.of("editMessageText")
+                if p["text"].startswith("\u23f3")]
+
+    def test_tap_stays_as_the_last_line(self):
+        found = self.ask()
+        details = found["reply_markup"]["inline_keyboard"][-1][-1]["callback_data"]
+        self.tap_answer(found, "Yes")
+        self.tap_answer(found, "Yes")    # a double tap sends nothing twice
+        text = self.ends(found, "\u2705 Your answer: Yes")
+        self.assertIn("Commit and push?", text)
+        self.wait(lambda: len(self.claude_calls()) == 2, "claude")
+        self.idle()
+        self.press(details, text="x", message_id=found["message_id_sent"])    # an old button
+        self.tap_answer(found, "No")
+        self.sync()
+        self.ends(found, "\u2705 Your answer: Yes")
+        self.assertEqual(len(self.claude_calls()), 2)
+        self.assertFalse([t for t in self.work() if "Your answer" in t])
+
+    def test_typed_text_is_shortened_and_shown_as_written(self):
+        found = self.ask()
+        secret = "a1" * 12
+        self.message(f"no *wait* [x](http://a.b) `c`\npassword={secret} " + "more words " * 20)
+        self.wait(lambda: "You wrote:" in self.shown(found)[0], "noted")
+        text, buttons = self.shown(found)
+        line = text.split("\n")[-1]
+        self.assertTrue(line.startswith("\u2705 You wrote: no *wait* [x](http://a.b) 'c' "), line)
+        self.assertTrue(line.endswith("\u2026"), line)
+        self.assertNotIn(secret, text)
+        self.assertLess(len(line), 80)
+        self.assertEqual(buttons, [])
+        self.wait(lambda: len(self.claude_calls()) == 2, "claude")
+
+    def test_automatic_prompt_and_stop_invent_no_choice(self):
+        found = self.ask()
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        state["jobs"] = [{"id": "j1", "sid": SID, "at": 1, "prompt": "scheduled work", "kind": "user"}]
+        self.start(state)
+        self.wait(lambda: len(self.claude_calls()) == 2, "job")
+        self.wait(lambda: not any(d.startswith("qa:") for d in self.shown(found)[1]), "buttons gone")
+        text, buttons = self.shown(found)
+        self.assertNotIn("\u2705 ", text)
+        self.assertEqual([d[:3] for d in buttons], ["dt:"])
+        self.idle()
+        second = self.answer("Push now?")
+        self.message("/stop")
+        self.wait(lambda: not self.state()["replies"], "stopped")
+        self.wait(lambda: not any(d.startswith("qa:") for d in self.shown(second)[1]), "stop")
+        self.assertNotIn("\u2705 ", self.shown(second)[0])
+
+    def old(self, found, details):
+        """The question as an earlier version stored it: without "rid"."""
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        del state["replies"][SID]["rid"]
+        if not details:
+            (self.tmp / "state" / "details.json").write_text("{}")
+        self.start(state)
+
+    def test_question_of_an_earlier_version(self):
+        found = self.ask()
+        self.old(found, True)
+        self.tap_answer(found, "Yes")
+        self.ends(found, "\u2705 Your answer: Yes")
+
+    def test_question_without_stored_details(self):
+        found = self.ask()
+        self.old(found, False)
+        self.tap_answer(found, "Yes")
+        self.wait(lambda: len(self.claude_calls()) == 2, "claude")
+        self.wait(lambda: any("Your answer: Yes" in t for t in self.work()), "work message")
+        self.assertFalse(any(d.startswith("qa:") for d in self.shown(found)[1]))
+
+    def test_the_edit_fails(self):
+        found = self.ask()
+        self.tg.reject_edit = "Your answer:"
+        self.tap_answer(found, "Yes")
+        self.wait(lambda: len(self.claude_calls()) == 2, "claude")
+        self.wait(lambda: not self.shown(found)[1], "no buttons")
+
+    def test_a_long_question_stays_short(self):
+        self.start(old_state())
+        label = "Only commit, do not push anything yet"
+        found = self.answer("\n".join(f"Line {n} of the result" for n in range(20))
+                            + f"\nShall I go on now?\n[[reply: {label} | No]]")
+        self.tap_answer(found, label)
+        text = self.ends(found, f"\u2705 Your answer: {label}")
+        self.assertIn("<blockquote expandable>", text)
+        self.assertIn("Line 19", text)
+        shown = re.sub(r"<blockquote expandable>.*?</blockquote>", "q\nq\nq", text, flags=re.S)
+        lines_ = html.unescape(re.sub(r"<[^>]*>", "", shown)).split("\n")
+        self.assertLessEqual(sum(-(-len(x) // 40) for x in lines_), 10, text)
+
+
+class ChoiceUnitTests(InProcess, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.bot.state["sessions"]["s"] = {"project": "demo", "title": "t", "created": 1, "updated": 1}
+        self.bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    def entry(self, **more):
+        return {"sid": "s", "id": 4, "text": "Go on?", "base": [[["Details", "dt:r"]]], "open": False,
+                "move": None, "facts": {"decisions": []}, **more}
+
+    def test_open_questions_keep_their_details(self):
+        b = self.bot
+        b.kept_details.update(a=self.entry(id=1), b=self.entry(id=2))
+        b.kept_details.update({f"n{n}": self.entry(id=100 + n) for n in range(b.DETAILS_KEPT)})
+        b.state["replies"] = {"s": {"rid": "a"}, "t": {"message_id": 2}}
+        with b.lock:
+            b.save_details()
+        self.assertTrue({"a", "b"} <= set(b.kept_details))
+        self.assertEqual(len(b.kept_details), b.DETAILS_KEPT + 2)
+
+    def test_a_question_whose_text_is_gone_still_loses_its_buttons(self):
+        b = self.bot
+        question = {"rid": "r", "message_id": 4, "rows": [], "token": "x"}
+        with mock.patch.object(b, "question_rid", return_value="r"), \
+                mock.patch.object(b, "set_buttons") as set_buttons:
+            b.end_question(question, "\u2705 You wrote: yes")
+        set_buttons.assert_called_once_with(4, [])
+
+    def test_a_decision_after_the_choice(self):
+        b = self.bot
+        b.kept_details["r"] = self.entry(choice="\u2705 Your answer: Yes")
+        progress = b.Progress()
+        progress.sid, progress.last = "s", "r"
+        progress.choices = ["\u2705 Allowed: ls"]
+        with mock.patch.object(b, "replace") as replace:
+            b.add_late_decisions(progress)
+        replace.assert_not_called()
+        self.assertEqual(b.state["decided"]["s"], ["\u2705 Allowed: ls"])
+        self.assertEqual(b.answer_rows("r"), [])
+        self.assertTrue(b.details_text(b.kept_details["r"]).endswith("Go on?\n\u2705 Your answer: Yes"))
+
+    def test_the_answer_before_the_message_has_its_id(self):
+        b = self.bot
+        b.kept_details["r"] = self.entry(id=None)
+        with mock.patch.object(b, "replace", return_value=True) as replace:
+            b.close_answer("r", "\u2705 You wrote: x")    # it waits in the outbox
+            replace.assert_not_called()
+            b.view.source, b.view.late = 9, False
+            with mock.patch.object(b, "say_toast"):
+                b.toggle_details("r")    # an old button below what was sent later
+        self.assertEqual(replace.call_args.args[0], 9)
+        self.assertEqual(replace.call_args.args[2], [])
+
+    def test_the_line(self):
+        b = self.bot
+        line = b.choice_line("You wrote", "**a** ```\n" + "\U0001f600" * 80)
+        self.assertLessEqual(b.height(line), 2)
+        self.assertNotIn("`", line)
+        self.assertNotIn("\n", line)
+
+
 class ReplyTextTests(InProcess, unittest.TestCase):
     def test_fallback_in_three_languages(self):
         yes_no = self.bot.yes_no
@@ -6391,7 +7025,8 @@ class OfferTests(OfferCase):
                          [(False, False), (False, False), (False, True)])
         card = next(i for i, m in self.tg.visible("bot") if "Also for shop?" in m["text"])
         self.tap_offer("x")
-        self.wait(lambda: self.tg.chat[card]["deleted"], "card removed")
+        self.wait(lambda: self.tg.chat[card]["text"].startswith("\u274c Not now: shop: "), "one line")
+        self.assertEqual((self.tg.chat[card]["buttons"], self.tg.chat[card]["deleted"]), ([], False))
         self.assertEqual(self.state()["offers"], {})
         self.assertGreaterEqual(len(self.tg.of("deleteMessage")), 3)
         self.press("pj:00000000:s:0")
@@ -7821,6 +8456,37 @@ class PilotPureTests(InProcess, unittest.TestCase):
         self.assertEqual(len(sent), 1)
         self.assertIn("commit tasks #1, #2 and push", sent[0])
 
+    def test_the_digest_keeps_its_text_and_says_what_was_tapped(self):
+        b = self.bot
+        data = f"ap:c:{b.key('demo')}"
+        rows = [[["\U0001f4be Commit and push demo (2)", data]], [["\U0001f514 Needs you", "needs"]]]
+        b.state["digests"]["9"] = {"text": "\U0001f319 **2 tasks done, not committed**", "rows": rows, "lines": []}
+        b.view.source, b.view.edit, b.view.markup = 9, None, {}
+        with mock.patch.object(b, "replace", return_value=True) as replace:
+            b.tap_digest("demo")
+            b.tap_digest("demo")    # a second tap adds nothing
+        replace.assert_called_once()
+        ident, text, left = replace.call_args.args
+        self.assertEqual((ident, left), (9, [[["\U0001f514 Needs you", "needs"]]]))
+        self.assertIn("2 tasks done", text)
+        self.assertTrue(text.endswith("You tapped: Commit and push demo (2)"), text)
+
+    def test_the_digest_says_everything_once_also_after_the_tap(self):
+        b = self.bot
+        for stuck in (1, 12):
+            b.state["pilot"].update(digest=0, report=[
+                {"project": "demo", "id": 1, "title": "First", "kind": "done"},
+                *({"project": "demo", "id": 50 + n, "title": f"Stuck{n}", "kind": "stuck", "why": "no"}
+                  for n in range(stuck))])
+            with mock.patch.object(b, "send", return_value={"message_id": 9}) as send, \
+                    mock.patch.object(b, "next_card"), mock.patch.object(b, "PILOT_NIGHT", False):
+                b.pilot_digest(False)
+            text = send.call_args.args[0]
+            self.assertLessEqual(b.height(text), b.MAX_LINES)
+            for word in ("#1 First", *(f"#{50 + n} Stuck{n}:" for n in range(stuck))):
+                self.assertEqual(text.count(word), 1, text)
+            self.assertEqual(b.state["digests"]["9"]["text"], text)
+
     def test_three_failures_pause(self):
         b = self.bot
         for n in range(3):
@@ -8423,9 +9089,18 @@ class CardCase(TaskFlowCase):
         return sorted(d.split(":")[1] for d in buttons if d.startswith("nd:"))
 
 
+def settled(case, ident, part):
+    """The card is one short line without buttons, and it stays."""
+    case.wait(lambda: part in plain_of(case.tg.chat[ident]["text"]) and not case.tg.chat[ident]["buttons"],
+              f"settled {part!r}")
+    message = case.tg.chat[ident]
+    case.assertFalse(message["deleted"])
+    lines_ = plain_of(message["text"]).split("\n")
+    case.assertTrue(all(len(x) <= 80 for x in lines_), lines_)
+    return lines_
+
+
 class ReviewCardTests(CardCase):
-    def gone(self, ident):
-        self.wait(lambda: self.tg.chat[ident]["deleted"], "card settled")
 
     def test_a_close_card_is_settled_once_the_version_is_closed(self):
         self.begin()
@@ -8435,7 +9110,7 @@ class ReviewCardTests(CardCase):
         self.file.write_text(json.dumps(data))
         self.message("hello")
         self.noted("are done")
-        self.gone(self.tap_card("are done", "rmcy:"))
+        settled(self, self.tap_card("are done", "rmcy:"), "is closed")
 
     def test_later_version_settles_the_plan_card(self):
         self.begin()
@@ -8446,7 +9121,7 @@ class ReviewCardTests(CardCase):
         card = self.tap_card("Plan for #1", "rmv:")
         self.assertFalse(self.tg.chat[card]["deleted"])    # nothing has moved yet
         self.tap_card("Move it to which version?", "rmm:")
-        self.gone(card)
+        settled(self, card, "Moved to version")
 
 
 class CardTests(CardCase):
@@ -8493,9 +9168,10 @@ class CardTests(CardCase):
                                                          {"project": "web", "prompt": "Add a link"}]))
         self.message("offerprojects")
         card = self.tap_card("Also for 2 projects?", "pj:")    # "Start all"
-        self.wait(lambda: self.tg.chat[card]["deleted"], "card removed")
+        lines_ = settled(self, card, "Started in web")
+        self.assertEqual(lines_, ["\u2705 Started in shop: Add a cart", "\u2705 Started in web: Add a link"])
         self.wait(lambda: len(self.claude_calls()) == 3, "both")
-        self.assertFalse([t for t in self.tg.texts() if "Started in" in t])
+        self.assertFalse([t for t in self.tg.texts("sendMessage") if "Started in" in t])
         self.message("offerprojects")
         ident, message = self.card("Also for 2 projects?")
         self.press(next(d for d in (b["callback_data"] for r in message["buttons"] for b in r)
@@ -8514,14 +9190,14 @@ class CardTests(CardCase):
         self.assertIn(text.strip(), plain_of(idea["text"]))
         first = self.tap_card("Export as a table", "su:")
         self.said("Saved as #1")
-        self.assertTrue(self.tg.chat[first]["deleted"])
+        self.assertEqual(settled(self, first, "Added"), ["\u2705 Added: #1 Export as a table"])
         ident = next(k for k, v in self.state()["suggestions"].items() if v["title"] == "A night mode")
         self.press(f"nd:s:{ident}")
         _, night = self.card("A night mode")
         self.press(f"su:{ident}:n", message_id=next(i for i, _ in self.bot_messages("A night mode")))
         self.wait(lambda: "Not added: A night mode" in [p.get("text") for p in self.tg.of("answerCallbackQuery")],
                   "toast")
-        self.wait(lambda: not self.bot_messages("A night mode"), "removed")
+        settled(self, self.bot_messages("A night mode")[-1][0], "Not added: A night mode")
 
     def test_tidy_off_keeps_the_card_without_buttons(self):
         self.start(old_state(whatsnew=VERSION, tidy=False))
@@ -8572,7 +9248,8 @@ class CardTests(CardCase):
         data["tasks"][0]["plan"]["steps"].pop()
         self.file.write_text(json.dumps(data))
         self.press(f"rmy:{DEMO}:1:{digest[:8]}", message_id=last)
-        self.wait(lambda: all(self.tg.chat[i]["deleted"] for i in recorded["ids"]), "removed")
+        settled(self, last, "Plan approved: #1")
+        self.assertTrue(all(self.tg.chat[i]["deleted"] for i in recorded["ids"][:-1]))
 
 
 class CheckCardTests(CardCase):
@@ -8598,6 +9275,30 @@ class CheckCardTests(CardCase):
         self.assertFalse([t for t in self.tg.texts() if "answer to Check task" in t])
         self.assertEqual(len(self.bot_messages("is done.")), 1)
         self.assertTrue(self.bot_messages("is done.")[0][1]["silent"])
+
+    def test_a_commit_tap_hides_the_buttons_until_it_asks_again(self):
+        self.repo()
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        card = self.tap_card("Commit and push?", "tk:")
+
+        def edits():
+            return [p for p in self.tg.of("editMessageText") if p["message_id"] == card]
+        self.wait(lambda: any("You tapped: Commit and push" in p["text"] and not self.buttons(p)
+                              for p in edits()), "tapped")
+        # The run committed nothing: the buttons come back with the question.
+        self.wait(lambda: self.tg.chat[card]["buttons"] and "You tapped" not in self.tg.chat[card]["text"],
+                  "asks again", timeout=20)
+
+    def test_a_tap_stays_as_the_last_line(self):
+        self.approved("roadmapplan:1 verdict:1:see")
+        self.message("taskdone:1")
+        self.phase("user")
+        card = self.tap_card("Please check", "tk:")
+        self.wait(lambda: any("You tapped: Correct" in p["text"] and not self.buttons(p)
+                              for p in self.tg.of("editMessageText") if p["message_id"] == card), "tapped")
+        self.said("is done.")
 
     def test_stop_from_the_card_and_it_rings_once(self):
         (self.tmp / "release").touch()
@@ -8635,6 +9336,76 @@ class CheckCardTests(CardCase):
         self.assertTrue(message["silent"])    # its own check: it follows the answer
         time.sleep(1)
         self.assertEqual([i for i, _ in self.bot_messages("Commit and push?")], [ident])
+
+
+class SettledCardTests(CardCase):
+    def offered(self, **extra):
+        (self.tmp / "home" / "projects" / "web").mkdir()
+        (self.tmp / "offer.json").write_text(json.dumps([{"project": "shop", "prompt": "Add a cart " * 40},
+                                                         {"project": "web", "prompt": "Add a link"}]))
+        self.start(old_state(whatsnew=VERSION, **extra))
+        self.message("offerprojects")
+        self.noted("Also for 2 projects?")
+        self.idle()
+        return self.card("Also for 2 projects?")[0]
+
+    def offer_data(self, rest):
+        return f"pj:{next(iter(self.state()['offers']))}:{rest}"
+
+    def test_an_offer_keeps_its_open_entries(self):
+        card = self.offered()
+        self.press(self.offer_data("s:0"), message_id=card)
+        self.wait(lambda: "Started in shop" in self.tg.chat[card]["text"], "one started")
+        message = self.tg.chat[card]
+        self.assertIn("Add a link", message["text"])
+        self.assertTrue(message["buttons"])
+        self.press(self.offer_data("x:0"), message_id=card)
+        lines_ = settled(self, card, "Not now: web")
+        self.assertEqual(len(lines_), 2)
+        self.assertIn("Started in shop", lines_[0])
+
+    def test_a_failed_edit_gives_a_notice_with_the_line(self):
+        card = self.offered()
+        self.tg.reject_edit = "Not now"
+        self.press(self.offer_data("x:0"), message_id=card)
+        self.said("Not now: shop")
+        self.wait(lambda: self.tg.chat[card]["deleted"], "old card")
+
+    def test_a_failed_edit_without_tidy_only_takes_the_buttons(self):
+        card = self.offered(tidy=False)
+        self.tg.reject_edit = "Not now"
+        self.press(self.offer_data("x:0"), message_id=card)
+        self.said("Not now: shop")
+        self.wait(lambda: not self.tg.chat[card]["buttons"], "no buttons")
+        self.assertFalse(self.tg.chat[card]["deleted"])
+
+    def test_the_plan_card_is_short_and_complete(self):
+        self.begin()
+        self.add_task("A rather long title of a task " * 3)
+        data = self.data_()
+        plan = {"goal": "A long goal " * 30, "acceptance": [f"point {n}" for n in range(8)], "steps": ["a", "b"],
+                "out_of_scope": [], "assumptions": [], "open_questions": []}
+        data["tasks"][0].update(plan=plan, status="planned")
+        self.file.write_text(json.dumps(data))
+        self.message("hello")
+        _, message = self.card("Plan for #1")
+        head, _, rest = message["text"].partition("<blockquote expandable>")
+        self.assertIn("done when: 8", plain_of(head).lower())
+        self.assertLessEqual(sum(max(1, -(-len(x) // 40)) for x in plain_of(head).split("\n") if x), 6)
+        self.assertEqual(message["text"].count("<blockquote"), 1)
+        for value in ("point 7", plan["goal"].strip(), data["tasks"][0]["title"].strip()):
+            self.assertIn(value, plain_of(rest))
+
+    def test_old_cards_from_state_still_settle(self):
+        offer = {"sid": SID, "project": "demo", "created": time.time(), "shown": True, "message_id": 41, "read": [],
+                 "items": [{"project": "shop", "prompt": "Add a cart", "sid": None}]}
+        (self.tmp / "home" / "projects" / "shop").mkdir(exist_ok=True)
+        self.start(old_state(whatsnew=VERSION, offers={"abcd1234": offer}))
+        self.press("pj:abcd1234:x:0", message_id=41)
+        self.wait(lambda: any("Not now: shop: Add a cart" in p["text"] and p.get("message_id") == 41
+                              for p in self.tg.of("editMessageText")), "line")
+        self.press("retry:gone", message_id=42)
+        self.said("Nothing to retry.")
 
 
 class CardTermTests(TermbotCase):
@@ -8755,7 +9526,7 @@ class PageTests(RoadmapCase):
         self.tg.calls.clear()
         self.press(f"gl:{DEMO}", message_id=self.state()["nav"]["id"])
         self.wait(lambda: "Pull failed" in self.menu()[0], "result")
-        self.assertIn("<pre>", self.menu()[0])
+        self.assertRegex(self.menu()[0], "<(pre|code)>")    # in the folded quote it is a code run
         self.assertFalse([p for p in self.tg.of("sendMessage") if p.get("disable_notification")
                           and "Pull failed" in p["text"]])
 
@@ -8780,8 +9551,9 @@ class CleanChatTests(SeriesCase):
         self.begin()
         self.everything()
         answers = ["answer to series suggest", "answer to and then this"]
-        self.until(lambda: len(self.chat("bot")) == 3, "clean chat")
+        self.until(lambda: len(self.chat("bot")) == 4, "clean chat")
         bot = self.chat("bot")
+        self.assertIn("\u2705 Your answer: Red", bot.pop(0))    # the question stays
         self.assertEqual([t.split("\n")[0] for t in bot[:2]], answers)
         self.assertIn("Export as a table", bot[2])
         self.assertEqual(self.chat("user"), ["series suggest", "and then this"])
@@ -8886,7 +9658,7 @@ class DecisionKeptTests(TidyCase):
         self.begin()
         view = self.ask_for(word, "Run this command?")
         self.answer(view, "\u2705 Allow")
-        self.gone(view)
+        self.wait(lambda: not self.tg.chat[self.ident(view)]["buttons"], "decided")
 
     def test_usage_limit(self):
         self.allow("askperm quota")
@@ -8952,7 +9724,7 @@ class AfterAnswerTests(TidyCase):
     env = {"MENU_GRACE": "1.5"}
 
     def menus(self):
-        return self.having("For all projects")
+        return self.having("Per project: open it")
 
     def running_with_menu(self):
         self.begin()
@@ -8997,6 +9769,7 @@ class AfterAnswerTests(TidyCase):
         self.press("newproj")
         self.press("nk:local")
         self.until(lambda: self.having("Send the name"), "asked")
+        self.until(lambda: self.state().get("input"), "noted")    # the page is recorded, so the answer marks it
         self.answered()
         time.sleep(1.9)
         self.assertTrue(self.having("Send the name"))
@@ -9022,7 +9795,9 @@ class AfterAnswerTests(TidyCase):
         view = self.shown("plan")
         document = self.tg.of("sendDocument")[0]["message_id_sent"]
         self.press(self.buttons(view)[0], text="x", message_id=self.ident(view))
-        self.until(lambda: self.tg.chat[document]["deleted"], "plan file removed")
+        ident = self.ident(view)    # the plan stays, and with it the file that holds it
+        self.until(lambda: self.tg.chat[ident]["text"].endswith("\u2705 Approved"), "approved")
+        self.assertFalse(self.tg.chat[ident]["deleted"] or self.tg.chat[document]["deleted"])
 
 
 class PageFileTests(ProjectCase):

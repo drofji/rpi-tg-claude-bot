@@ -148,18 +148,35 @@ starts with Claude's own text and ends with a quiet line: project, chat title an
 time. `🔎 Details` opens the decisions, changed files, number of commands and
 helpers, steps and limits inside that message; a second tap closes it. While open
 it can also offer `↪️ Open chat` and `↩️ Wrong chat`. The last 30 are kept.
-Limits show below the text only from 80 %. Errors start with `⚠️`, are never
-folded and offer `🔁 Retry`.
+Limits show below the text only from 80 %. Errors start with `⚠️` and offer
+`🔁 Retry`. After `Retry`, `▶️ Continue` or `🔁 Send again` the message stays,
+ends with a line such as `🔁 Retried` and has no buttons any more.
 
-An answer of more than 900 characters or 22 lines shows its beginning; the rest
-is in parts that open with a tap, one per heading. Code stays outside them, so it
-can be copied, and a closing question stays visible. Shell commands arrive as
-monospace text that copies with a tap, without a final newline or a leading `$`.
-Settings → Chats → `Long answers` → `full` shows everything open.
+A message takes at most 10 lines of a phone (estimated at 40 characters a line).
+A longer answer shows its beginning, then one collapsed part that opens with a
+tap, then its closing question. Code that does not fit at the top is inside that
+part and still copies with a tap. Pages work the same way: what matters stays in
+sight (the state, the target of an action, warnings), the long rest is in the
+collapsed part. An open `Details` that would be too high shows the first line of
+the answer and the facts; closing it brings the answer back. A chat page has its
+own `🔎 Details` for the last answer. A long prompt opened with `👀 Read` is
+collapsed too. Permission requests are never folded (see
+[Approvals and questions](#approvals-and-questions)). Shell commands arrive as monospace text
+that copies with a tap, without a final newline or a leading `$`.
+Settings → Chats → `Long answers` → `full` shows answers with everything open.
 
 After an answer at most one **card** follows: a plan to approve, work for other
 projects, an idea or a finished version. It says how many more wait in
-`🔔 Needs you`.
+`🔔 Needs you`. A plan card shows the title, the start of the goal and short
+counts; the complete plan is in one part that opens with a tap.
+
+A decided card (also the question where a message belongs) becomes one short
+line with your choice and its target, such as `✅ Plan approved: #12 Title`,
+without buttons, and stays in the chat. An offer for several projects gets one
+such line per handled project and keeps its other entries until all are
+handled. The card of a task check and the summary of the autopilot stay with
+their text and end with `✅ You tapped: ...`; buttons only come back with a new
+question.
 
 ## Answer buttons
 
@@ -171,9 +188,13 @@ question gets `Yes` / `No` (also in Russian or German). Open questions and "or"
 questions get none.
 
 A tap sends the answer, with the question quoted, to the chat that asked,
-also if another one is active. The buttons stop counting as soon as that chat
-gets a new message or answer or is deleted, and none are shown while messages
-are still waiting. Switch: Settings → Working habits → `Answer buttons` (on by
+also if another one is active. The message stays, ends with
+`✅ Your answer: ...` and has no buttons any more. If you write to that chat
+instead, it ends with `✅ You wrote: ...` (shortened, passwords and tokens
+that are easy to recognise hidden). The buttons also go, without such a line,
+when a scheduled or other automatic message starts, on Stop, with a new answer
+or when the chat is deleted, and none are shown while messages are still
+waiting. Switch: Settings → Working habits → `Answer buttons` (on by
 default, can differ per project).
 
 ## Replies
@@ -266,8 +287,9 @@ On by default (Settings → Chats → Tidy chat). It keeps the chat short:
 - There is one menu: a new one removes the old one. Tapped button texts,
   commands and short answers to the bot's own questions are removed once they
   worked. Short remarks replace each other.
-- A decided request, question or card is removed. The decisions are listed in
-  `Details` of the answer; a stopped or failed task keeps them there too. After a
+- A decided permission request shrinks to one line and is removed with the
+  answer; a decided card stays as one line. Claude's questions and plans stay with your
+  answer. The decisions are listed in `Details` of the answer; a stopped or failed task keeps them there too. After a
   usage limit or a restart they are in `Details` of that message, and for a task
   check on its card.
 - When an answer arrives, an open menu closes. One you used in the last minute
@@ -284,7 +306,7 @@ On by default (Settings → Chats → Tidy chat). It keeps the chat short:
 Your messages to Claude, its answers and warnings are never removed. Telegram
 lets bots delete messages only for 48 hours; an older menu just loses its
 buttons. Switched off, nothing is deleted: decided cards and old progress
-messages keep a short last line.
+messages keep a short last line, further parts of a card only lose buttons.
 
 ## Settings
 
@@ -520,24 +542,36 @@ forms such as `git -C folder ...`.
 
 ## Approvals and questions
 
-A permission request is one short question with the complete command or change
-(long ones as a file): `✅ Allow`, `❌ Deny` and `More …`. More shows exactly what
-`✅ Always` would store (only if Claude suggests a rule), `✏️ Deny and say why`
-and `⬅️ Back`. Only a button gives permission, never a text message. `Settings` →
-`Permissions` → `Approvals` → `deny automatically` turns the questions for
-permission off. A decided request is removed (with Tidy chat off it keeps a note)
-and listed in `Details` of the answer.
+A permission request is one short question with the complete command or change:
+`✅ Allow`, `❌ Deny` and `More …`. More shows exactly what `✅ Always` would
+store (only if Claude suggests a rule), `✏️ Deny and say why` and `⬅️ Back`.
 
-Several requests of one chat come one at a time in one message, marked
-`Request 2 of 3`. The next one's time limit starts when it is shown, and a tap
-right after it appears is ignored. `Always` also allows waiting requests covered
-by the stored rules. Stopping the task denies all of them. Without the tidy chat
-each request gets its own message, still one after the other.
+If the complete request does not fit in 10 lines, you only see its start, how
+much is missing, `👀 Read all` and `❌ Deny`. There is no way to allow it before
+it was opened: `Read all` shows everything in that message (from 2500 characters
+on, and for text with code fences, as a file), and only then `Allow` and `More …`
+appear. The bot refuses other callbacks too, and `Always` of another request
+never allows one you have not opened.
+
+Only a button gives permission, never a text message. `Settings` → `Permissions`
+→ `Approvals` → `deny automatically` turns the questions for permission off. A
+decided request shrinks to a line such as `✅ Allowed: make build`. With the tidy
+chat one message holds the last 3 such lines and goes when the answer arrives;
+everything stays in `Details`.
+
+Several requests of one chat come one at a time, marked `Request 2 of 3`. After a
+permission request the next one takes over its message, with the decision as its
+first line. The next one's time limit starts when it is shown, and a tap right
+after it appears is ignored. `Always` also allows waiting requests covered by the
+stored rules. Stopping the task denies all of them. Without the tidy chat each
+request gets its own message, still one after the other.
 
 Claude's questions come one at a time with a button per option, `Own answer` and
 `Skip`; a plain text message answers a question of the active chat. Claude is
 asked to keep them short. A plan can be approved to go on in Auto or asking
-before commands (both only for this task), or sent back with a comment.
+before commands (both only for this task), or sent back with a comment. Questions
+and plans stay in the chat: the buttons go and the last line says what you
+answered. If nobody answered in time, it says so.
 
 Without an answer a request is denied after the `Answer time limit` (default
 1 h). A chat with an open question keeps no place among the parallel ones and
