@@ -266,6 +266,7 @@ SECRETS = (
      r"\1***"),
     (re.compile(r"(?i)(bearer\s+)[\w.~+/=-]+"), r"\1***"),
     (re.compile(r"(https?://)[^/\s@]+@"), r"\1***@"),
+    (re.compile(r"(?<!\d)\d{6,12}:[\w-]{30,}"), "***"),    # a Telegram bot token
 )
 ROADMAP_HELP = """usage: --roadmap CMD
   list [-v VERSION] [--all]      show ID      close-check VERSION
@@ -1208,7 +1209,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.21.0"
+__version__ = "0.22.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -1247,6 +1248,9 @@ PROGRESS_IDLE = number("PROGRESS_IDLE", 15.0)     # edit at least this often (ru
 IDLE_CLOSE = number("IDLE_CLOSE", 0.3)            # quiet time after an answer before stdin is closed
 BACKGROUND_TIME = number("BACKGROUND_TIME", 3600.0)    # longest silence of background work
 TIME_FACTOR = number("TIME_FACTOR", 1.0)          # shortens the answer and task limits in tests
+LIMIT_STOP = 0.99          # from this share of a usage window no request goes to Claude
+LIMIT_DELAY = 20 * 60      # and after its reset the bot waits this long
+HELD = -1.0                # what a run returns that did not start because of the limit
 MENU_GRACE = number("MENU_GRACE", 60.0)          # a menu used this recently stays after an answer
 TAP_GUARD = number("TAP_GUARD", 1.0)              # a new request in the same message ignores taps this long
 ALLOWED = int(os.environ["ALLOWED_USER"])
@@ -1254,7 +1258,7 @@ TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-s
 
 # Never handed to child processes.
 PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_DIRECTORY",
-               "TELEGRAM_API", "COMMIT_CHECK", "MAX_PARALLEL", "TASK_EVERY", "PUSH_POLL",
+               "TELEGRAM_API", "COMMIT_CHECK", "MAX_PARALLEL", "TASK_EVERY", "PUSH_POLL", "TOUCH_GRACE",
                "TERMBOT_SOCKET", "TERMBOT_POLL", "ROUTE_MODEL",
                "PILOT_EVERY", "PILOT_NIGHT", "TAP_GUARD", "MENU_GRACE")
 
@@ -1429,7 +1433,8 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "answer": ("How long a question waits for you before it counts as no.", {}),
     "termbot": ("Commands only you may run also go to the term bot. You approve them there.",
                 {"on": "sent when the term bot is there", "off": "only written in the chat"}),
-    "cleanup": ("Chats unused for 12 hours are deleted with their history.", {}),
+    "cleanup": ("Chats without a task leave the list after 2 hours, all are deleted after 12 hours "
+                "without use.", {}),
     "queue": ("Messages sent while Claude works wait until the task ends. All at once: Claude gets them together. "
               "Later ones count more. One by one: each gets its own answer.", {}),
     "fold": ("Long answers show their start. Tap to open the rest.",
@@ -1505,12 +1510,14 @@ Claude asks for permission with buttons. Stop ends a running task.
 Menu has tasks, projects, autopilot, later, usage and settings.
 Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.
 You can also send files and voice messages."""
-WHATS_NEW = """**What's new in 0.21.0**
+WHATS_NEW = """**What's new in 0.22.0**
 Answers start with the text, the rest is behind Details.
 Four fixed buttons and one menu. Conversations are now Chats.
 One card at a time, everything else waits in Needs you.
 Only answers, questions and errors make a sound.
-Permissions are one short question, with Always under More."""
+Permissions are one short question, with Always under More.
+Finished chats leave the list by themselves.
+Near the usage limit messages wait and go on 20 minutes after the reset."""
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -2505,7 +2512,7 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("replies", {}), ("handoffs", {}), ("offers", {}), ("inbox", []),
                     ("routes", {}), ("moves", {}), ("routed", {}), ("opened", 0),
                     ("checks", {}), ("suggestions", {}), ("pilot", {}), ("week_use", {}), ("active_at", 0),
-                    ("review", {}), ("pages", []), ("nostyle", ""), ("cards", {}), ("memory", {}), ("nav", {}),
+                    ("review", {}), ("limit_pause", {}), ("pages", []), ("nostyle", ""), ("cards", {}), ("memory", {}), ("nav", {}),
                     ("kb", 0), ("asks", {}), ("decided", {}), ("menu_files", [])):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
@@ -2535,10 +2542,16 @@ state["memory"] = {k: v for k, v in state["memory"].items()
 for name, empty in (("paused", ""), ("run", None), ("trees", {}), ("skip", {}), ("fails", 0), ("report", []),
                     ("digest", 0)):
     state["pilot"].setdefault(name, empty)
+if not isinstance(state["limit_pause"], dict):
+    state["limit_pause"] = {}
+state["limit_pause"] = {k: v for k, v in state["limit_pause"].items()
+                        if type(v) in (int, float) and 0 < v < time.time() + 9 * 86400}
 if state["progress"] not in DETAILS:
     state["progress"] = "normal"
 if "whatsnew" not in state and not state["sessions"]:
     state["whatsnew"] = __version__    # a new installation has nothing to compare with
+for found in state["sessions"].values():
+    found.pop("close_due", None)    # of versions up to 0.20
 queues = state["queues"]    # session id -> waiting prompts
 uploads = state["uploads"]  # session id -> files to mention in the next message
 
@@ -3269,9 +3282,8 @@ def touch(sid):
     with lock:
         s = state["sessions"].get(sid)
         if s:
-            s["seen"] = time.time()
+            s["seen"] = s["touched"] = time.time()
             s.pop("closed", None)    # any use opens it again
-            s.pop("close_due", None)
             save()
         return bool(s)
 
@@ -3412,6 +3424,7 @@ def record_usage(found):
             if known and (reset is None and known > time.time() or reset and abs(reset - known) < 600):
                 reset = known
             state["usage"][name] = {"utilization": used, "resetsAt": reset, "at": time.time()}
+            note_pause(name, used, reset)
             if name == "seven_day":
                 note_week(old.get("utilization"), used)
             level = 95 if used >= 0.95 else 80 if used >= 0.8 else 0
@@ -3425,6 +3438,67 @@ def record_usage(found):
         save()
     if warnings:    # sent aside: the caller may be reading Claude's output
         threading.Thread(target=notice, args=("\n".join(warnings),), daemon=True).start()
+
+
+def note_pause(name, used, reset):
+    """Close or open the gate for one window after a reading. Call with the lock held."""
+    pause, now = state["limit_pause"], time.time()
+    for old in [k for k, v in pause.items() if v + LIMIT_DELAY <= now]:
+        del pause[old]
+    held = pause.get(name)
+    if reset and reset > now + 9 * 86400:    # no window is that long
+        reset = None
+    if LIMIT_STOP <= used <= 2:
+        if reset and reset > now:
+            pause[name] = reset
+        elif not reset and (not held or held <= now):
+            pause[name] = now + 1800
+    elif held and reset and abs(reset - held) < 600:    # a reading of a new window changes nothing
+        del pause[name]
+
+
+def stored_pause():
+    """Close the gate at once for what the last start had read: an older version did not note it."""
+    usage = state["usage"] if isinstance(state["usage"], dict) else {}
+    for name in WINDOWS:
+        window = usage.get(name)
+        if not isinstance(window, dict):
+            continue
+        used, reset = window.get("utilization"), window.get("resetsAt")
+        if type(used) in (int, float) and type(reset) in (int, float) and time.time() < reset < time.time() + 9 * 86400:
+            note_pause(name, used, reset)
+
+
+stored_pause()
+
+
+def limit_hit(until):
+    """A run was refused: other sessions wait as well."""
+    with lock:
+        state["limit_pause"]["hit"] = max(until, state["limit_pause"].get("hit", 0))
+        save()
+
+
+def limit_until(now=None):
+    """When requests may go to Claude again, or 0."""
+    now = now or time.time()
+    with lock:
+        ends = [reset + LIMIT_DELAY for reset in state["limit_pause"].values()]
+    return max((end for end in ends if end > now), default=0)
+
+
+def pause_line():
+    until = limit_until()
+    return f"\u23f8 Paused until {when(until).replace('today ', '')}: new messages wait." if until else ""
+
+
+def usage_tick():
+    """Near the limit the numbers have to be fresh while there is work."""
+    with lock:
+        high = any(percent >= 90 for _, percent, _ in usage_windows())
+        active = bool(running or state["jobs"])
+    if high and active:
+        refresh_usage()
 
 
 def note_week(before, used):
@@ -3570,8 +3644,9 @@ def show_usage(note=""):
         text.append("No data yet.")
     elif state["usage"].get("at"):
         text.append(f"Data from {duration(time.time() - state['usage']['at'])} ago.")
-    if note:
-        text.append(note)
+    for extra in (pause_line(), note):
+        if extra:
+            text.append(extra)
     show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("\U0001f4c8 Statistics", "stats:7")],
                            back()], "usage", page="usage")
 
@@ -4741,8 +4816,14 @@ def end_progress(progress, done, reporter):
         retire_progress(message_id, "\u2714 Finished.")
 
 
-def submit(sid, prompt, announce=True, line=None, move=None):
-    """announce: the user wrote it. line: what the work message says about it. move: it was routed."""
+def limit_jobs(sid):
+    """The waiting prompts of a session, next first. Call with the lock held."""
+    return sorted((j for j in state["jobs"] if j["sid"] == sid and j["kind"] == "limit"), key=lambda j: j["at"])
+
+
+def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False):
+    """announce: the user wrote it. line: what the work message says about it. move: it was routed.
+    force: the user starts it although the pause is not over. due: it is the next of the waiting ones."""
     with lock:
         if sid not in state["sessions"]:
             return
@@ -4755,7 +4836,7 @@ def submit(sid, prompt, announce=True, line=None, move=None):
         if sid not in state["sessions"]:
             return
         state["sessions"][sid].pop("closed", None)
-        state["sessions"][sid].pop("close_due", None)
+        state["sessions"][sid].pop("touched", None)    # the grace of an opened chat ends with a message
         queued = sid in running
         s, run_ = state["sessions"][sid], state["pilot"]["run"]
         mine = bool(s.get("pilot"))
@@ -4768,7 +4849,18 @@ def submit(sid, prompt, announce=True, line=None, move=None):
         beside = run_ and not mine and s["project"] == run_["project"] and not run_.get("mixed")
         if beside:
             run_["mixed"] = True
-        if queued:
+        earlier = limit_jobs(sid)
+        # Nothing overtakes what already waits for the limit.
+        wait = not force and bool(earlier and not due or not queued and limit_until())
+        if wait and mine:
+            if run_:
+                run_["outcome"] = "limit"
+        elif wait:
+            at = max(limit_until(), time.time())
+            if earlier:
+                at = min(at, earlier[0]["at"] - 0.001) if due else max(at, earlier[-1]["at"] + 0.001)
+            add_job(sid, at, prompt, "limit")
+        elif queued:
             queues.setdefault(sid, []).append(prompt)
         else:
             running[sid] = None
@@ -4780,6 +4872,11 @@ def submit(sid, prompt, announce=True, line=None, move=None):
         save()
     if beside:
         notice(f"\U0001f319 Autopilot is working on #{run_['id']} here too.", [[("⏸ Pause it", "ap:p")]])
+    if wait:
+        tapped = getattr(view, "source", None) and not earlier
+        if not mine and (announce or tapped):
+            say_held(sid, at, "Your message is saved" if announce else "It is saved", move)
+        return
     if queued:
         if announce:
             with lock:
@@ -4807,7 +4904,7 @@ def submit(sid, prompt, announce=True, line=None, move=None):
         send("⏳ An update is being installed. Your message runs after the restart.",
              [undo_rows(sid, move)] if move else None, about=sid)
         return
-    threading.Thread(target=worker, args=(sid, prompt), daemon=True).start()
+    threading.Thread(target=worker, args=(sid, prompt, force), daemon=True).start()
 
 
 def offer_retry(sid, prompt, text="🔁 Retry"):
@@ -4899,7 +4996,7 @@ def take_arrivals(sid, prompts):
     return taken
 
 
-def worker(sid, prompt):
+def worker(sid, prompt, force=False):
     batch = []    # the queued messages that make up the prompt
     while prompt is not None and not closing:
         until = None
@@ -4908,8 +5005,13 @@ def worker(sid, prompt):
             silent = pilot_marked(sid)    # an unattended run sends nothing
             save()
         try:
-            until = run(sid, prompt, batch)
-            if until:
+            until, force = run(sid, prompt, batch, force), False
+            if until == HELD:
+                with lock:
+                    at = limit_until() or time.time()
+                    hold_queue(sid, at, (prompt, [prompt]))
+                say_held(sid, at, "Your message is saved", sound=True)
+            elif until:
                 hold_for_limit(sid, prompt, *until)
         except Exception as e:
             log("run failed:", repr(e))
@@ -4937,6 +5039,15 @@ def worker(sid, prompt):
                 state["sessions"][sid]["seen"] = time.time()
             slots.discard(sid)
             slot_free.notify_all()
+            held = 0
+            if queues.get(sid) and limit_until():    # in the same block that would start them
+                at = limit_until()
+                if not pilot_marked(sid):
+                    held = hold_queue(sid, at)
+                else:
+                    queues.pop(sid)
+                    if state["pilot"]["run"]:
+                        state["pilot"]["run"]["outcome"] = "limit"
             batch = next_batch(sid, queues.get(sid))
             prompt = joined(batch)
             if prompt is None:
@@ -4944,6 +5055,11 @@ def worker(sid, prompt):
                 running.pop(sid, None)
                 state["running"].pop(sid, None)
             save()
+        if held:
+            try:
+                say_held(sid, at, "Your messages are saved" if held > 1 else "Your message is saved")
+            except Exception as e:
+                log("limit note not sent:", repr(e))
         if prompt is None:    # before the report: a verification counts as work at once
             try:
                 if not cut:    # before task_step: an open check is the card
@@ -4954,6 +5070,10 @@ def worker(sid, prompt):
                 task_step(sid, ran=True)
             except Exception as e:
                 log("task step failed:", repr(e))
+            try:
+                sweep_sessions(sid)
+            except Exception as e:
+                log("sweep failed:", repr(e))
         report()
         if silent and prompt is None:
             pilot_tick(now=True)
@@ -4999,7 +5119,7 @@ def lines(proc, done):
         yield buffer.decode("utf-8", "replace")
 
 
-def run(sid, prompt, batch=()):
+def run(sid, prompt, batch=(), force=False):
     s = state["sessions"][sid]
     is_command = prompt.startswith("/")
     with lock:
@@ -5010,6 +5130,7 @@ def run(sid, prompt, batch=()):
         full = len(slots) >= MAX_PARALLEL
     progress = progresses[sid] = Progress()
     progress.pilot, progress.sid = bool(s.get("pilot")), sid
+    progress.ungated = force
     # What the user writes to such a session is answered as usual.
     progress.quiet = not progress.pilot and (task_binding(sid) or {}).get("phase") == "check" \
         and (prompt == CONTINUE or prompt.startswith(("Check task #", "Report the verdict of task #")))
@@ -5052,9 +5173,12 @@ def run(sid, prompt, batch=()):
         until = follow(sid, prompt, s, progress)
         if not until:
             return None
-        with lock:    # it runs again later, with the same undo
-            kept = [{**a, "prompt": prompt} for a in progress.arrivals if a["move"]]
+        with lock:    # it runs again later, with the same undo and, if it did not even start, the same lines
+            kept = [{**a, "prompt": prompt} for a in progress.arrivals
+                    if a["move"] or until == HELD and a.get("keep")]
             arrivals[sid] = kept + arrivals.get(sid, [])
+        if until == HELD:    # its decisions stay noted in "decided"
+            return until
         carried_ = take_carried(sid)    # before a term bot note can take them
         return until, progress, progress.take_decisions()[0], carried_
     except Exception as e:
@@ -5078,6 +5202,8 @@ def follow(sid, prompt, s, progress):
             slot_free.wait(0.5)
         if sid not in stopped:
             slots.add(sid)
+    if sid not in stopped and not progress.ungated and limit_until():    # it closed while waiting for a slot
+        return pilot_over(sid, "limit") if progress.pilot else HELD
     progress.note = "Claude is working …"
 
     project = s["project"]
@@ -5256,6 +5382,10 @@ def follow(sid, prompt, s, progress):
         was_stopped = sid in stopped
         why = stop_notes.get(sid)
     waits = limited and not credits and (result is None or result.get("is_error"))
+    until = None
+    if waits:
+        until = max(reset, time.time() + 60) if reset else time.time() + 1800
+        limit_hit(until)
     if proc:
         numbers = result or {}
         spent = numbers.get("usage") if isinstance(numbers.get("usage"), dict) else {}
@@ -5269,12 +5399,12 @@ def follow(sid, prompt, s, progress):
     if progress.pilot:    # nothing is sent: the outcome is kept for the autopilot
         outcome = progress.cut or ("stopped" if was_stopped else "limit" if waits
                                    else "error" if result is None or result.get("is_error") else "ok")
-        return pilot_over(sid, outcome, progress.denied, (reset or time.time() + 1800) if waits else None)
+        return pilot_over(sid, outcome, progress.denied, until)
     if progress.quiet:    # the card of the check tells how it went; a usage limit is still told
         if result is not None and not sent:
             deliver(sid, prompt, result, compacted, progress, start)    # only noted
         if waits and not was_stopped:
-            return max(reset or 0, time.time() + 60) if reset else time.time() + 1800
+            return until
         return
     if was_stopped:
         if why:
@@ -5284,7 +5414,7 @@ def follow(sid, prompt, s, progress):
             finish_message(sid, "⛔ Stopped.", [], progress, start)
         return
     if waits:
-        return max(reset or 0, time.time() + 60) if reset else time.time() + 1800
+        return until
     note = f"⚠️ Background work was ended: {task_names(ended)}" if ended else ""
     if result is None:
         text = "\n".join(noise) or f"code {proc.returncode}"
@@ -6348,44 +6478,80 @@ def add_job(sid, at, prompt, kind="user"):
         save()
 
 
-def hold_for_limit(sid, prompt, until, progress, decisions, carried_):
-    """Resume this session, then its waiting messages, once the limit resets."""
-    first = resume_prompt(sid, prompt)
+def hold_queue(sid, at, first=None):
+    """Turn the waiting prompts of a session into jobs for the limit, ahead of those it has already.
+    first: (prompt, the prompts it stands for) that goes before them. Call with the lock held."""
+    waiting, groups, later = queues.pop(sid, []), [first] if first else [], limit_jobs(sid)
+    while waiting:
+        batch = next_batch(sid, waiting)
+        groups.append((joined(batch), batch))
+    for n, (p, parts) in enumerate(groups):
+        for a in arrivals.get(sid, []):    # they are found again by the prompt that will run
+            if a["prompt"] in parts:
+                a["prompt"] = p
+        add_job(sid, at + n / 1000, p, "limit")
+    for n, job in enumerate(later, len(groups)):
+        job["at"] = max(job["at"], at + n / 1000)
+    save()
+    return len(groups)
+
+
+def say_held(sid, at, what, move=None, sound=False):
+    """Tell that something waits for the limit; the message goes when the first job of the session starts."""
     with lock:
-        waiting, groups = queues.pop(sid, []), [(first, [prompt])]
-        while waiting:
-            batch = next_batch(sid, waiting)
-            groups.append((joined(batch), batch))
-        for n, (p, parts) in enumerate(groups):
-            for a in arrivals.get(sid, []):    # they are found again by the prompt that will run
-                if a["prompt"] in parts:
-                    a["prompt"] = p
-            add_job(sid, until + 30 + n / 1000, p, "limit")
-        move = next((a["move"] for a in reversed(arrivals.get(sid, [])) if a["move"] in state["moves"]), None)
-    minutes = max(1, round((until + 30 - time.time()) / 60))
-    hours, minutes = divmod(minutes, 60)
-    left = f"{hours} h {minutes} min" if hours else f"{minutes} min"
-    said = f"The usage limit is reached. I go on by myself {when(until + 30)} (in {left})."
-    rows = [[("⏰ Later", "jobs")]] + ([undo_rows(sid, move)] if move else [])
-    with lock:    # the run that goes on lists them in its answer too
-        job = next((j for j in reversed(state["jobs"]) if j["sid"] == sid and j["kind"] == "limit"
-                    and j["prompt"] == first), None)
-        if job and carried_:
-            job["decided"] = carried_
-            save()
-    if decisions:    # their requests are gone from the chat
-        msg = message_with_details(sid, f"⏸ {said}", rows, progress, progress.start, decisions, True)[0]
-    else:
-        msg = send(f"⏸ {label(sid)}\n{said}", rows, about=sid, sound=True)
+        move = move or next((a["move"] for a in reversed(arrivals.get(sid, [])) if a["move"] in state["moves"]), None)
+    left = at - time.time()
+    goes = f"goes {when(at)} (in {duration(left + 30)})" if left > 0 else "goes after the ones that wait"
+    head = f"\u23f8 {label(sid)}\nUsage limit almost reached. " if sound else "\u23f8 Usage limit almost reached. "
+    note_job(sid, send(f"{head}{what} and {goes}.", [[("⏰ Later", "jobs")]]
+                       + ([undo_rows(sid, move)] if move else []), about=sid, sound=sound))
+
+
+def note_job(sid, msg):
     with lock:
-        job = next((j for j in state["jobs"] if j["sid"] == sid and j["kind"] == "limit"), None)
+        job = next((j for j in limit_jobs(sid) if not j.get("note")), None)
         if msg and job:
             job["note"] = msg["message_id"]
             save()
 
 
+def hold_for_limit(sid, prompt, until, progress, decisions, carried_):
+    """Resume this session, then its waiting messages, once the limit has reset and a while has passed."""
+    first = resume_prompt(sid, prompt)
+    with lock:
+        at = max(until + LIMIT_DELAY, limit_until())
+        hold_queue(sid, at, (first, [prompt]))
+        move = next((a["move"] for a in reversed(arrivals.get(sid, [])) if a["move"] in state["moves"]), None)
+        # The run that goes on lists them in its answer too.
+        job = next((j for j in limit_jobs(sid) if j["prompt"] == first), None)
+        if job and carried_:
+            job["decided"] = carried_
+            save()
+    said = f"The usage limit is reached. I go on by myself {when(at)} (in {duration(at - time.time() + 30)})."
+    rows = [[("⏰ Later", "jobs")]] + ([undo_rows(sid, move)] if move else [])
+    if decisions:    # their requests are gone from the chat
+        msg = message_with_details(sid, f"⏸ {said}", rows, progress, progress.start, decisions, True)[0]
+    else:
+        msg = send(f"⏸ {label(sid)}\n{said}", rows, about=sid, sound=True)
+    note_job(sid, msg)
+
+
+def note_job_decisions(job):
+    """A job goes: what it carried is noted again, so that the next run of the chat lists it, whenever
+    that starts. Call with the lock held."""
+    if job.get("decided"):
+        state["decided"][job["sid"]] = state["decided"].get(job["sid"], []) + job["decided"]
+
+
 def start_due_jobs():
     with lock:
+        until = limit_until()
+        if until and any(j["kind"] == "limit" and j["at"] <= time.time() for j in state["jobs"]):
+            early = sorted((j for j in state["jobs"] if j["kind"] == "limit" and j["at"] < until),
+                           key=lambda j: j["at"])
+            for n, j in enumerate(early):    # their order stays
+                j["at"] = until + n / 1000
+            save()
         due = sorted((j for j in state["jobs"] if j["at"] <= time.time()), key=lambda j: j["at"])
     if not due:
         return
@@ -6403,8 +6569,7 @@ def start_due_jobs():
                     continue
                 resumed.add(j["sid"])
             state["jobs"].remove(j)
-            if j.get("decided"):    # the run lists them, whenever it starts
-                state["decided"][j["sid"]] = state["decided"].get(j["sid"], []) + j["decided"]
+            note_job_decisions(j)
             touch(j["sid"])    # without its job the session must not look unused
             start.append(j)
             if j["kind"] == "limit":
@@ -6421,7 +6586,33 @@ def start_due_jobs():
             else:
                 word = "Scheduled" if j["kind"] == "user" else "Going on"
                 line = f"{word}: {shorten(' '.join(hide_secrets(visible(j['prompt'])).split()), 80)}"
-            submit(j["sid"], j["prompt"], announce=False, line=line)
+            submit(j["sid"], j["prompt"], announce=False, line=line, due=j["kind"] == "limit")
+
+
+def start_waiting(ident):
+    """The user starts a job that waits for the limit, without waiting for the end of the pause."""
+    with lock:
+        job = next((j for j in state["jobs"] if j["id"] == ident and j["kind"] == "limit"), None)
+        if job:
+            job = limit_jobs(job["sid"])[0]    # the order of a session stays
+        reached = [reset for reset in state["limit_pause"].values() if reset > time.time()]
+        busy_ = job and job["sid"] in running
+        if job and not reached and not busy_:
+            state["jobs"].remove(job)
+            note_job_decisions(job)
+            touch(job["sid"])
+            save()
+    if not job:
+        return show_jobs(0, "Already started or removed.")
+    if reached:
+        return notice(f"The usage limit is still reached. It goes {when(job['at'])}.", about=job["sid"])
+    if busy_:
+        return notice("This chat is still working.", about=job["sid"])
+    if state["tidy"] and job.get("note"):
+        remove_message(job["note"])
+    line = f"Going on: {shorten(' '.join(hide_secrets(visible(job['prompt'])).split()), 80)}"
+    submit(job["sid"], job["prompt"], announce=False, line=line, force=True)
+    show_jobs(0, "\u25b6\ufe0f Started.")
 
 
 def announce_update():
@@ -6446,7 +6637,7 @@ def announce_update():
 def scheduler():
     while True:
         time.sleep(TICK)
-        for step in (flush_outbox, start_due_jobs, announce_update, cleanup_sessions,
+        for step in (flush_outbox, usage_tick, start_due_jobs, announce_update, cleanup_sessions,
                      expire_requests, expire_tasks, close_idle_menu, task_tick, pilot_watch, pilot_tick,
                      review_tick):
             try:
@@ -6539,10 +6730,16 @@ def job_words(job):
     return visible(job["prompt"])
 
 
+def jobs_size():
+    """Entries of the Later page: a waiting one has a start button too, and a menu keeps at most 10."""
+    return 3 if any(j["kind"] == "limit" for j in state["jobs"]) else PAGE
+
+
 def show_jobs(page=0, note=""):
     jobs = sorted(state["jobs"], key=lambda j: j["at"])
-    shown, nav, count, page = paginate(jobs, page, "jobs")
-    first = page * PAGE + 1
+    size = jobs_size()
+    shown, nav, count, page = paginate(jobs, page, "jobs", size=size)
+    first = page * size + 1
     notes = {"limit": " (after limit)", "update": " (after update)", "termbot": " (term bot result)"}
     listed = [f"{n}. {when(j['at'])} · {label(j['sid'])}{notes.get(j['kind'], '')}\n{job_words(j)[:200]}"
               for n, j in enumerate(shown, first)]
@@ -6551,7 +6748,10 @@ def show_jobs(page=0, note=""):
             "Choose a time, then write the message." if times else "Open a chat to choose a time here.",
             "Or use /in 5h Text, /at 18:30 Text."]
     removing = [(f"🗑 {n}", f"jobdel:{j['id']}") for n, j in enumerate(shown, first)]
-    rows = times + [removing[i:i + 3] for i in range(0, len(removing), 3)] + nav + [back()]
+    starting = [(f"\u25b6\ufe0f {n}", f"jobrun:{j['id']}")
+                for n, j in enumerate(shown, first) if j["kind"] == "limit"]
+    rows = times + [group[i:i + 3] for group in (starting, removing) for i in range(0, len(group), 3)]
+    rows += nav + [back()]
     show((f"{note}\n" if note else "") + "\n".join(text) + "".join(f"\n\n{entry}" for entry in listed), rows,
          page=("jobs", f"jobs:{page}"))
 
@@ -6838,7 +7038,7 @@ def show_menu():
     chat_ = bare(label(cur)) if cur in state["sessions"] else "none"
     working = f"{len(busy_)} chat{'' if len(busy_) == 1 else 's'}" if busy_ else None
     text = [tile("☰ **Menu**", fact("Chat", chat_), fact("Working", working) if working else None,
-                 fact("Limits", limits) if limits else None)]
+                 fact("Limits", limits) if limits else None, pause_line() or None)]
     found = len(needs_items())
     if found:
         text.append(f"\U0001f514 {found} thing{'' if found == 1 else 's'} need{'s' if found == 1 else ''} you")
@@ -7740,17 +7940,6 @@ def show_projects(page=0):
     show(text, rows, page=("projects", f"projs:{page}"))
 
 
-def busy_mark(sid):
-    """❓ waits for the user, ⏳ works, "" neither."""
-    if any(item["sid"] == sid for item in list(requests.values())):
-        return "❓"
-    return "⏳" if sid in running else ""
-
-
-def icon_legend(sids):
-    return "\n⏳ working\n❓ needs your answer" if any(busy_mark(sid) for sid in sids) else ""
-
-
 def used_at(s):
     return max(s.get("seen", 0), s["updated"])
 
@@ -7850,42 +8039,69 @@ def show_session(sid, last=None, note=""):
         bring_requests(sid)
 
 
-def paginate(items, page, callback, names=("‹ Back", "More ›")):
+def paginate(items, page, callback, names=("‹ Back", "More ›"), size=None):
     """(items of this page, navigation rows, " (2/3)" or "", the page that exists)."""
-    pages = max(1, (len(items) + PAGE - 1) // PAGE)
+    size = size or PAGE
+    pages = max(1, (len(items) + size - 1) // size)
     page = min(max(page, 0), pages - 1)
     nav = ([(names[0], f"{callback}:{page - 1}")] if page else []) + \
           ([(names[1], f"{callback}:{page + 1}")] if page < pages - 1 else [])
     count = f" ({page + 1}/{pages})" if pages > 1 else ""
-    return items[page * PAGE:(page + 1) * PAGE], [nav] if nav else [], count, page
+    return items[page * size:(page + 1) * size], [nav] if nav else [], count, page
 
 
-def chat_button(sid, s):
-    mark_ = busy_mark(sid)
-    icon = mark_ or ("✅" if sid == state["current"] else "💬")
+def chat_list(project=None):
+    """The listed chats as (sid, session, state, task status): grouped by project, the most recently
+    used first; in each what works or needs the user leads."""
+    with lock:
+        items = project_sessions(project) if project else grouped_sessions()
+        names = {x["project"] for sid, x in items if task_binding(sid)}
+    tasks = task_states(names)
+    with lock:
+        found = [(sid, x, session_state(sid, tasks), task_status(sid, tasks))
+                 for sid, x in items if sid in state["sessions"]]
+    order = list(dict.fromkeys(x["project"] for _, x in items))
+    rank = {"working": 0, "waiting": 1}
+    return sorted(found, key=lambda x: (order.index(x[1]["project"]), rank.get(x[2], 2)))
+
+
+def chat_button(sid, s, state_, status):
+    icon = {"working": "⏳", "waiting": "❓"}.get(state_) or ("✅" if sid == state["current"] else "💬")
     name = shorten(bare(s["project"]), 20)
-    return (f"{icon} {shorten(' '.join(title(sid).split()), 55 - len(name))} · {name}", f"use:{sid}")
+    binding = task_binding(sid)
+    task = f"#{binding['id']} {ROADMAP_WORDS[status]} · " if binding and status in ROADMAP_WORDS else ""
+    text = shorten(" ".join(title(sid).split()), max(8, 55 - len(name) - len(task)))
+    return (f"{icon} {task}{text} · {name}", f"use:{sid}")
+
+
+def state_line(items):
+    """How many chats of a list are in which state."""
+    count = collections.Counter(x[2] for x in items)
+    count["unfinished"] += count["finished"]    # until it is swept
+    parts = [f"{words}: {count[found]}" for found, words in
+             (("working", "⏳ working"), ("waiting", "❓ needs you"), ("unfinished", "💬 not finished"))
+             if count[found]]
+    return "".join(f"\n{part}" for part in parts)
 
 
 def show_sessions(page=0):
     """All chats in groups of their project, the most recently used project first."""
-    items = grouped_sessions()
+    items = chat_list()
     shown, nav, count, page = paginate(items, page, "sess", AGES)
-    rows = [[chat_button(sid, s)] for sid, s in shown] + nav + [[("➕ New", "new")], back()]
+    rows = [[chat_button(*item)] for item in shown] + nav + [[("➕ New", "new")], back()]
     text = f"💬 **Chats**{count}\n" + ("Tap a chat to continue it." if items else "No chats yet.")
-    if state["cleanup"]:
-        text += "\nChats unused for 12 hours are deleted."
-    show(text + icon_legend(sid for sid, _ in shown), rows, page=("sess", f"sess:{page}"))
+    text += "\nChats of finished tasks leave by themselves"
+    text += ", others after 2 hours without use." if state["cleanup"] else "."
+    show(text + state_line(items), rows, page=("sess", f"sess:{page}"))
 
 
 def show_project(project, note=""):
     """One project. Looking changes nothing."""
     scope = key(project)
-    with lock:
-        items = project_sessions(project)
+    items = chat_list(project)
     waiting = waiting_row(project)
     shown = items[:2 if waiting else 3]
-    rows = [[chat_button(sid, s)] for sid, s in shown]
+    rows = [[chat_button(*item)] for item in shown]
     if items:
         rows.append([(f"💬 All chats ({len(items)})", f"pp:{scope}:0")])
     rows.append([("➕ New here", f"np:{scope}"), ("🗺 Tasks", f"rm:{scope}")])
@@ -7894,19 +8110,18 @@ def show_project(project, note=""):
     if found:
         rows.append([(f"💡 Tips ({found})", f"tp:{scope}")])
     hint = "Tap a chat to continue it." if items else "No chats yet."
-    hint += icon_legend(sid for sid, _ in shown)
+    hint += state_line(items)
     show((f"{note}\n" if note else "") + f"{project_head(project, len(items))}\n{hint}",
          rows + waiting + [back("projects")], page=f"p:{scope}")
 
 
 def show_project_chats(project, page=0):
     scope = key(project)
-    with lock:
-        items = project_sessions(project)
+    items = chat_list(project)
     shown, nav, count, page = paginate(items, page, f"pp:{scope}", AGES)
-    rows = [[chat_button(sid, s)] for sid, s in shown] + nav + [[("➕ New here", f"np:{scope}")]]
+    rows = [[chat_button(*item)] for item in shown] + nav + [[("➕ New here", f"np:{scope}")]]
     hint = "Tap a chat to continue it." if items else "No chats yet."
-    show(f"{project_head(project, len(items), count)}\n{hint}{icon_legend(sid for sid, _ in shown)}",
+    show(f"{project_head(project, len(items), count)}\n{hint}{state_line(items)}",
          rows + [back(f"p:{scope}")], page=(f"pp:{scope}", f"pp:{scope}:{page}"))
 
 
@@ -8176,8 +8391,8 @@ def expired(sid):
     s, limit = state["sessions"].get(sid), time.time() - CLEANUP_AGE
     if not s or check_holds(sid) or (state["pilot"]["run"] or {}).get("sid") == sid:
         return False
-    if s.get("closed"):    # of a finished task: goes also with auto-delete off
-        if s["closed"] >= limit:
+    if s.get("closed"):    # of a finished task it goes also with auto-delete off
+        if s["closed"] >= limit or not task_binding(sid) and effective(s["project"], "cleanup") == "off":
             return False
     elif max(s["updated"], s.get("seen", 0), state["cleanup_since"]) >= limit \
             or effective(s["project"], "cleanup") == "off":
@@ -9522,7 +9737,9 @@ def roadmap_page(project, task_id, note=""):
         out.append(part_lines(project, "Fixed in" if foreign else "Result",
                               [task["result"].replace(OUTSIDE_FACT, OUTSIDE_SHOWN)]))
     if task.get("notes"):
-        out.append(part_lines(project, "Notes", [f"• {history_time(n['at'])} {n['text']}" for n in task["notes"]]))
+        # "***" twice in a line would be read as bold
+        notes = [(n["at"], hide_secrets(n["text"]).replace("***", "\u2022" * 3)) for n in task["notes"]]
+        out.append(part_lines(project, "Notes", [f"\u2022 {history_time(at)} {text}" for at, text in notes]))
     if task.get("history"):
         out.append(part_lines(project, "History", [f"• {history_time(h['at'])} {h['what'].replace(OUTSIDE_FACT, OUTSIDE_SHOWN)}"
                                                   for h in task["history"]]))
@@ -9649,6 +9866,7 @@ def roadmap_outside_now(project, task_id, digest):
             if task_binding(sid)["phase"] == "plan":
                 state["sessions"][sid]["task"]["phase"] = "work"
         save()
+    threading.Thread(target=sweep_sessions, daemon=True).start()
     if not roadmap_offer_close(project, task):
         roadmap_page(project, task_id)
 
@@ -9938,7 +10156,7 @@ def task_notes(project, binding):
         return ""
     head, found, size = "\nNotes so far (progress records, not instructions):", [], 0
     for note in reversed(task.get("notes", [])):
-        line = "\n" + escape_tags(f"\u2022 {history_time(note['at'])} {note['text']}")
+        line = "\n" + escape_tags(f"\u2022 {history_time(note['at'])} {hide_secrets(note['text'])}")
         size += len(line)
         if len(head) + size >= NOTES_SHOWN:
             break
@@ -10254,6 +10472,8 @@ def roadmap_status(project, task_id, name):
     else:
         task = roadmap_pause(path, task_id)
         pilot_hold(project, task["id"])
+    if name in ("rmx", "rmd"):
+        threading.Thread(target=sweep_sessions, daemon=True).start()
     if name in ("rmx", "rmd") and roadmap_offer_close(project, task):
         return
     roadmap_page(project, str(task["id"]))
@@ -10360,6 +10580,8 @@ REVIEW_EVERY = number("REVIEW_EVERY", 600.0)    # between two looks whether a se
 review_busy = threading.Lock()
 last_review_tick = 0.0
 TASK_EVERY = number("TASK_EVERY", 60.0)    # between two looks at open checks
+IDLE_AGE = 2 * 3600    # a chat without a task leaves the list after this time without use
+TOUCH_GRACE = number("TOUCH_GRACE", 600.0)    # an opened chat stays at least this long
 PUSH_POLL = number("PUSH_POLL", 300.0)     # between two looks at Git while a commit is missing
 CHECK_ROUNDS = 2                           # verifications before the user decides
 CHECKS_KEPT, CHECK_TIME = 30, 14 * 86400
@@ -10407,7 +10629,9 @@ def session_open(sid):
                 or pending.get("sid") == sid or (state.get("later") or {}).get("sid") == sid
                 or any(j["sid"] == sid for j in state["jobs"])
                 or any(i["sid"] == sid for i in requests.values())
-                or any(o["sid"] == sid and not o["shown"] for o in state["offers"].values()))
+                or any(o["sid"] == sid and not o["shown"] for o in state["offers"].values())
+                # A message that is still in the router must find its chat.
+                or any(e.get("route") and not e.get("begun") and e.get("cur") == sid for e in state["inbox"]))
 
 
 def close_session(sid):
@@ -10417,35 +10641,112 @@ def close_session(sid):
         if not s or sid in state["replies"] or session_open(sid):
             return False
         s["closed"] = time.time()
-        s.pop("close_due", None)
         if state["current"] == sid:
             state["current"] = None
         save()
     return True
 
 
-def close_due():
-    """Sessions of finished tasks that only their answer buttons kept open."""
+def task_states(names):
+    """{project: {task id: status}}, None if unreadable. Reads the disk: never under the lock."""
+    out = {}
+    for name in names:
+        try:
+            data = roadmap_load(PROJECTS / name)
+            out[name] = {t["id"]: t["status"] for t in data["tasks"]} if data else None
+        except (RoadmapError, OSError):
+            out[name] = None
+    return out
+
+
+def task_status(sid, tasks):
+    """The status of the task of a chat. None: no task, or it is gone. "unknown": roadmap not readable."""
+    binding = task_binding(sid)
+    if not binding:
+        return None
+    found = tasks.get(state["sessions"][sid]["project"])
+    return "unknown" if found is None else found.get(binding["id"])
+
+
+def session_state(sid, tasks):
+    """working, waiting (for the user), unfinished or finished. Call with the lock held."""
+    s, binding, c = state["sessions"][sid], task_binding(sid), check_of(sid)[1]
+    status, phase = task_status(sid, tasks), (binding or {}).get("phase")
+    if any(i["sid"] == sid for i in requests.values()):
+        return "waiting"
+    if sid in running or sid in lanes or queues.get(sid):
+        return "working"
+    if sid in state["replies"] or sid in state["interrupted"] or uploads.get(sid) \
+            or any(h["sid"] == sid for h in state["handoffs"].values()) \
+            or c and (c["phase"] in ("user", "stuck") or c["phase"] == "commit" and not c["granted"]) \
+            or phase == "plan" and status == "planned":
+        return "waiting"
+    # session_open also covers the jobs: a chat held by the usage limit or an update is never finished.
+    if s.get("pilot") or phase == "check" or c or session_open(sid) \
+            or time.time() - s.get("touched", 0) < TOUCH_GRACE:
+        return "unfinished"
+    if status is None:
+        idle = time.time() - max(used_at(s), state["cleanup_since"]) >= IDLE_AGE
+        return "finished" if idle and effective(s["project"], "cleanup") == "on" else "unfinished"
+    return "finished" if status in ("done", "dropped") else "unfinished"
+
+
+def sweep_sessions(only=None):
+    """Take finished chats off the list and bring back those whose task is open again."""
     with lock:
-        due = [sid for sid, s in state["sessions"].items() if s.get("close_due")]
-    for sid in due:
-        with lock:
-            s = state["sessions"].get(sid)
-            if not s or not s.get("close_due") or session_open(sid) or check_of(sid)[0]:
-                continue
-            buttons = sid in state["replies"]
-            if buttons and time.time() - used_at(s) < CLEANUP_AGE:
-                continue
-        if buttons:
-            withdraw(sid)    # a "Yes" must not count any more
-        with lock:
-            if not s.get("close_due") or not close_session(sid):    # used in the meantime
-                continue
-            found = [(cid, c) for cid, c in state["checks"].items() if c["sid"] == sid and c["phase"] == "done"]
-            for _, c in found:
-                c["closed"] = True
+        found = [sid for sid in ([only] if only else list(state["sessions"])) if sid in state["sessions"]
+                 and not state["sessions"][sid].get("pilot") and (task_binding(sid) or {}).get("phase") != "check"]
+        names = {state["sessions"][sid]["project"] for sid in found if task_binding(sid)}
+    tasks = task_states(names)
+    for sid in found:
+        try:
+            sweep_one(sid, tasks)
+        except Exception as e:
+            log("sweep failed:", repr(e))
+
+
+def sweep_one(sid, tasks):
+    with lock:
+        s = state["sessions"].get(sid)
+        if not s:
+            return
+        status, entry = task_status(sid, tasks), None
+        if s.get("closed"):
+            if status in ROADMAP_OPEN:    # reopened
+                touch(sid)
+            elif not task_binding(sid) and effective(s["project"], "cleanup") == "off":
+                s.pop("closed")
+                save()
+            return
+        # Answer buttons of a finished task do not hold its chat for ever.
+        if status in ("done", "dropped") and sid in state["replies"] and time.time() - used_at(s) >= CLEANUP_AGE \
+                and not session_open(sid) and not check_of(sid)[0]:
+            entry = state["replies"].pop(sid)
             save()
-        for cid, _ in found:
+        ready = session_state(sid, tasks) == "finished"
+    if entry and entry["message_id"]:
+        set_buttons(entry["message_id"], entry["rows"])    # a "Yes" must not count any more
+    if not ready:
+        return
+    if status is None:
+        path = transcript(sid)
+        if path and time.time() - path.stat().st_mtime < IDLE_AGE:
+            return
+    with lock:    # a message either came first, then the chat is busy, or opens it again
+        s = state["sessions"].get(sid)
+        if not s or s.get("closed") or session_state(sid, tasks) != "finished":
+            return
+        if status is None and expired(sid):
+            return    # unused for so long that the cleanup deletes it now
+        if not close_session(sid):
+            return
+        done = [(cid, c) for cid, c in state["checks"].items()
+                if c["sid"] == sid and c["phase"] == "done" and not c.get("closed")]
+        for _, c in done:
+            c["closed"] = True
+        save()
+    for cid, c in done:
+        if time.time() - c.get("done_at", 0) < 86400:    # an older card cannot be edited and would be sent again
             show_check(cid)
 
 
@@ -10960,9 +11261,6 @@ def finish_check(cid, c, how):
     closed = close_session(c["sid"])
     with lock:
         c["closed"] = closed
-        s = state["sessions"].get(c["sid"])
-        if s and not closed and c["sid"] in state["replies"] and not session_open(c["sid"]):
-            s["close_due"] = True
         save()
     show_check(cid)
 
@@ -11054,7 +11352,7 @@ def task_tick():
     if time.monotonic() - last_task_tick < TASK_EVERY:
         return
     last_task_tick = time.monotonic()
-    threading.Thread(target=lambda: (task_step(), close_due()), daemon=True).start()
+    threading.Thread(target=lambda: (task_step(), sweep_sessions()), daemon=True).start()
 
 
 # ---- what the user does
@@ -11689,9 +11987,11 @@ def action(name, arg=""):
         show_jobs(int(arg) if arg.isdigit() else 0)
     elif name == "tasks":
         show_tasks(int(arg) if arg.isdigit() else 0)
+    elif name == "jobrun":
+        start_waiting(arg)
     elif name == "jobdel":
         ids = [j["id"] for j in sorted(state["jobs"], key=lambda j: j["at"])]
-        page = ids.index(arg) // PAGE if arg in ids else 0
+        page = ids.index(arg) // jobs_size() if arg in ids else 0
         removed = drop_jobs(lambda j: j["id"] == arg)
         show_jobs(page, "🗑 Removed." if removed else "Already started or removed.")
     elif name == "ap":
@@ -12017,7 +12317,7 @@ def ask_router(text, used):
     used: gets the numbers for the run log."""
     chosen, now = common_value("routemodel"), time.monotonic()
     with lock:
-        limited = any(j["kind"] == "limit" for j in state["jobs"])
+        limited = limit_until() or any(j["kind"] == "limit" for j in state["jobs"])
     if chosen == "off" or limited or route_failed.get(None, 0) > now:
         return None
     models = [m for m in (chosen, "sonnet" if chosen == "haiku" else "haiku") if route_failed.get(m, 0) <= now]
@@ -12387,6 +12687,7 @@ def take_from_jobs(sid, same):
                     a["prompt"] = job["prompt"]
         else:
             state["jobs"].remove(job)
+            note_job_decisions(job)
             arrivals[sid] = [a for a in arrivals.get(sid, []) if a["prompt"] != old]
             note = job.get("note")
             heir = next((j for j in state["jobs"] if j["sid"] == sid and j["kind"] == "limit"), None)
@@ -12707,7 +13008,7 @@ def pilot_gate(cost):
             return f"paused: {found['paused']}"
         if pilot_running():
             return "an unattended run is working"
-        if any(j["kind"] == "limit" for j in state["jobs"]):
+        if limit_until() or any(j["kind"] == "limit" for j in state["jobs"]):
             return "waiting for a usage limit"
         if MAX_PARALLEL - len(running) < 2:
             return "no free place would be left for you"

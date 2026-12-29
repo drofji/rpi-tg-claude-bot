@@ -40,6 +40,11 @@ python3 -m unittest discover -s tests
   `route.json` (part of the text to targets; `error`: models that fail; `slow`).
 - Statistics, self-review and no chains of ideas: `LearningTests` (in process,
   the model call is replaced; no real review was ever run).
+- Finished chats leaving the list, their order and labels: `SweepTests` (in
+  process).
+- Usage gate: `LimitPauseTests` and `LimitGateTests` (in process, exact times). In
+  a prompt `usage98`, `usage99`, `week99` and `full99` make `fake_claude.py`
+  report those shares of the windows.
 - `fake_termbot.py`: a fake approval socket (off, hanging, invalid, refusing or
   dropping). The real term bot and the real Claude CLI are not covered.
 

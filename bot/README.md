@@ -36,6 +36,7 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   and `files` a common commit), `pilot` (`paused`, `run`, `trees`: project to its
   own uncommitted files, `skip`, `fails`, `report`, `digest`), `week_use` (day to
   points of the weekly limit, 20 days), `active_at`, `suggestions` (ideas of Claude, 90 days), `styles`, `style`, `progress`, `input`, `whatsnew`,
+  `limit_pause` (window, or `hit` for a refused run, to its reset time),
   `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level` (only written
   so that a rollback works), `keys` (texts of earlier keyboards), `kb` (version of
   the four fixed buttons), `menu` and `notice` (message ids of the only menu and
@@ -55,7 +56,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   the hash of the Git, work and roadmap blocks Claude last received, and `task`
   (`id`, `phase` `plan`, `work` or `check`, `base`: HEAD and the
   changed files when work began), the roadmap task it is bound to, `closed`
-  (closed after its task was done; any use removes it), `term` (it got
+  (off the list: its task is finished, or it has no task and was idle; any use
+  removes it), `touched` (last opened or used by a button or reply; holds it in
+  the list for `TOUCH_GRACE` seconds, a new message removes it), `term` (it got
   the term bot rules), `auto` (result rounds since your last message) and `handed`
   (got its prompt from an offer: it may not offer until your next message).
 - `roadmap.json` (mode 0600): the plans the user approved,
@@ -134,6 +137,11 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Every 10 minutes, if switched on, chats unused for 12 hours are deleted
   with their transcript. Chats that are running or have queued or scheduled
   messages are kept.
+- `sweep_sessions` takes finished chats off the list (`session_state`): task done
+  or dropped, or no task and idle for 2 hours with auto-delete on. Everything
+  that can wait in a chat must be part of `session_open`. It runs after each run,
+  with the task checks and after a task is finished or dropped by a button, and
+  brings back the chats of reopened tasks. Roadmaps are read outside the lock.
 - Decisions of the user are noted in `decided` when they are made (a quiet check
   run: `choices` of its check; a job after a usage limit: `decided`) until a
   "Details" has them.
@@ -253,6 +261,10 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Usage comes from `rate_limit_event` in the stream and from
   `claude -p /usage` (in an empty directory, at most every 5 minutes, or every
   30 s with Refresh).
+- The gate: `note_pause` and `limit_hit` fill `limit_pause`, `limit_until` is the
+  latest reset plus `LIMIT_DELAY`. `submit`, `worker` and a run that waited for a
+  slot turn prompts into `limit` jobs (`hold_queue`); `ask_router` and
+  `pilot_gate` make no model call. From 90 % `usage_tick` keeps the numbers fresh.
 
 ## Environment
 

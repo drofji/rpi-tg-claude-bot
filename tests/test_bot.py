@@ -325,6 +325,7 @@ class TaskTests(BotCase):
         self.said("The usage limit is reached")
         job = self.state()["jobs"][0]
         self.assertEqual((job["kind"], job["prompt"]), ("limit", "Continue the last task exactly where you left off."))
+        self.assertAlmostEqual(job["at"], time.time() + 3600 + 20 * 60, delta=30)
 
     def test_installing_becomes_a_job(self):
         self.status(state="installing")
@@ -579,6 +580,156 @@ class FeatureCase(BotCase):
         with self.tg.cond:
             return [p for m, p in self.tg.calls
                     if m in ("sendMessage", "editMessageText") and part in p["text"]][-1]
+
+
+class LimitPauseTests(FeatureCase):
+    """From 99 % of a window nothing goes to Claude until 20 minutes after its reset."""
+    DELAY = 20 * 60
+
+    def prompts(self):
+        return [c["prompt"] for c in self.claude_calls()]
+
+    def idle(self):
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+    def reading(self, word):
+        self.start(old_state())
+        self.message(word)
+        self.said(f"answer to {word}")
+        self.idle()
+
+    def paused(self, *jobs, ago=None, **pause):
+        """A state whose window was reset `ago` seconds before now, with limit jobs that are due."""
+        now = time.time()
+        pause = pause or {"five_hour": now - ago}
+        self.start(old_state(limit_pause=pause, jobs=[
+            {"id": f"j{n}", "sid": SID, "at": now - 5 + n / 1000, "prompt": p, "kind": "limit"}
+            for n, p in enumerate(jobs)]))
+
+    def test_98_percent_runs(self):
+        self.reading("usage98")
+        self.message("next")
+        self.said("answer to next")
+        self.assertEqual(self.state()["limit_pause"], {})
+
+    def held_back(self, word, name):
+        self.reading(word)
+        self.message("held back")
+        self.said("Usage limit almost reached. Your message is saved and goes ")
+        state = self.state()
+        [job] = state["jobs"]
+        self.assertEqual((job["kind"], job["prompt"]), ("limit", "held back"))
+        self.assertEqual(job["at"], state["usage"][name]["resetsAt"] + self.DELAY)
+        self.assertEqual(self.prompts(), [word])
+
+    def test_stored_usage_closes_the_gate_after_a_start(self):
+        reset = time.time() + 3600
+        self.start(old_state(usage={"five_hour": {"utilization": 0.99, "resetsAt": reset},
+                                    "seven_day": {"utilization": "?", "resetsAt": []}, "at": time.time()}))
+        self.message("held back")
+        self.said("Usage limit almost reached.")
+        [job] = self.state()["jobs"]
+        self.assertEqual((job["kind"], job["at"]), ("limit", reset + self.DELAY))
+        self.assertEqual(self.prompts(), [])
+
+    def test_99_percent_of_the_5_hour_window_queues(self):
+        self.held_back("usage99", "five_hour")
+
+    def test_99_percent_of_the_week_queues(self):
+        self.held_back("week99", "seven_day")
+
+    def test_the_later_of_two_windows_counts(self):
+        self.held_back("full99", "seven_day")
+
+    def test_running_task_finishes_and_its_queue_is_held_in_order(self):
+        self.start(old_state(config={"common": {"values": {"queue": "single"}}, "projects": {}}))
+        self.message("slow usage99")
+        self.wait(self.claude_calls, "claude")
+        self.wait(lambda: self.state()["limit_pause"], "pause")
+        self.message("two")
+        self.message("three")
+        self.said("2 messages waiting")
+        (self.tmp / "release").touch()
+        self.said("answer to slow usage99")
+        self.said("Your messages are saved and goes ")
+        self.idle()
+        jobs = sorted(self.state()["jobs"], key=lambda j: j["at"])
+        self.assertEqual([j["prompt"] for j in jobs], ["two", "three"])
+        self.assertEqual(len(self.prompts()), 1)
+
+    def test_nothing_starts_before_the_delay_is_over(self):
+        self.paused("first", "second", ago=self.DELAY - 4)
+        time.sleep(0.3)
+        self.assertEqual(self.claude_calls(), [])
+        self.said("answer to second")
+        self.assertEqual(self.prompts(), ["first", "second"])
+
+    def test_restart_keeps_queue_and_pause(self):
+        self.reading("usage99")
+        self.message("kept")
+        self.said("Your message is saved")
+        before = self.state()
+        self.restart()
+        self.message("behind")
+        self.said("Your message is saved")
+        state = self.state()
+        self.assertEqual(state["limit_pause"], before["limit_pause"])
+        self.assertEqual([j["prompt"] for j in sorted(state["jobs"], key=lambda j: j["at"])], ["kept", "behind"])
+        self.assertEqual(self.prompts(), ["usage99"])
+        self.message("/stop")
+        self.said("Waiting messages dropped")
+        self.assertEqual(self.state()["jobs"], [])
+
+    def test_new_message_goes_behind_waiting_ones_although_the_gate_is_open(self):
+        now = time.time()
+        self.start(old_state(jobs=[{"id": "w", "sid": SID, "at": now + 3, "prompt": "older", "kind": "limit"}]))
+        self.message("newer")
+        self.said("goes ")
+        self.assertEqual(self.claude_calls(), [])
+        self.said("answer to newer")
+        self.assertEqual(self.prompts(), ["older", "newer"])
+
+    def test_later_button_before_and_after_the_reset(self):
+        now = time.time()
+        self.start(old_state(limit_pause={"five_hour": now + 3600}, jobs=[
+            {"id": "w", "sid": SID, "at": now + 4800, "prompt": "tapped", "kind": "limit"}]))
+        self.message("/in")
+        self.assertIn("jobrun:w", self.buttons(self.last("Later")))
+        self.press("jobrun:w", text="x")
+        self.said("The usage limit is still reached")
+        self.assertEqual(len(self.state()["jobs"]), 1)
+        self.assertEqual(self.claude_calls(), [])
+        self.kill()
+        state = self.state()
+        state["limit_pause"] = {"five_hour": time.time() - 10}
+        self.write_state(state)
+        self.tg.calls.clear()
+        self.start()
+        self.press("jobrun:w", text="x")
+        self.said("answer to tapped")
+        self.assertEqual(self.state()["jobs"], [])
+        self.assertTrue(self.state()["limit_pause"])    # not lifted by the tap
+
+    def test_a_refused_run_makes_other_sessions_wait(self):
+        other = "00000009-0000-0000-0000-000000000000"
+        self.start(old_state())
+        self.message("limit")
+        self.said("The usage limit is reached")
+        self.idle()
+        self.press(f"use:{other}")
+        self.message("me too")
+        self.said("Usage limit almost reached")
+        state = self.state()
+        self.assertEqual(state["limit_pause"].keys(), {"hit"})
+        job = next(j for j in state["jobs"] if j["sid"] == other)
+        self.assertAlmostEqual(job["at"], state["limit_pause"]["hit"] + self.DELAY, delta=1)
+        self.assertEqual(self.prompts(), ["limit"])
+
+    def test_unknown_or_broken_data_never_blocks(self):
+        self.start(old_state(limit_pause={"five_hour": "soon", "seven_day": 1e15},
+                             usage={"five_hour": {"utilization": 1, "resetsAt": None}, "at": 0}))
+        self.message("go")
+        self.said("answer to go")
 
 
 class UsageTests(FeatureCase):
@@ -1125,6 +1276,77 @@ class InProcess:
             spec.loader.exec_module(self.bot)
 
 
+class LimitGateTests(InProcess, unittest.TestCase):
+    """In process: exact times and the callers that need no chat."""
+
+    def test_reading_lifts_only_its_own_window(self):
+        bot, now = self.bot, time.time()
+        bot.record_usage({"five_hour": (0.99, now + 100)})
+        self.assertEqual(bot.limit_until(), now + 100 + 1200)
+        bot.record_usage({"five_hour": (0.5, now + 5 * 3600)})    # a new window: the delay stays
+        self.assertEqual(bot.limit_until(), now + 100 + 1200)
+        bot.state["usage"].clear()
+        bot.state["limit_pause"] = {"five_hour": now + 100}
+        bot.record_usage({"five_hour": (0.98, now + 160)})
+        self.assertEqual(bot.limit_until(), 0)
+
+    def test_boundaries_and_missing_reset(self):
+        bot, now = self.bot, time.time()
+        bot.record_usage({"five_hour": (1.0, None)})
+        first = bot.state["limit_pause"]["five_hour"]
+        self.assertAlmostEqual(first, now + 1800, delta=5)
+        bot.record_usage({"five_hour": (1.0, None)})
+        self.assertEqual(bot.state["limit_pause"]["five_hour"], first)    # not pushed on
+        self.assertEqual(bot.limit_until(first + 1199), first + 1200)
+        self.assertEqual(bot.limit_until(first + 1200), 0)
+
+    def test_waiting_job_starts_at_1200_seconds_and_not_at_1199(self):
+        bot, reset = self.bot, 2_000_000_000
+        bot.state.update(limit_pause={"five_hour": reset}, sessions={SID: session("demo", 1)},
+                         jobs=[{"id": "j", "sid": SID, "at": reset, "prompt": "x", "kind": "limit"}])
+        with mock.patch.object(bot, "submit") as submit:
+            with mock.patch.object(bot.time, "time", return_value=reset + 1199):
+                bot.start_due_jobs()
+            submit.assert_not_called()
+            self.assertEqual(bot.state["jobs"][0]["at"], reset + 1200)
+            with mock.patch.object(bot.time, "time", return_value=reset + 1200):
+                bot.start_due_jobs()
+            submit.assert_called_once()
+
+    def test_high_numbers_are_refreshed_only_with_work(self):
+        bot = self.bot
+        bot.state["usage"] = {"five_hour": {"utilization": 0.91, "resetsAt": None}, "at": 0}
+        with mock.patch.object(bot, "refresh_usage") as refresh:
+            bot.usage_tick()
+            refresh.assert_not_called()
+            bot.running["a"] = None
+            bot.usage_tick()
+            refresh.assert_called_once_with()
+
+    def test_router_and_autopilot_call_no_model(self):
+        bot = self.bot
+        bot.state["limit_pause"] = {"seven_day": time.time() + 100}
+        with mock.patch.object(bot, "call_model") as call, mock.patch.object(bot, "common_value",
+                                                                             return_value="haiku"):
+            self.assertIsNone(bot.ask_router("x", {}))
+        call.assert_not_called()
+        self.assertEqual(bot.pilot_gate((1, 1)), "waiting for a usage limit")
+        self.assertIn("Paused until ", bot.pause_line())
+
+    def test_checker_session_and_a_run_waiting_for_a_slot_call_no_claude(self):
+        bot = self.bot
+        (bot.PROJECTS / "demo").mkdir(parents=True)
+        sid = bot.new_session("demo")
+        bot.state["sessions"][sid]["task"] = {"id": 1, "phase": "check"}
+        bot.state["limit_pause"] = {"five_hour": time.time() + 100}
+        with mock.patch.object(bot.subprocess, "Popen") as popen, mock.patch.object(bot.threading, "Thread") as thread:
+            bot.submit(sid, "Check task #1: x", announce=False)
+            self.assertEqual(bot.follow(sid, "x", bot.state["sessions"][sid], mock.Mock(ungated=False, pilot=False)), bot.HELD)
+        popen.assert_not_called()
+        thread.assert_not_called()
+        self.assertEqual([j["kind"] for j in bot.state["jobs"]], ["limit"])
+
+
 class CleanupProtectionTests(InProcess, unittest.TestCase):
     """In process: a task that runs for more than 12 hours cannot be waited for."""
 
@@ -1144,6 +1366,210 @@ class CleanupProtectionTests(InProcess, unittest.TestCase):
             bot.cleanup_sessions()
         self.assertEqual(set(bot.state["sessions"]), {running, lane, queued, scheduled, later})
         log.assert_called_with("unused sessions deleted:", 2)
+
+
+class SweepTests(InProcess, unittest.TestCase):
+    """In process: which chats leave the list and which stay."""
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        self.demo = bot.PROJECTS / "demo"
+        self.demo.mkdir(parents=True)
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        bot.state["cleanup_since"] = 1
+        self.buttons, self.cards, self.pages = [], [], []
+        for name, stub in (("set_buttons", lambda *a: self.buttons.append(a)),
+                           ("show_check", lambda *a, **k: self.cards.append(a)),
+                           ("show", lambda text, rows, **k: self.pages.append((text, rows))),
+                           ("send", lambda *a, **k: {"message_id": 1}), ("notice", lambda *a, **k: None)):
+            patch = mock.patch.object(bot, name, stub)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def chat(self, minutes=121, project="demo", **extra):
+        sid = self.bot.new_session(project)
+        at = time.time() - minutes * 60
+        self.bot.state["sessions"][sid].update(created=at, updated=at, seen=at, **extra)
+        return sid
+
+    def task(self, title="Feature", project="demo"):
+        return self.bot.roadmap_add(self.bot.PROJECTS / project, title, version="1", distinct=False)["id"]
+
+    def bound(self, number, phase="work", **extra):
+        return self.chat(task={"id": number, "phase": phase}, **extra)
+
+    def closed(self, sid):
+        return bool(self.bot.state["sessions"][sid].get("closed"))
+
+    def outside(self, number):
+        task = self.bot.roadmap_find(self.bot.roadmap_load(self.demo), number)
+        self.bot.roadmap_outside(self.demo, number, self.bot.roadmap_delete_digest(task))
+
+    def test_task_closed_without_check(self):
+        bot = self.bot
+        first, second = self.task("one"), self.task("two")
+        a, b = self.bound(first, minutes=1), self.bound(second, minutes=1)
+        bot.sweep_sessions()
+        self.assertFalse(self.closed(a) or self.closed(b))
+        self.outside(first)
+        bot.roadmap_drop(self.demo, second)
+        self.assertEqual(bot.state["current"], b)
+        bot.sweep_sessions()
+        self.assertTrue(self.closed(a) and self.closed(b))
+        self.assertIsNone(bot.state["current"])
+
+    def test_no_task_before_and_after_two_hours(self):
+        early, late, written = self.chat(119), self.chat(121), self.chat(121)
+        path = self.bot.TRANSCRIPTS / "x" / f"{written}.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text("")
+        self.bot.sweep_sessions()
+        self.assertEqual([self.closed(s) for s in (early, late, written)], [False, True, False])
+
+    def test_unused_for_12_hours_is_left_to_the_cleanup(self):
+        sid = self.chat(13 * 60)
+        self.bot.sweep_sessions()
+        self.assertFalse(self.closed(sid))
+        self.assertTrue(self.bot.expired(sid))
+
+    def test_what_keeps_a_chat(self):
+        bot = self.bot
+        names = ("reply", "request", "queue", "upload", "later", "user", "limit", "handoff", "lane",
+                 "interrupted", "routed", "rename", "offer")
+        sids = {name: self.chat() for name in names}
+        bot.state["replies"][sids["reply"]] = {"message_id": 1, "labels": [], "rows": []}
+        bot.requests["r"] = {"sid": sids["request"]}
+        bot.queues[sids["queue"]] = ["x"]
+        bot.uploads[sids["upload"]] = ["file"]
+        bot.state["later"] = {"sid": sids["later"], "choice": "1h"}
+        bot.state["jobs"] = [{"id": kind, "sid": sids[kind], "at": time.time() + 3600, "prompt": "x", "kind": kind}
+                             for kind in ("user", "limit")]
+        bot.state["handoffs"]["h"] = {"sid": sids["handoff"]}
+        bot.lanes[sids["lane"]] = []
+        bot.state["interrupted"][sids["interrupted"]] = ["x"]
+        bot.state["inbox"] = [{"u": {}, "route": True, "begun": False, "cur": sids["routed"]}]
+        bot.state["input"] = {"kind": "session", "sid": sids["rename"], "until": time.time() + 60}
+        bot.state["offers"]["o"] = {"sid": sids["offer"], "shown": False}
+        bot.sweep_sessions()
+        self.assertEqual([name for name, sid in sids.items() if self.closed(sid)], [])
+
+    def test_chat_held_by_the_usage_pause_is_never_finished(self):
+        bot = self.bot
+        number = self.task()
+        held, plain = self.bound(number), self.chat()
+        self.outside(number)
+        bot.state["limit_pause"] = {"five_hour": time.time() + 100}
+        bot.state["jobs"] = [{"id": sid, "sid": sid, "at": time.time() + 1300, "prompt": "x", "kind": "limit"}
+                             for sid in (held, plain)]
+        bot.sweep_sessions()
+        self.assertFalse(self.closed(held) or self.closed(plain))
+        self.assertFalse(bot.close_session(held))
+        self.assertEqual(len(bot.state["jobs"]), 2)
+
+    def test_auto_delete_off(self):
+        bot = self.bot
+        sid = self.chat()
+        for common, own in (("off", None), ("on", "off")):
+            bot.set_value(None, "cleanup", common)
+            bot.set_value("demo", "cleanup", own)
+            bot.state["cleanup_since"] = 1
+            bot.sweep_sessions()
+            self.assertFalse(self.closed(sid))
+            bot.state["sessions"][sid]["closed"] = 1
+            self.assertFalse(bot.expired(sid))
+            bot.sweep_sessions()
+            self.assertNotIn("closed", bot.state["sessions"][sid])
+
+    def test_cleanup_since_is_a_grace_period(self):
+        sid = self.chat()
+        self.bot.state["cleanup_since"] = time.time()
+        self.bot.sweep_sessions()
+        self.assertFalse(self.closed(sid))
+
+    def test_unreadable_roadmap(self):
+        bot = self.bot
+        sid = self.bound(self.task())
+        (self.demo / ".claude" / "ROADMAP.json").write_text("{broken")
+        bot.sweep_sessions()
+        self.assertFalse(self.closed(sid))
+        self.assertEqual(bot.chat_list()[0][2:], ("unfinished", "unknown"))
+
+    def test_reopened_task(self):
+        bot = self.bot
+        number = self.task()
+        sid = self.bound(number)
+        self.outside(number)
+        bot.sweep_sessions()
+        self.assertEqual(bot.chat_list(), [])
+        bot.roadmap_reopen(self.demo, number, bot.APPROVALS_FILE)
+        bot.sweep_sessions()
+        self.assertEqual([x[0] for x in bot.chat_list()], [sid])
+
+    def test_message_between_read_and_close(self):
+        bot = self.bot
+        read = bot.task_states
+        for arrive in (lambda sid: bot.running.__setitem__(sid, None), bot.touch):
+            sid = self.chat()
+
+            def states(names, sid=sid, arrive=arrive):
+                arrive(sid)
+                return read(names)
+            with mock.patch.object(bot, "task_states", states):
+                bot.sweep_sessions(sid)
+            self.assertFalse(self.closed(sid))
+            self.assertEqual(bot.state["current"], sid)
+
+    def test_old_buttons_of_a_closed_task(self):
+        bot = self.bot
+        number = self.task()
+        old, recent = self.bound(number, minutes=13 * 60), self.bound(number, minutes=60)
+        self.outside(number)
+        for n, sid in enumerate((old, recent)):
+            bot.state["replies"][sid] = {"message_id": n + 1, "labels": [], "rows": []}
+        bot.sweep_sessions()
+        self.assertEqual(list(bot.state["replies"]), [recent])
+        self.assertEqual(self.buttons, [(1, [])])
+        self.assertEqual((self.closed(old), self.closed(recent)), (True, False))
+
+    def test_checker_autopilot_and_open_task_are_left_alone(self):
+        bot = self.bot
+        done, open_ = self.task("one"), self.task("two")
+        checker, pilot = self.bound(done, "check"), self.bound(done, pilot=True)
+        self.outside(done)
+        bot.roadmap_plan(self.demo, open_, {"goal": "g", "acceptance": ["a"], "steps": ["s"]})
+        committing = self.bound(open_)
+        bot.state["checks"]["c"] = {"sid": committing, "phase": "commit", "granted": False}
+        bot.sweep_sessions()
+        self.assertEqual([self.closed(s) for s in (checker, pilot, committing)], [False] * 3)
+
+    def test_opened_chat_stays_for_the_grace(self):
+        now = time.time()
+        fresh, past = self.chat(touched=now), self.chat(touched=now - 11 * 60)
+        self.bot.sweep_sessions()
+        self.assertEqual((self.closed(fresh), self.closed(past)), (False, True))
+
+    def test_order_and_labels(self):
+        bot = self.bot
+        (bot.PROJECTS / "other").mkdir()
+        number = self.task()
+        bot.roadmap_plan(self.demo, number, {"goal": "g", "acceptance": ["a"], "steps": ["s"]})
+        plain, waiting = self.chat(30), self.chat(40)
+        working = self.chat(50)
+        task = self.bound(number, minutes=20)
+        other = self.chat(1, project="other")
+        bot.running[working] = None
+        bot.state["interrupted"][waiting] = ["x"]
+        bot.state["current"] = None
+        bot.show_sessions()
+        text, rows = self.pages[-1]
+        labels = [b[0] for row in rows for b in row if b[1].startswith("use:")]
+        self.assertEqual([b[1] for row in rows for b in row if b[1].startswith("use:")],
+                         [f"use:{s}" for s in (other, working, waiting, task, plain)])
+        self.assertEqual([x[:1] for x in labels], ["\U0001f4ac", "\u23f3", "\u2753", "\U0001f4ac", "\U0001f4ac"])
+        self.assertIn("#1 planned · New chat · demo", labels[3])
+        self.assertIn("\u23f3 working: 1\n\u2753 needs you: 1\n\U0001f4ac not finished: 3", text)
+        self.assertIn("others after 2 hours without use.", text)
 
 
 class ReviewFixTests(InProcess, unittest.TestCase):
@@ -1174,9 +1600,10 @@ class ReviewFixTests(InProcess, unittest.TestCase):
         self.assertEqual(bot.undo_route(self.A, [{"text": "two"}]), "")
         self.assertEqual(bot.state["jobs"][1]["prompt"], bot.joined([batch[0], batch[2]]))
         for kind in ("update", "limit"):
-            bot.state["jobs"] = [self.job("c", "alone", kind, note=9)]
+            bot.state["jobs"] = [self.job("c", "alone", kind, note=9, decided=[kind])]
             self.assertEqual(bot.undo_route(self.A, [{"text": "alone"}]), "")
             self.assertEqual(bot.state["jobs"], [])
+        self.assertEqual(bot.state["decided"][self.A], ["update", "limit"])
         self.assertIn(("remove_message", 9), self.calls)
         bot.state["jobs"] = [self.job("a", bot.CONTINUE)]
         self.assertIn("already worked", bot.undo_route(self.A, [{"text": "started"}]))
@@ -2821,7 +3248,7 @@ class SessionViewTests(RequestCase):
         self.wait(lambda: self.tg.chat[old]["deleted"], "old one gone")
         self.assertEqual(self.buttons(again), self.buttons(first))
         self.press("sessions")
-        labels = [b["text"] for row in self.last("needs your answer")["reply_markup"]["inline_keyboard"]
+        labels = [b["text"] for row in self.last("needs you")["reply_markup"]["inline_keyboard"]
                   for b in row]
         self.assertTrue(any(t.startswith("❓ ") for t in labels), labels)
         self.answer(again, "✅ Allow")
@@ -4628,6 +5055,20 @@ class NoteTests(RoadmapCase):
         self.tap(f"rmt:{DEMO}:1")
         return "\n".join(self.tg.texts()).replace("<b>Notes</b>", "**Notes**")
 
+    def test_tokens_in_notes_are_hidden(self):
+        self.bound()
+        shaped = "123456789:" + "Ab_-" * 9
+        self.tool("note", f"called {shaped} there", "1")
+        self.assertEqual(self.data_()["tasks"][0]["notes"][0]["text"], "called *** there")    # not even stored
+        data = self.data_()    # written by hand or by an older version
+        data["tasks"][0]["notes"] = [{"at": 1, "text": f"plain {TOKEN} and {shaped} end"}]
+        self.file.write_text(json.dumps(data))
+        found = self.prompt("one")
+        self.assertIn("plain *** and *** end", found)
+        self.assertNotIn(TOKEN, found)
+        self.assertIn("plain \u2022\u2022\u2022 and \u2022\u2022\u2022 end", self.page_text())
+        self.assertFalse([t for t in self.tg.texts() if TOKEN in t or shaped in t])
+
     def test_the_checker_gets_no_notes(self):
         self.bound("check")
         self.tool("note", "secret plan of the worker", "1")
@@ -5447,7 +5888,8 @@ class OfferCase(SettingsCase):
         count = len(self.results())
         self.message(word)
         self.wait(lambda: len(self.results()) > count, "tool")
-        self.idle()
+        # One run makes up to 18 tool calls, each its own process: more than 8 s on a loaded machine.
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle", timeout=40)
         return self.results()[-1]
 
     def shown(self):
@@ -6595,7 +7037,7 @@ class DirectTaskTests(TaskFlowCase):
         done = c["message_id"]
         self.message("thanks", reply_to_message={"message_id": done, "text": "x"})
         self.said("answer to thanks")
-        self.assertNotIn("closed", self.state()["sessions"][sid])
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "hidden again")
         self.assertEqual(self.data_()["tasks"][0]["status"], "done")    # no work restarted
         self.press(f"tk:{cid}:n", text="x", message_id=done)
         self.said("Send what is wrong")
@@ -6615,6 +7057,26 @@ class DirectTaskTests(TaskFlowCase):
         texts = self.tg.texts()
         self.assertLess(next(i for i, t in enumerate(texts) if "answer to and more" in t),
                         next(i for i, t in enumerate(texts) if "checked by its own chat" in t))
+
+
+    def test_reply_to_a_hidden_chat(self):
+        self.begin()
+        self.tasknow()
+        cid, c = self.wait(lambda: self.check()[1].get("message_id") and self.check(), "card stored")
+        sid = c["sid"]
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "hidden")
+        self.message("one more thing", reply_to_message={"message_id": c["message_id"], "text": "x"})
+        self.said("answer to one more thing")
+        self.assertIn(sid, self.claude_calls()[-1]["args"])
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "hidden again")
+
+    def test_already_done_button_hides_the_chat(self):
+        RoadmapDeleteTests.ready(self, "Feature")
+        RoadmapDeleteTests.bind(self, 1)
+        data = self.one(self.page(f"rmf:{DEMO}:1")[1], f"rmfy:{DEMO}:1:")
+        self.page(data)
+        self.wait(lambda: self.state()["sessions"][SID].get("closed"), "hidden")
+        self.assertIsNone(self.state()["current"])
 
 
 class GitTaskTests(TaskFlowCase):
@@ -7313,7 +7775,7 @@ class CloseLaterTests(TaskFlowCase):
         self.message("scripted tasknow taskdone:1")
         self.said("checked by its own chat")
         sid = self.check()[1]["sid"]
-        self.wait(lambda: self.state()["sessions"][sid].get("close_due"), "due")
+        self.wait(lambda: sid in self.state()["replies"] and not self.state()["running"], "asked")
         self.assertNotIn("closed", self.state()["sessions"][sid])
         return sid
 
@@ -7343,14 +7805,11 @@ class CloseLaterTests(TaskFlowCase):
         self.wait(lambda: self.state()["sessions"][sid].get("closed"), "closed")
         self.assertEqual(self.state()["replies"], {})
 
-    def test_not_closed_after_the_user_used_it(self):
+    def test_leaves_again_after_the_reply(self):
         sid = self.asked()
         self.message("go on")
         self.said("answer to go on")
-        self.wait(lambda: not self.state()["running"], "idle")
-        time.sleep(0.8)
-        self.assertNotIn("closed", self.state()["sessions"][sid])
-        self.assertNotIn("close_due", self.state()["sessions"][sid])
+        self.wait(lambda: self.state()["sessions"][sid].get("closed"), "hidden again")
 
 
 class TaskFixTests(InProcess, unittest.TestCase):
@@ -8067,6 +8526,10 @@ class DecisionKeptTests(TidyCase):
         self.done()
         self.kill()
         state = self.state()
+        delay = 20 * 60
+        self.assertAlmostEqual(state["jobs"][0]["at"], state["limit_pause"]["hit"] + delay, delta=1)
+        # The reset and the 20 minutes after it are over.
+        state["limit_pause"] = {"hit": time.time() - delay}
         state["jobs"][0]["at"] = time.time()
         self.write_state(state)
         self.tg.calls.clear()

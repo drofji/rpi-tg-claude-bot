@@ -13,7 +13,8 @@ Telegram chat. The bot serves exactly one Telegram user.
   clone) and several [chats](#chats) per project; history, export, rename,
   delete; Claude compacts long chats by itself.
 - Reply to a message of the bot to write to its chat ([Replies](#replies)).
-- Chats unused for 12 hours are deleted automatically (can be switched off).
+- Finished chats leave the list by themselves; chats unused for 12 hours are
+  deleted automatically (can be switched off).
 - Messages are queued per chat and go to Claude together when it is free; a
   limited number of chats run in parallel.
 - Tasks per project in versions, planned with Claude and started only after your
@@ -33,8 +34,8 @@ Telegram chat. The bot serves exactly one Telegram user.
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
 - Prompt styles, built in or your own.
 - 5-hour and weekly usage with the time until reset.
-- Messages for later (`Later`, `/in`, `/at`); after a usage limit the task
-  continues by itself once the limit resets.
+- Messages for later (`Later`, `/in`, `/at`); near or at a usage limit messages
+  wait and go on by themselves 20 minutes after the reset.
 - File uploads; optional local transcription of voice messages ([`voice/`](voice)).
 - Survives network loss and restarts: undelivered answers are sent later,
   interrupted chats get a "Continue" button.
@@ -224,18 +225,28 @@ the active project; opening a project changes nothing.
 Opening a chat shows its state (working, waiting for your answer, queued, paused
 by a usage limit, interrupted or idle), your last message and Claude's last
 answer, both shortened (`📜 History` shows more). Open questions of a working
-chat move below it. In lists `⏳` marks a working chat, `❓` one that needs your
-answer and `✅` the active one.
+chat move below it. In lists `⏳` marks a working chat, `❓` one that needs you,
+`✅` the active one and `💬` any other; a chat of a task also shows its number
+and status. Lists are grouped by project; in each project working chats come
+first, then those that need you, and lines below count them.
 
 `➕ New` asks for the project (with only one it starts at once). A message, file
 or voice message sent while no chat is open is kept until you choose the project,
 then sent there; `✖️ Don't send` drops it.
 
+A finished chat leaves the list: one of a task once the task is done or dropped,
+one without a task after 2 hours without use (also the active one; your next
+message then goes where it belongs or starts a new chat). It never leaves while
+something of it is open, such as a question, a waiting or later message or a
+usage pause. A reply to its messages brings it back; so does reopening its task.
+An opened chat stays at least 10 minutes.
+
 Auto-delete (on by default) removes chats unused for 12 hours together with their
 history, without a message. Running chats and chats with queued or later messages
-are kept, as are chats of open task checks. Chats of finished tasks are closed
-and go after 12 hours in any case. After the update that added this, and after
-switching it on again, nothing is deleted for 12 hours.
+are kept, as are chats of open task checks. Chats of finished tasks leave the
+list and go 12 hours later in any case. Switched off, chats without a task stay
+in the list. After the update that added this, and after switching it on again,
+nothing is deleted for 12 hours.
 
 ## .gitignore
 
@@ -423,10 +434,10 @@ without such a server nothing changes.
   `💾 Commit and push` (only then does the bot ask Claude to do it, and only when
   your settings and the machine's lock allow it), `Not part of it` and
   `✅ Done without it`. The bot never commits or pushes itself.
-- **Closing:** the chat of a finished task is closed, unless something of it
-  is still open. If only answer buttons keep it open, it is closed once they are
+- **Closing:** the chat of a finished task leaves the list, unless something of
+  it is still open. If only answer buttons keep it, it leaves once they are
   gone or after 12 hours without use. A reply to its messages, or any other use,
-  opens it again.
+  brings it back.
   `❌ Something is wrong` on the done message restarts the work; a plain reply
   does not.
 - **Ideas:** Claude may suggest up to 2 per run (for this project or this bot);
@@ -623,6 +634,13 @@ data. A short form appears below answers, while Claude works, and in Menu:
 🟡 from 80 %, 🔴 from 95 %, with one warning each per window. The numbers come
 from Claude Code while it works; when they are old, the bot asks
 `claude -p /usage`, which does not count against the limits.
+
+From 99 % of the 5-hour or the weekly window nothing new is sent to Claude. Your
+message is saved and goes 20 minutes after the reset; if both windows are full,
+the later one counts. A task that is already running is not interrupted, and the
+messages waiting behind it are kept in their order. A run that Claude refuses
+because of a limit makes all chats wait in the same way. `⏰ Later` shows what
+waits; `▶️` starts it by hand once the limit has reset, `🗑` or `/stop` drops it.
 
 ## Progress
 

@@ -228,6 +228,14 @@ if "usage80" in words:
     limits(0.85)
 if "usage96" in words:
     limits(0.96)
+if "usage98" in words:
+    limits(0.98)
+if "usage99" in words:
+    limits(0.99)
+if "week99" in words:
+    limits(0.2, 0.99)
+if "full99" in words:
+    limits(0.99, 0.99)
 if "slow" in words:
     release = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("release")
     while not release.exists():
