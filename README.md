@@ -11,7 +11,8 @@ Telegram chat. The bot serves exactly one Telegram user.
   ([Prompts for other projects](#prompts-for-other-projects))
 - Projects (folders under `~/projects`: new local folder, new Git repository or
   clone) and several
-  sessions per project; history, export, rename, compact, delete.
+  sessions per project; history, export, rename, delete; Claude compacts
+  long sessions by itself.
 - Sessions of all projects in one list, grouped by project.
 - Reply to a message of the bot to write to its session ([Replies](#replies)).
 - Just write: the message goes to the session it belongs to, or the bot asks
@@ -110,7 +111,7 @@ lead. `/menu` or `/start` bring the menu back if it is ever missing.
 - **🗺 Tasks:** one line per project with a roadmap (open, in progress, waiting
   for approval) and a button for up to 8 of them.
 - **💬 Sessions:** the 6 last used sessions, `📋 All sessions`, `➕ New`.
-- **A session:** `📜 History`, `✏️ Rename`, `🗜 Compact` / `🗑 Delete`,
+- **A session:** `📜 History`, `✏️ Rename` / `🗑 Delete`,
   `➕ New here`, `⛔ Stop` (and `▶️ Continue` after an interruption).
 - **📁 Projects:** up to 8 projects, `➕ New project`, `📋 All projects`.
 - **A project:** its 5 newest sessions, `➕ New here`, `🌿 Git`, `📄 .gitignore`,
@@ -267,6 +268,11 @@ switching it on again, nothing is deleted for 12 hours.
 
 Any other text, including other slash commands, goes to Claude.
 
+Compaction needs no button: Claude Code compacts a long session by itself, and
+`/compact [words]` still does it by hand. What matters is kept outside the
+session: [progress notes](#progress-notes) on roadmap tasks and, if you have
+connected one, a [memory tool](#memory-tool).
+
 ## Settings
 
 `🎛 Settings` holds the common values for all projects. A project can differ:
@@ -373,6 +379,24 @@ binds the session to the task; a session bound to another open task is refused.
 
 A project with `.claude/issues.json` or `.claude/issues.py` has its own tracker:
 the bot only shows it, runs its release check and can start a discussion.
+
+## Progress notes
+
+While working on a task, Claude records after each step what is done, what was
+decided and what comes next (`bot.py --roadmap note ID`, text on standard
+input, at most 500 characters; the last 20 are kept). Recognised passwords and
+tokens are blanked out. Notes do not change the status or your approval. The task
+page and `show ID` list them; a new or compacted session of the task gets them
+again with the plan. The session that checks a task does not.
+
+## Memory tool
+
+If a connected MCP server offers both `mem_search` and `mem_save`, the bot notes
+this for the project (from the next message on) and asks Claude to search it
+before larger work and to save lasting decisions, pitfalls and your wishes
+there. Progress and plans stay in the roadmap. Autopilot runs and task checks
+are not asked. The bot writes nothing into it itself and installs nothing;
+without such a server nothing changes.
 
 ## Tasks
 

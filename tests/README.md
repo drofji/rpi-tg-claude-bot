@@ -15,6 +15,8 @@ python3 -m unittest discover -s tests
   and `verdict:ID:ok|bad|see` make `fake_claude.py` call the
   real `bot.py --roadmap`, `termsubmit` the real `bot.py --termbot submit`,
   `offerprojects` the real `bot.py --projects offer`.
+  `init.json` (tools and MCP servers) is sent as the init event; `earlycompact`
+  and `autocompact` report a compaction before or after the first answer.
 - The bot writes `state.json`, `context.json`, `runs.jsonl` and `outbox.json`
   into the temporary state folder of each test. In a prompt, `cost` makes
   `fake_claude.py` report turns, tokens and cost.

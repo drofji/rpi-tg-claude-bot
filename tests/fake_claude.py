@@ -40,7 +40,7 @@ if "--json-schema" in args:
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
 for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",
-              "project-rules", "termbot-rules",
+              "memory-rules", "project-rules", "termbot-rules",
               "quoted-message", "session-context", "task-feedback"):
     words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
@@ -120,6 +120,12 @@ def limits(five, seven=0.08):
                                                    "resetsAt": now + 3 * 3600 + 630, "unifiedWindows": windows})
 
 
+# init.json: tools and MCP servers of the init event; "earlycompact": compacted before the first answer.
+start = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("init.json")
+if start.exists():
+    emit(type="system", subtype="init", **json.loads(start.read_text()))
+if "earlycompact" in words:
+    emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
 use("t0", "Bash", command="ls")
 # "termsubmit" hands the request in termbot.json to the real tool, "termsubmit2" twice.
 if {"termsubmit", "termsubmit2"} & set(words.split()):

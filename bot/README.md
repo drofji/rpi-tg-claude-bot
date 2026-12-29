@@ -17,7 +17,8 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `routes` (open "Where does this belong?" questions with
+  `usage`, `warned`, `memory` (project to the name of its memory server),
+  `routes` (open "Where does this belong?" questions with
   their messages, newest 20), `moves` (the newest 20 routed messages that "Wrong
   place" can move), `routed` (last delivery), `opened` (when you last opened a
   session), `handoffs` (open requests to the term bot: session, project,
@@ -164,6 +165,18 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   1 refused or open tasks, 2 usage, 3 not found, 4 file unusable, 5 locked,
   6 own tracker). `follow()` sets `ROADMAP_DIR` and `ROADMAP_APPROVALS`, not for
   a project with its own tracker.
+- `bot.py --roadmap note ID` (text on stdin) adds to the optional task key
+  `notes` (`at`, `text`; last 20, 500 characters, secrets blanked; format stays
+  1, not part of the approval). `task_notes` puts them into `<roadmap-task>` in
+  the phases `plan` and `work`, up to 4000 characters, outside the digest of the
+  blocks, so a new note alone sends nothing again.
+- `<memory-rules>`: `note_memory` reads `tools` and `mcp_servers` of the
+  `system/init` event and keeps the server with `mem_search` and `mem_save` per
+  project in the state key `memory` (forgotten only when no server is
+  `pending`). Not added for autopilot runs, checks and commands.
+- Compaction is Claude Code's own; on `compact_boundary` the blocks are sent
+  again with the next message. The Compact button is gone, `/compact` and the
+  old button label still work.
 - `roadmap_delete` (buttons `rmk:`, `rmky:` with a digest of title, text, plan
   and state) removes a task and its approval; `next_id` stays. The tool refuses
   `delete`.
