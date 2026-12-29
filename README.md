@@ -16,7 +16,8 @@ Telegram chat. The bot serves exactly one Telegram user.
 - Finished chats leave the list by themselves; chats unused for 12 hours are
   deleted automatically (can be switched off).
 - Messages are queued per chat and go to Claude together when it is free; a
-  limited number of chats run in parallel.
+  limited number of chats run in parallel, fewer near a usage limit
+  ([Fewer chats near a limit](#fewer-chats-near-a-limit)).
 - Tasks per project in versions, planned with Claude and started only after your
   approval.
 - Tasks are recorded, checked and closed for you; done means committed and
@@ -89,7 +90,7 @@ claude        # log in, then exit
 
 ```sh
 ALLOWED_USER=123456789
-#MAX_PARALLEL=3
+#MAX_PARALLEL=5
 #VOICE_LANGUAGES=ru,de,en
 #COMMIT_CHECK=/path/to/program   # exit code other than 0: "blocked", no commit is asked for
 ```
@@ -466,6 +467,8 @@ starts, and the page says why.
   for work and 4 % / 1 % for a check until 5 are known).
 - A running run is ended at 85 % of the 5-hour window or 95 % of the week, after
   2 hours, and when an update waits. It goes on later.
+- Nothing new starts while a usage level limits the chats
+  ([Fewer chats near a limit](#fewer-chats-near-a-limit)).
 - One more task slot must stay free for you: with `MAX_PARALLEL=1` nothing starts.
 
 **What an unattended run may not do:** commit, push, stash, reset, check out,
@@ -537,7 +540,8 @@ asked to keep them short. A plan can be approved to go on in Auto or asking
 before commands (both only for this task), or sent back with a comment.
 
 Without an answer a request is denied after the `Answer time limit` (default
-1 h). A waiting task keeps its place among the parallel ones. `Longest task time`
+1 h). A chat with an open question keeps no place among the parallel ones and
+goes on at once after your answer. `Longest task time`
 (Settings → Chats) stops a task that works too long (waiting does not count);
 queued messages still run. Background work keeps a task open and is ended after
 1 h of silence, or soon if messages are queued and only shell commands are left.
@@ -642,11 +646,34 @@ messages waiting behind it are kept in their order. A run that Claude refuses
 because of a limit makes all chats wait in the same way. `⏰ Later` shows what
 waits; `▶️` starts it by hand once the limit has reset, `🗑` or `/stop` drops it.
 
+## Fewer chats near a limit
+
+Up to 5 chats work at once (`MAX_PARALLEL`). Near a limit there are fewer:
+
+- 5-hour window above 50 %: 3 chats; above 80 %: 1.
+- Week above 80 %: 3 chats; above 90 %: 1.
+
+The stricter of both counts. A window that is unknown or has reset is ignored.
+From 99 % the pause above applies. A running answer is never cut; further
+messages wait until there is a place. While there is work, usage is refreshed
+from 45 %.
+
+Waiting chats take their turn in this order: the one marked `Run first`, your own
+messages, started tasks, task checks, scheduled and automatic messages. Within a
+step the longer wait goes first. After 30 minutes a chat moves up one step, but
+never up to your own messages.
+
+A waiting chat shows the reason and its place, and Menu shows the level. The
+`⏫ Run first` button, on its progress message and chat page, puts it first in
+line until its next answer; only one chat at a time has this mark. It does not
+lift a level or a pause.
+
 ## Progress
+
 
 While Claude works, one short message shows the current step, how many steps of
 its list are done, how many messages wait, and the time, with `⛔ Stop` and
-`🔎 Details`. Details shows for this task the last finished steps (✓/✗), the task
+`🔎 Details` (`⏫ Run first` instead while the chat waits for its turn). Details shows for this task the last finished steps (✓/✗), the task
 list, the number of changed files, commands and helpers, waiting messages and
 limits. The setting `Progress detail` chooses Normal, Detailed (open from the
 start) or Compact (no second line). Passwords and tokens that are easy to

@@ -45,6 +45,9 @@ python3 -m unittest discover -s tests
 - Usage gate: `LimitPauseTests` and `LimitGateTests` (in process, exact times). In
   a prompt `usage98`, `usage99`, `week99` and `full99` make `fake_claude.py`
   report those shares of the windows.
+- Fewer chats near a limit: `ParallelPureTests` (levels, waiting order, due jobs)
+  and `SlotStateTests` (places, open requests), both in process, and `LevelTests`
+  (stored usage, waiting text, `Run first`, open questions, `Stop`, restart).
 - `fake_termbot.py`: a fake approval socket (off, hanging, invalid, refusing or
   dropping). The real term bot and the real Claude CLI are not covered.
 

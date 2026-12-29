@@ -19,7 +19,7 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `memory` (project to the name of its memory server),
+  `usage`, `warned`, `first` (the chat marked `Run first`, else empty), `memory` (project to the name of its memory server),
   `routes` (open "Where does this belong?" questions with
   their messages, newest 20), `moves` (the newest 20 routed messages that "Wrong
   place" can move), `routed` (last delivery), `opened` (when you last opened a
@@ -264,7 +264,13 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - The gate: `note_pause` and `limit_hit` fill `limit_pause`, `limit_until` is the
   latest reset plus `LIMIT_DELAY`. `submit`, `worker` and a run that waited for a
   slot turn prompts into `limit` jobs (`hold_queue`); `ask_router` and
-  `pilot_gate` make no model call. From 90 % `usage_tick` keeps the numbers fresh.
+  `pilot_gate` make no model call. From 45 % `usage_tick` keeps the numbers
+  fresh while there is work.
+- Places: `allowed_parallel` gives the number of chats from the stored usage and
+  `MAX_PARALLEL`. `take_slot` gives a free place to the first of `wait_order`
+  (callback `first:ID` sets `first`); a chat with an open request holds none.
+  A `limit` job may carry its `step`. `pilot_gate` starts nothing while a level
+  is active.
 
 ## Environment
 
@@ -275,7 +281,8 @@ Optional:
 
 - `PROJECTS_DIR` (default `~/projects`)
 - `STATE_DIRECTORY` (set by systemd)
-- `MAX_PARALLEL` (default 3): tasks running at the same time, others wait
+- `MAX_PARALLEL` (default 5): most chats working at the same time, others wait;
+  usage levels can lower it
 - `COMMIT_CHECK`: program whose non-zero exit code makes the Git page show
   "Commit/push: blocked" and keeps the bot from asking for a commit
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)

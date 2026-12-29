@@ -1209,7 +1209,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.22.0"
+__version__ = "0.23.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -1237,7 +1237,7 @@ CLAUDE = os.environ.get("CLAUDE_BIN") or "claude"
 API = os.environ.get("TELEGRAM_API") or "https://api.telegram.org"
 VOICE = Path(os.environ.get("VOICE_DIR") or HOME / ".local/share/claudebot-voice")
 COMMIT_CHECK = os.environ.get("COMMIT_CHECK")
-MAX_PARALLEL = max(1, number("MAX_PARALLEL", 3))
+MAX_PARALLEL = max(1, number("MAX_PARALLEL", 5))
 TICK = number("SCHEDULER_TICK", 5.0)
 RETRY_DELAY = number("RETRY_DELAY", 2.0)
 EXIT_GRACE = number("EXIT_GRACE", 30.0)
@@ -1250,6 +1250,11 @@ BACKGROUND_TIME = number("BACKGROUND_TIME", 3600.0)    # longest silence of back
 TIME_FACTOR = number("TIME_FACTOR", 1.0)          # shortens the answer and task limits in tests
 LIMIT_STOP = 0.99          # from this share of a usage window no request goes to Claude
 LIMIT_DELAY = 20 * 60      # and after its reset the bot waits this long
+# Near a limit fewer chats work at once: (share used above, chats at a time), strictest first.
+LEVELS = {"seven_day": ((0.9, 1), (0.8, 3)), "five_hour": ((0.8, 1), (0.5, 3))}
+WINDOW_TIME = {"five_hour": 5 * 3600, "seven_day": 7 * 86400}
+FIRST, USER, TASK, CHECK, LATER_STEP = 1, 2, 3, 4, 5    # who gets a free place first
+PROMOTE = 30 * 60    # who waits longer moves up one step, but never past the user
 HELD = -1.0                # what a run returns that did not start because of the limit
 MENU_GRACE = number("MENU_GRACE", 60.0)          # a menu used this recently stays after an answer
 TAP_GUARD = number("TAP_GUARD", 1.0)              # a new request in the same message ignores taps this long
@@ -1510,14 +1515,15 @@ Claude asks for permission with buttons. Stop ends a running task.
 Menu has tasks, projects, autopilot, later, usage and settings.
 Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.
 You can also send files and voice messages."""
-WHATS_NEW = """**What's new in 0.22.0**
+WHATS_NEW = """**What's new in 0.23.0**
 Answers start with the text, the rest is behind Details.
 Four fixed buttons and one menu. Conversations are now Chats.
 One card at a time, everything else waits in Needs you.
 Only answers, questions and errors make a sound.
 Permissions are one short question, with Always under More.
 Finished chats leave the list by themselves.
-Near the usage limit messages wait and go on 20 minutes after the reset."""
+Near the usage limit messages wait and go on 20 minutes after the reset.
+Close to a limit fewer chats work at once, Run first lets one go ahead."""
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1571,7 +1577,7 @@ COLOURS = {**dict.fromkeys(("rq:y", "rmu", "rms", "tk:y", "tk:c", "ap:c", "ap:y"
            **dict.fromkeys(("retry", "ib", "updyes", "guy", "wy", "iy", "ia", "rmcy", "rmcm", "rmfy", "rmp",
                             "tk:r"), "primary"),
            **dict.fromkeys(("stop", "delyes", "stdy", "wcy", "sry", "rd", "rmky", "iry", "idy"), "danger")}
-LATE = ("rq", "su", "qa")    # callbacks answered after their action, with a toast
+LATE = ("rq", "su", "qa", "first")    # callbacks answered after their action, with a toast
 ANSWER_CHARS, ANSWER_LINES, HEAD_CHARS, HEAD_LINES = 900, 22, 500, 16    # see fold()
 # Messages starting with these carry results and are never overwritten by a menu.
 
@@ -1596,6 +1602,8 @@ stopped = set()
 resumed = set()   # sessions restarted after a usage limit, one at a time
 lanes = {}        # session id -> input waiting behind a download or transcription
 slots = set()     # sessions that currently run Claude
+waiters = {}      # session id -> {"step", "since"} of a run that waits for a place
+steps = {}        # session id -> [[prompt, step]] of the prompts that have not run
 clones = set()
 git_busy = set()    # projects with a Git command of the Git page running
 started_at = {}   # session id -> start of the running task
@@ -2513,7 +2521,7 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("routes", {}), ("moves", {}), ("routed", {}), ("opened", 0),
                     ("checks", {}), ("suggestions", {}), ("pilot", {}), ("week_use", {}), ("active_at", 0),
                     ("review", {}), ("limit_pause", {}), ("pages", []), ("nostyle", ""), ("cards", {}), ("memory", {}), ("nav", {}),
-                    ("kb", 0), ("asks", {}), ("decided", {}), ("menu_files", [])):
+                    ("kb", 0), ("asks", {}), ("decided", {}), ("menu_files", []), ("first", "")):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
@@ -2552,6 +2560,8 @@ if "whatsnew" not in state and not state["sessions"]:
     state["whatsnew"] = __version__    # a new installation has nothing to compare with
 for found in state["sessions"].values():
     found.pop("close_due", None)    # of versions up to 0.20
+if not isinstance(state["first"], str) or state["first"] not in state["sessions"]:
+    state["first"] = ""    # the chat marked with "Run first"
 queues = state["queues"]    # session id -> waiting prompts
 uploads = state["uploads"]  # session id -> files to mention in the next message
 
@@ -3495,7 +3505,7 @@ def pause_line():
 def usage_tick():
     """Near the limit the numbers have to be fresh while there is work."""
     with lock:
-        high = any(percent >= 90 for _, percent, _ in usage_windows())
+        high = any(percent >= 45 for _, percent, _ in usage_windows())
         active = bool(running or state["jobs"])
     if high and active:
         refresh_usage()
@@ -3612,6 +3622,55 @@ def usage_windows():
             yield name, round(used * 100), reset
 
 
+def allowed_parallel(usage, now, most=None):
+    """(chats that may work at once, the limit that lowers it or ""). Unknown numbers limit nothing."""
+    most = MAX_PARALLEL if most is None else most
+    count, reason = None, ""
+    if not isinstance(usage, dict):
+        return most, ""
+    for name, levels in LEVELS.items():    # the week first: it wins a tie
+        window = usage.get(name)
+        if not isinstance(window, dict):
+            continue
+        used, reset, at = window.get("utilization"), window.get("resetsAt"), window.get("at")
+        if not is_number(used) or not 0 <= used <= 2 or reset is not None and not is_number(reset):
+            continue
+        if reset is not None:
+            if not reset > now:
+                continue
+            if reset > now + 9 * 86400:
+                reset = None
+        # With a reset ahead the use only grows; without one the reading gets old.
+        if reset is None and not (is_number(at) and now - at < WINDOW_TIME[name]):
+            continue
+        found = next((n for share, n in levels if used > share), None)
+        if found is not None and (count is None or found < count):
+            count, reason = found, f"{WINDOWS[name][1].lower()} {round(used * 100, 1):g}%"
+    return (most, "") if count is None else (min(most, count), reason)
+
+
+def wait_order(found, first, now):
+    """The waiting chats, next first. found: session id -> {"step", "since"}."""
+    def rank(sid):
+        step, since = found[sid]["step"], found[sid]["since"]
+        if sid == first:
+            step = FIRST
+        elif now - since > PROMOTE and step > TASK:
+            step -= 1
+        return step, since, sid
+    return sorted(found, key=rank)
+
+
+def at_a_time(n):
+    return "1 chat at a time" if n == 1 else f"{n} chats at a time"
+
+
+def level_line():
+    with lock:
+        count, reason = allowed_parallel(state["usage"], time.time())
+    return f"\u23f8 {reason[0].upper()}{reason[1:]}: {at_a_time(count)}." if reason else ""
+
+
 def mark(percent):
     return "🔴" if percent >= 95 else "🟡" if percent >= 80 else "🟢"
 
@@ -3644,7 +3703,7 @@ def show_usage(note=""):
         text.append("No data yet.")
     elif state["usage"].get("at"):
         text.append(f"Data from {duration(time.time() - state['usage']['at'])} ago.")
-    for extra in (pause_line(), note):
+    for extra in (pause_line() or level_line(), note):
         if extra:
             text.append(extra)
     show("\n".join(text), [[("🔄 Refresh", "usagerefresh"), ("\U0001f4c8 Statistics", "stats:7")],
@@ -3861,6 +3920,7 @@ def open_request(sid, channel, progress, event):
         else:
             series.pop(sid, None)
         requests[rid] = item
+        slot_free.notify_all()    # a chat that asks gives up its place
     if other:
         threading.Thread(target=refresh_front, args=(sid,), daemon=True).start()
     else:
@@ -4551,6 +4611,7 @@ class Progress:
         self.commands = self.agents = 0
         self.text = ""
         self.force = False
+        self.place, self.waiting, self.ungated = None, False, False    # see take_slot()
         # The progress message; its reporter thread is the only one that replaces it.
         self.message_id, self.move, self.over = None, False, False
         self.details = state["progress"] == "detailed"
@@ -4730,7 +4791,9 @@ def undo_rows(sid, move):
 
 
 def progress_params(sid, progress):
-    rows = [[("\u26d4 Stop", f"stop:{sid}"), ("\U0001f50e Details", f"progress:{sid}")]]
+    other = ("\u23eb Run first", f"first:{sid}") if progress.waiting and state["first"] != sid \
+        else ("\U0001f50e Details", f"progress:{sid}")
+    rows = [[("\u26d4 Stop", f"stop:{sid}"), other]]
     with lock:
         move = progress.newest_move(sid)
     if move:
@@ -4821,9 +4884,77 @@ def limit_jobs(sid):
     return sorted((j for j in state["jobs"] if j["sid"] == sid and j["kind"] == "limit"), key=lambda j: j["at"])
 
 
-def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False):
+def prompt_step(sid, origin):
+    """How much a prompt is in a hurry. origin: "user", "later" or "bot". Call with the lock held."""
+    if (state["sessions"].get(sid) or {}).get("pilot"):
+        return LATER_STEP
+    if origin in ("user", "later"):
+        return USER if origin == "user" else LATER_STEP
+    return {"work": TASK, "check": CHECK}.get((task_binding(sid) or {}).get("phase"), LATER_STEP)
+
+
+def take_steps(sid, prompts):
+    """The best step of all prompts of a chat; those that run now are forgotten. Call with the lock held."""
+    entries, left = steps.pop(sid, []), list(prompts)
+    best = min((step for _, step in entries), default=LATER_STEP)
+    rest = []
+    for entry in entries:
+        if entry[0] in left:
+            left.remove(entry[0])
+        else:
+            rest.append(entry)
+    if rest:
+        steps[sid] = rest
+    return best
+
+
+def my_turn(sid, place, now):
+    """Is one of the free places for this chat? Call with the lock held."""
+    count, _ = allowed_parallel(state["usage"], now)
+    asking = {i["sid"] for i in requests.values()}    # they wait for the user and take no place
+    free = count - len(slots - asking)
+    return sid in wait_order({**waiters, sid: place}, state["first"], now)[:max(0, free)]
+
+
+def waiting_note(sid, place, now):
+    """Call with the lock held."""
+    count, reason = allowed_parallel(state["usage"], now)
+    n = wait_order({**waiters, sid: place}, state["first"], now).index(sid) + 1
+    if reason and count < MAX_PARALLEL:
+        return f"Waiting: {reason}, {at_a_time(count)}, place {n}"
+    return f"Waiting until another task is done, place {n}"
+
+
+def is_waiting(sid):
+    progress = progresses.get(sid)
+    return sid in waiters or bool(progress and progress.waiting)
+
+
+def take_slot(sid, progress):
+    """Wait for a place among the working chats. False: the usage pause has begun."""
+    with lock:
+        waiters[sid] = progress.place
+        try:
+            while sid not in stopped:
+                if not progress.ungated and limit_until():
+                    return False
+                now = time.time()
+                if my_turn(sid, progress.place, now):
+                    slots.add(sid)
+                    break
+                progress.waiting, progress.note = True, waiting_note(sid, progress.place, now)
+                slot_free.wait(0.5)
+            return True
+        finally:
+            waiters.pop(sid, None)
+            progress.waiting, progress.force = False, True
+            slot_free.notify_all()
+
+
+def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False, origin=None):
     """announce: the user wrote it. line: what the work message says about it. move: it was routed.
-    force: the user starts it although the pause is not over. due: it is the next of the waiting ones."""
+    force: the user starts it although the pause is not over. due: it is the next of the waiting ones.
+    origin: who asks, see prompt_step(); else "user" if announce."""
     with lock:
         if sid not in state["sessions"]:
             return
@@ -4850,6 +4981,7 @@ def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=Fa
         if beside:
             run_["mixed"] = True
         earlier = limit_jobs(sid)
+        step = prompt_step(sid, origin or ("user" if announce else "bot"))
         # Nothing overtakes what already waits for the limit.
         wait = not force and bool(earlier and not due or not queued and limit_until())
         if wait and mine:
@@ -4859,10 +4991,15 @@ def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=Fa
             at = max(limit_until(), time.time())
             if earlier:
                 at = min(at, earlier[0]["at"] - 0.001) if due else max(at, earlier[-1]["at"] + 0.001)
-            add_job(sid, at, prompt, "limit")
+            add_job(sid, at, prompt, "limit", step=step)
         elif queued:
             queues.setdefault(sid, []).append(prompt)
+            steps.setdefault(sid, []).append([prompt, step])
+            progress = progresses.get(sid)
+            if progress and progress.place and sid not in slots:    # it raises a waiting chat
+                progress.place["step"] = min(progress.place["step"], step)
         else:
+            steps.setdefault(sid, []).append([prompt, step])
             running[sid] = None
             started_at[sid] = time.time()
             state["running"][sid] = prompt
@@ -4893,6 +5030,7 @@ def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=Fa
         with lock:
             running.pop(sid, None)
             state["running"].pop(sid, None)
+            steps.pop(sid, None)
             if not mine:
                 add_job(sid, time.time(), prompt, "update")
             elif state["pilot"]["run"]:
@@ -5034,6 +5172,8 @@ def worker(sid, prompt, force=False):
             log("project offer failed:", repr(e))
         with lock:
             stopped.discard(sid)    # a stop never reaches messages sent after it
+            if state["first"] == sid and not until:    # it has had its turn
+                state["first"] = ""
             stop_notes.pop(sid, None)
             if sid in state["sessions"]:
                 state["sessions"][sid]["seen"] = time.time()
@@ -5052,6 +5192,7 @@ def worker(sid, prompt, force=False):
             prompt = joined(batch)
             if prompt is None:
                 queues.pop(sid, None)
+                steps.pop(sid, None)
                 running.pop(sid, None)
                 state["running"].pop(sid, None)
             save()
@@ -5127,8 +5268,11 @@ def run(sid, prompt, batch=(), force=False):
             s["title"] = " ".join(visible(prompt).split())[:40]
         s["updated"] = time.time()
         save()
-        full = len(slots) >= MAX_PARALLEL
+        now = time.time()
+        place = {"step": take_steps(sid, batch or [prompt]), "since": now}
+        note = "" if my_turn(sid, place, now) else waiting_note(sid, place, now)
     progress = progresses[sid] = Progress()
+    progress.place = place
     progress.pilot, progress.sid = bool(s.get("pilot")), sid
     progress.ungated = force
     # What the user writes to such a session is answered as usual.
@@ -5139,8 +5283,8 @@ def run(sid, prompt, batch=(), force=False):
     if not progress.quiet and not progress.pilot:    # decided in a run that ended without an answer
         with lock:
             progress.choices += state["decided"].get(sid, [])
-    if full:
-        progress.note = "Waiting until another task is done"
+    if note:
+        progress.note, progress.waiting = note, True
     if len(batch) > 1:
         line = f"Answers your {len(batch)} messages"
         progress.arrivals.append({"prompt": None, "line": line, "move": None})
@@ -5177,6 +5321,7 @@ def run(sid, prompt, batch=(), force=False):
             kept = [{**a, "prompt": prompt} for a in progress.arrivals
                     if a["move"] or until == HELD and a.get("keep")]
             arrivals[sid] = kept + arrivals.get(sid, [])
+            steps.setdefault(sid, []).insert(0, [prompt, place["step"]])
         if until == HELD:    # its decisions stay noted in "decided"
             return until
         carried_ = take_carried(sid)    # before a term bot note can take them
@@ -5196,13 +5341,7 @@ def run(sid, prompt, batch=(), force=False):
 
 def follow(sid, prompt, s, progress):
     """Run Claude and send the answer; return a time if a usage limit was hit."""
-    with lock:
-        while len(slots) >= MAX_PARALLEL and sid not in stopped:
-            progress.force = True    # show the change as soon as a slot is free
-            slot_free.wait(0.5)
-        if sid not in stopped:
-            slots.add(sid)
-    if sid not in stopped and not progress.ungated and limit_until():    # it closed while waiting for a slot
+    if not take_slot(sid, progress):    # the pause began while it waited
         return pilot_over(sid, "limit") if progress.pilot else HELD
     progress.note = "Claude is working …"
 
@@ -6471,10 +6610,12 @@ def when(ts):
         return "?"
 
 
-def add_job(sid, at, prompt, kind="user"):
+def add_job(sid, at, prompt, kind="user", step=None):
     with lock:
-        state["jobs"].append({"id": uuid.uuid4().hex[:12], "sid": sid, "at": at,
-                              "prompt": prompt, "kind": kind})
+        job = {"id": uuid.uuid4().hex[:12], "sid": sid, "at": at, "prompt": prompt, "kind": kind}
+        if step:    # orders the jobs of the limit among the chats
+            job["step"] = step
+        state["jobs"].append(job)
         save()
 
 
@@ -6489,9 +6630,11 @@ def hold_queue(sid, at, first=None):
         for a in arrivals.get(sid, []):    # they are found again by the prompt that will run
             if a["prompt"] in parts:
                 a["prompt"] = p
-        add_job(sid, at + n / 1000, p, "limit")
+        step = min((x for q, x in steps.get(sid, []) if q in parts), default=LATER_STEP)
+        add_job(sid, at + n / 1000, p, "limit", step=step)
     for n, job in enumerate(later, len(groups)):
         job["at"] = max(job["at"], at + n / 1000)
+    steps.pop(sid, None)
     save()
     return len(groups)
 
@@ -6543,6 +6686,17 @@ def note_job_decisions(job):
         state["decided"][job["sid"]] = state["decided"].get(job["sid"], []) + job["decided"]
 
 
+def due_jobs(jobs, first, now):
+    """What is due: the next limit job of each chat, in the order of wait_order(), then the others."""
+    earliest = {}
+    for job in sorted((j for j in jobs if j["kind"] == "limit"), key=lambda j: j["at"]):
+        earliest.setdefault(job["sid"], job)
+    ready = {sid: {"step": job["step"] if type(job.get("step")) is int else LATER_STEP, "since": job["at"]}
+             for sid, job in earliest.items() if job["at"] <= now}
+    rest = sorted((j for j in jobs if j["kind"] != "limit" and j["at"] <= now), key=lambda j: j["at"])
+    return [earliest[sid] for sid in wait_order(ready, first, now)] + rest
+
+
 def start_due_jobs():
     with lock:
         until = limit_until()
@@ -6552,7 +6706,7 @@ def start_due_jobs():
             for n, j in enumerate(early):    # their order stays
                 j["at"] = until + n / 1000
             save()
-        due = sorted((j for j in state["jobs"] if j["at"] <= time.time()), key=lambda j: j["at"])
+        due = due_jobs(state["jobs"], state["first"], time.time())
     if not due:
         return
     updating = any(j["kind"] in ("update", "termbot") for j in due) and installing()
@@ -6565,7 +6719,7 @@ def start_due_jobs():
             if j["kind"] == "termbot" and any(o["kind"] == "limit" and o["sid"] == j["sid"] for o in state["jobs"]):
                 continue    # what the limit interrupted goes first
             if j["kind"] == "limit":
-                if resumed or j["sid"] in running:
+                if j["sid"] in running or resumed and j["sid"] != state["first"]:
                     continue
                 resumed.add(j["sid"])
             state["jobs"].remove(j)
@@ -6586,7 +6740,8 @@ def start_due_jobs():
             else:
                 word = "Scheduled" if j["kind"] == "user" else "Going on"
                 line = f"{word}: {shorten(' '.join(hide_secrets(visible(j['prompt'])).split()), 80)}"
-            submit(j["sid"], j["prompt"], announce=False, line=line, due=j["kind"] == "limit")
+            submit(j["sid"], j["prompt"], announce=False, line=line, due=j["kind"] == "limit",
+                   origin="later")
 
 
 def start_waiting(ident):
@@ -6611,7 +6766,7 @@ def start_waiting(ident):
     if state["tidy"] and job.get("note"):
         remove_message(job["note"])
     line = f"Going on: {shorten(' '.join(hide_secrets(visible(job['prompt'])).split()), 80)}"
-    submit(job["sid"], job["prompt"], announce=False, line=line, force=True)
+    submit(job["sid"], job["prompt"], announce=False, line=line, force=True, origin="user")
     show_jobs(0, "\u25b6\ufe0f Started.")
 
 
@@ -6986,8 +7141,11 @@ def stop(sid):
             lanes[sid].clear()
         carried.pop(sid, None)
         queues.pop(sid, None)
+        steps.pop(sid, None)
         arrivals.pop(sid, None)
         held_moves.pop(sid, None)
+        if state["first"] == sid:
+            state["first"] = ""
         save()
         active = sid in running
         if active:
@@ -7000,6 +7158,21 @@ def stop(sid):
         return bool(waiting) or mine
     end_task(sid)
     return True
+
+
+def run_first(sid):
+    """The next free place goes to this chat. No running one is cut and no limit is lifted."""
+    if not touch(sid):
+        return say_toast("This chat is gone.")
+    with lock:
+        ok = bool(is_waiting(sid) or limit_jobs(sid))
+        if ok:
+            state["first"] = sid    # only one chat at a time
+            save()
+            slot_free.notify_all()
+    say_toast("This chat runs first." if ok else "This chat is not waiting any more.")
+    if view.edit:
+        show_session(sid)
 
 
 # ---------------------------------------------------------------- Views
@@ -7033,12 +7206,14 @@ def show_menu():
     cur = state["current"]
     with lock:
         busy_ = [sid for sid in running if sid in state["sessions"]]
+        held = sum(is_waiting(sid) for sid in busy_)
     refresh_usage()
     limits = usage_line()
     chat_ = bare(label(cur)) if cur in state["sessions"] else "none"
-    working = f"{len(busy_)} chat{'' if len(busy_) == 1 else 's'}" if busy_ else None
+    active = len(busy_) - held
+    working = f"{active} chat{'' if active == 1 else 's'}" + (f", {held} waiting" if held else "") if busy_ else None
     text = [tile("☰ **Menu**", fact("Chat", chat_), fact("Working", working) if working else None,
-                 fact("Limits", limits) if limits else None, pause_line() or None)]
+                 fact("Limits", limits) if limits else None, pause_line() or level_line() or None)]
     found = len(needs_items())
     if found:
         text.append(f"\U0001f514 {found} thing{'' if found == 1 else 's'} need{'s' if found == 1 else ''} you")
@@ -7100,11 +7275,18 @@ def chat_rows(sid):
         working = sid in running
         cut = sid in state["interrupted"] and not working
         asked = next((rid for rid, i in requests.items() if i["sid"] == sid and i["shown"]), None)
+        ahead = state["first"] != sid and bool(is_waiting(sid) or limit_jobs(sid))
     rows = []
     if working:
         rows.append([("⛔ Stop", f"stop:{sid}")])
     elif cut:
         rows.append([("▶️ Continue", f"cont:{sid}")])
+    if ahead:
+        button = ("\u23eb Run first", f"first:{sid}")
+        if working:
+            rows[0].append(button)
+        else:
+            rows.append([button])
     if asked:
         rows.append([("❓ Show the question", f"nd:q:{asked}")])
     binding = task_binding(sid)
@@ -7958,8 +8140,12 @@ def session_status(sid, last):
         queued = len(queues.get(sid, []))
         held = sorted(job["at"] for job in state["jobs"] if job["sid"] == sid and job["kind"] == "limit")
         cut = sid in state["interrupted"]
+        waits = is_waiting(sid)
+        ahead = state["first"] == sid and bool(waits or held)
     if asking:
         out = ["❓ Waiting for your answer"]
+    elif working and waits and progresses.get(sid):
+        out = [f"\u23f8 {progresses[sid].note}"]
     elif working:
         progress = progresses.get(sid)
         if progress:
@@ -7977,6 +8163,8 @@ def session_status(sid, last):
         out = [f"💤 Nothing running. Last used {when(last).replace('today ', '')}"]
     if queued:
         out.append(f"📨 {queued} waiting")
+    if ahead:
+        out.append("\u23eb Runs first")
     binding = task_binding(sid)
     if binding and binding["phase"] == "plan":
         out.append(f"📝 Planning #{binding['id']}. No file changes yet.")
@@ -8061,15 +8249,20 @@ def chat_list(project=None):
         found = [(sid, x, session_state(sid, tasks), task_status(sid, tasks))
                  for sid, x in items if sid in state["sessions"]]
     order = list(dict.fromkeys(x["project"] for _, x in items))
-    rank = {"working": 0, "waiting": 1}
+    rank = {"working": 0, "queued": 0, "waiting": 1}
     return sorted(found, key=lambda x: (order.index(x[1]["project"]), rank.get(x[2], 2)))
 
 
 def chat_button(sid, s, state_, status):
-    icon = {"working": "⏳", "waiting": "❓"}.get(state_) or ("✅" if sid == state["current"] else "💬")
+    icon = {"working": "⏳", "queued": "\u23f8", "waiting": "❓"}.get(state_) or ("✅" if sid == state["current"] else "💬")
     name = shorten(bare(s["project"]), 20)
     binding = task_binding(sid)
     task = f"#{binding['id']} {ROADMAP_WORDS[status]} · " if binding and status in ROADMAP_WORDS else ""
+    if state_ == "queued":
+        with lock:
+            order = wait_order(waiters, state["first"], time.time())
+        if sid in order:
+            task = f"place {order.index(sid) + 1} \u00b7 {task}"
     text = shorten(" ".join(title(sid).split()), max(8, 55 - len(name) - len(task)))
     return (f"{icon} {task}{text} · {name}", f"use:{sid}")
 
@@ -8078,8 +8271,12 @@ def state_line(items):
     """How many chats of a list are in which state."""
     count = collections.Counter(x[2] for x in items)
     count["unfinished"] += count["finished"]    # until it is swept
-    parts = [f"{words}: {count[found]}" for found, words in
-             (("working", "⏳ working"), ("waiting", "❓ needs you"), ("unfinished", "💬 not finished"))
+    with lock:
+        level, reason = allowed_parallel(state["usage"], time.time())
+    why_ = f" ({reason})" if reason and level < MAX_PARALLEL else ""
+    parts = [f"{words}: {count[found]}" + (why_ if found == "queued" else "") for found, words in
+             (("working", "⏳ working"), ("queued", "\u23f8 waiting their turn"), ("waiting", "❓ needs you"),
+              ("unfinished", "💬 not finished"))
              if count[found]]
     return "".join(f"\n{part}" for part in parts)
 
@@ -8346,8 +8543,10 @@ def forget(sid, keep=False):
             if h["sid"] == sid and h["id"]:
                 threading.Thread(target=term_drop, args=(rid, h["id"]), daemon=True).start()
         state["sessions"].pop(sid, None)
-        for store in (arrivals, held_moves, saved_ids, queues, uploads, state["interrupted"], state["decided"]):
+        for store in (arrivals, held_moves, saved_ids, queues, steps, uploads, state["interrupted"], state["decided"]):
             store.pop(sid, None)
+        if state["first"] == sid:
+            state["first"] = ""
         save()
 
 
@@ -10306,7 +10505,7 @@ def roadmap_go(project, task_id, digest, approve, start):
     sid = bind_session(project, task["id"], "work")
     finish_card(f"▶️ Started #{task['id']}.")
     chat_page(sid, f"▶️ Started #{task['id']} in **{bare(project)}**.")
-    submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"))
+    submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"), origin="bot")
 
 
 def roadmap_end_planning(project, task_id):
@@ -10669,11 +10868,14 @@ def task_status(sid, tasks):
 
 
 def session_state(sid, tasks):
-    """working, waiting (for the user), unfinished or finished. Call with the lock held."""
+    """working, queued (for a place), waiting (for the user), unfinished or finished.
+    Call with the lock held."""
     s, binding, c = state["sessions"][sid], task_binding(sid), check_of(sid)[1]
     status, phase = task_status(sid, tasks), (binding or {}).get("phase")
     if any(i["sid"] == sid for i in requests.values()):
         return "waiting"
+    if sid in waiters:
+        return "queued"
     if sid in running or sid in lanes or queues.get(sid):
         return "working"
     if sid in state["replies"] or sid in state["interrupted"] or uploads.get(sid) \
@@ -11742,7 +11944,7 @@ def drop_button(data):
 
 def action(name, arg=""):
     cur = state["current"] if state["current"] in state["sessions"] else None
-    if name not in ("progress", "rq", "dt", "steps"):    # switching the detail must not cancel a pending input
+    if name not in ("progress", "rq", "dt", "steps", "first"):    # switching the detail must not cancel a pending input
         dropped = [state.pop(k, None) for k in ("input",) + (() if name == "later" else ("later",))]
         if any(dropped):
             save()
@@ -11920,6 +12122,8 @@ def action(name, arg=""):
                 show_stops("Nothing is running in this chat. Stop another one?")
             else:
                 notice("Nothing is running.")
+    elif name == "first":
+        run_first(arg)
     elif name == "cont":
         with lock:
             prompts = state["interrupted"].pop(arg, None)
@@ -11929,7 +12133,7 @@ def action(name, arg=""):
         if view.source and not view.edit:
             drop_button(f"cont:{arg}")
         for prompt in prompts:
-            submit(arg, prompt, announce=False)
+            submit(arg, prompt, announce=False, origin="user")    # the user just tapped
         if view.edit or not view.source:    # the page of the chat, or an old keyboard
             show_session(arg)
     elif name == "retry":
@@ -13010,6 +13214,9 @@ def pilot_gate(cost):
             return "an unattended run is working"
         if limit_until() or any(j["kind"] == "limit" for j in state["jobs"]):
             return "waiting for a usage limit"
+        level = allowed_parallel(state["usage"], time.time())[1]
+        if level:
+            return f"{level} used, nothing new starts"
         if MAX_PARALLEL - len(running) < 2:
             return "no free place would be left for you"
         if run_.get("not_before", 0) > time.time():

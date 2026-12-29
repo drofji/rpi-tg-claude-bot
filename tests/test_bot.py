@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from html.parser import HTMLParser
@@ -71,7 +72,7 @@ COLOURS = {None, "success", "primary", "danger"}
 ICONS = set("\U0001f4ac\u2795\u2630\U0001f5fa\U0001f319\U0001f4ca\u2139\u23f3\u2753\u2705\u26a0\U0001f440\U0001f4c2"
             "\U0001f4cd\u21aa\u25b6\U0001f5d1\U0001f4be\U0001f4ce\U0001f4dc\U0001f512\U0001f4c1\U0001f514\u2b05\U0001f4cb"
             "\u23f0\u2699\u26d4\u23f8\U0001f510\u274c\U0001f50e\U0001f4a1\U0001f4e8\u21a9\U0001f501\u270f\u2716\U0001f33f"
-            "\U0001f399\U0001f6ab\U0001f7e2\U0001f7e1\U0001f534")
+            "\U0001f399\U0001f6ab\U0001f7e2\U0001f7e1\U0001f534\u23eb")
 FORBIDDEN = re.compile(r"\b(sessions?|subagents?|tokens?|exit codes?|roadmaps?|callbacks?|digests?|transcripts?|prompts?)\b",
                        re.I)
 DELETES = ("del:", "delyes", "std:", "stdy", "rd:", "wc:", "wcy", "sr:", "sry", "rmk", "ir:", "iry", "id:", "idy")
@@ -1323,6 +1324,17 @@ class LimitGateTests(InProcess, unittest.TestCase):
             bot.usage_tick()
             refresh.assert_called_once_with()
 
+    def test_usage_is_refreshed_from_45_percent_while_there_is_work(self):
+        bot = self.bot
+        for used, work, calls in ((0.45, True, 1), (0.44, True, 0), (0.45, False, 0)):
+            bot.state["usage"] = {"five_hour": {"utilization": used, "resetsAt": None}, "at": 0}
+            bot.running.clear()
+            if work:
+                bot.running["a"] = None
+            with mock.patch.object(bot, "refresh_usage") as refresh:
+                bot.usage_tick()
+            self.assertEqual(refresh.call_count, calls, (used, work))
+
     def test_router_and_autopilot_call_no_model(self):
         bot = self.bot
         bot.state["limit_pause"] = {"seven_day": time.time() + 100}
@@ -1345,6 +1357,133 @@ class LimitGateTests(InProcess, unittest.TestCase):
         popen.assert_not_called()
         thread.assert_not_called()
         self.assertEqual([j["kind"] for j in bot.state["jobs"]], ["limit"])
+
+
+class ParallelPureTests(InProcess, unittest.TestCase):
+    def usage(self, now, **used):
+        return {name: {"utilization": u, "resetsAt": now + 600, "at": now} for name, u in used.items()}
+
+    def test_levels(self):
+        b, now = self.bot, 2_000_000_000
+        for used, five, week in ((0.5, 5, 5), (0.501, 3, 5), (0.8, 3, 5), (0.801, 1, 3), (0.9, 1, 3),
+                                 (0.901, 1, 1), (0.99, 1, 1)):
+            for name, count in (("five_hour", five), ("seven_day", week)):
+                self.assertEqual(b.allowed_parallel(self.usage(now, **{name: used}), now)[0], count, (name, used))
+        for text, count in (("50", 5), ("50.1", 3), ("80", 3), ("80.1", 1), ("90", 1), ("99", 1)):
+            found = b.parse_usage(f"Current session: {text}% used")["five_hour"][0]
+            self.assertEqual(b.allowed_parallel({"five_hour": {"utilization": found, "at": now}}, now)[0], count, text)
+
+    def test_the_stricter_window_wins(self):
+        b, now = self.bot, 2_000_000_000
+        self.assertEqual(b.allowed_parallel(self.usage(now, seven_day=0.91, five_hour=0.2), now),
+                         (1, "weekly limit 91%"))
+        self.assertEqual(b.allowed_parallel(self.usage(now, seven_day=0.2, five_hour=0.85), now),
+                         (1, "5-hour limit 85%"))
+        self.assertEqual(b.allowed_parallel(self.usage(now, seven_day=0.95, five_hour=0.85), now)[1],
+                         "weekly limit 95%")
+        self.assertEqual(b.allowed_parallel(self.usage(now, five_hour=0.801), now)[1], "5-hour limit 80.1%")
+        self.assertEqual(b.allowed_parallel(self.usage(now, seven_day=0.85), now)[0], 3)
+        self.assertEqual(b.allowed_parallel(self.usage(now, seven_day=0.85), now, 2),
+                         (2, "weekly limit 85%"))
+
+    def test_unknown_and_old_numbers_limit_nothing(self):
+        b, now = self.bot, 2_000_000_000
+        for usage in ({}, None, [], "?", {"five_hour": []}):
+            self.assertEqual(b.allowed_parallel(usage, now), (5, ""), usage)
+        for used in ("?", True, float("nan"), 91, [], None, -1):
+            self.assertEqual(b.allowed_parallel({"five_hour": {"utilization": used, "at": now}}, now), (5, ""), used)
+        for reset, at, count in ((now - 1, now, 5), (now, now, 5), ("x", now, 5), (True, now, 5),
+                                 (now + 60, None, 1), (None, now - 100, 1), (None, now - 5 * 3600, 5),
+                                 (None, None, 5), (now + 10 * 86400, now, 1), (now + 10 * 86400, None, 5)):
+            usage = {"five_hour": {"utilization": 0.9, "resetsAt": reset, "at": at}}
+            self.assertEqual(b.allowed_parallel(usage, now)[0], count, (reset, at))
+
+    def test_wait_order(self):
+        b, now = self.bot, 100_000
+        found = {f"s{step}": {"step": step, "since": now} for step in (5, 4, 3, 2, 1)}
+        self.assertEqual(b.wait_order(found, "", now), ["s1", "s2", "s3", "s4", "s5"])
+        self.assertEqual(b.wait_order(found, "s5", now)[:2], ["s1", "s5"])
+        two = {"a": {"step": 2, "since": now - 1}, "b": {"step": 2, "since": now - 2}}
+        self.assertEqual(b.wait_order(two, "", now), ["b", "a"])
+        for waited, expected in ((1800, ["new", "old"]), (1801, ["old", "new"])):
+            found = {"old": {"step": 5, "since": now - waited}, "new": {"step": 4, "since": now}}
+            self.assertEqual(b.wait_order(found, "", now), expected)
+        found = {"task": {"step": 3, "since": now - 9999}, "user": {"step": 2, "since": now}}
+        self.assertEqual(b.wait_order(found, "", now), ["user", "task"])
+
+    def test_due_jobs(self):
+        b, now = self.bot, 100_000
+
+        def job(ident, sid, at, kind="limit", **more):
+            return {"id": ident, "sid": sid, "at": at, "kind": kind, **more}
+        jobs = [job("u", "c", now - 50, "user"), job("a2", "a", now - 5, step=2), job("a1", "a", now - 10),
+                job("b1", "b", now - 1, step=3), job("later", "d", now + 1, step=2)]
+        self.assertEqual([j["id"] for j in b.due_jobs(jobs, "", now)], ["b1", "a1", "u"])
+        self.assertEqual([j["id"] for j in b.due_jobs(jobs, "a", now)], ["a1", "b1", "u"])
+
+    def test_prompt_step(self):
+        b = self.bot
+        b.state["sessions"] = {"x": {}, "w": {"task": {"id": 1, "phase": "work"}},
+                               "c": {"task": {"id": 1, "phase": "check"}},
+                               "p": {"task": {"id": 1, "phase": "plan"}}, "auto": {"pilot": True}}
+        for sid, origin, step in (("x", "user", 2), ("w", "user", 2), ("w", "later", 5), ("w", "bot", 3),
+                                  ("c", "bot", 4), ("p", "bot", 5), ("x", "bot", 5), ("auto", "user", 5)):
+            self.assertEqual(b.prompt_step(sid, origin), step, (sid, origin))
+
+
+class SlotStateTests(InProcess, unittest.TestCase):
+    def level_one(self):
+        now = time.time()
+        self.bot.state["usage"] = {"seven_day": {"utilization": 0.91, "resetsAt": now + 600, "at": now}}
+        return {"step": 2, "since": now}, now
+
+    def test_a_chat_with_a_question_takes_no_place(self):
+        b = self.bot
+        place, now = self.level_one()
+        b.slots.add("a")
+        self.assertFalse(b.my_turn("b", place, now))
+        b.requests.update({"1": {"sid": "a"}, "2": {"sid": "a"}})
+        self.assertTrue(b.my_turn("b", place, now))
+        del b.requests["1"]    # one of two is settled: the other still waits for the user
+        self.assertTrue(b.my_turn("b", place, now))
+        b.slots.add("b")
+        b.requests.clear()    # answered: one more than allowed, and nothing has to wait for it
+        self.assertEqual(b.slots, {"a", "b"})
+        self.assertFalse(b.my_turn("c", place, now))
+        b.slots.discard("a")
+        self.assertFalse(b.my_turn("c", place, now))
+        b.slots.discard("b")
+        self.assertTrue(b.my_turn("c", place, now))
+
+    def test_the_users_text_raises_a_waiting_chat(self):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        sid = b.new_session("demo")
+        progress = b.progresses[sid] = b.Progress()
+        progress.place = {"step": 5, "since": 1}
+        b.running[sid] = None
+        with mock.patch.object(b, "notice"):
+            b.submit(sid, "more")
+        self.assertEqual(progress.place, {"step": 2, "since": 1})
+        with b.lock:
+            self.assertEqual(b.take_steps(sid, ["other"]), 2)
+            self.assertEqual(b.steps[sid], [["more", 2]])
+
+    def test_nothing_waits_on_after_stop_or_pause(self):
+        b = self.bot
+        place, _ = self.level_one()
+        b.slots.add("a")
+        for name in ("stop", "pause"):
+            progress = b.Progress()
+            progress.place = place
+            if name == "stop":
+                timer = threading.Timer(0.2, lambda: b.stopped.add("b"))
+            else:
+                timer = threading.Timer(0.2, lambda: b.state.update(limit_pause={"five_hour": time.time() + 100}))
+            timer.start()
+            self.assertEqual(b.take_slot("b", progress), name == "stop")
+            self.assertEqual((b.waiters, b.slots, progress.waiting), ({}, {"a"}, False))
+            b.stopped.clear()
 
 
 class CleanupProtectionTests(InProcess, unittest.TestCase):
@@ -2106,6 +2245,229 @@ class RequestCase(SettingsCase):
 
     def idle(self):
         self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+
+class LevelTests(RequestCase):
+    """Near a limit fewer chats work at once: here the week is at 91 %, so one at a time."""
+    A, B, C, D = (sid_of(n) for n in range(1, 5))
+    LEVEL = "Waiting: weekly limit 91%, 1 chat at a time, place "
+
+    def begin(self, used=0.91, ahead=3600, **extra):
+        now = time.time()
+        sessions = {sid: session("demo", 400 - 100 * n) for n, sid in enumerate((self.A, self.B, self.C, self.D))}
+        if used is not None:
+            extra["usage"] = {"seven_day": {"utilization": used, "resetsAt": now + ahead, "at": now}, "at": now}
+        self.start(old_state(sessions=sessions, current=self.A, whatsnew=VERSION, **extra))
+
+    def write(self, sid, text):
+        """Send a message into this chat and wait until the bot has it."""
+        self.press(f"use:{sid}")
+        self.message(text)
+        self.sync()
+
+    def words(self):
+        return [c["prompt"].split("\n\n<")[0] for c in self.claude_calls()]
+
+    def calls(self, *expected):
+        self.wait(lambda: len(self.words()) >= len(expected), f"calls {expected}, got {self.words()}")
+        self.assertEqual(self.words(), list(expected))
+
+    def work(self, sid):
+        """(text, rows of callback data) of the work message of a chat, or None."""
+        with self.tg.cond:
+            for _, m in reversed(list(self.tg.visible("bot"))):
+                found = [[b["callback_data"] for b in row] for row in m.get("buttons") or []]
+                if m["text"].startswith("\u23f3") and any(f"stop:{sid}" in row for row in found):
+                    return m["text"], found
+
+    def waits(self, sid, place=None):
+        def found():
+            seen = self.work(sid)
+            return seen and self.LEVEL + str(place or "") in seen[0] and seen
+        return self.wait(found, f"chat {sid[:8]} waiting at place {place}: {self.work(sid)}")
+
+    def release(self):
+        (self.tmp / "release").touch()
+
+    def test_waiting_text_and_place(self):
+        self.begin()
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "bbbb")
+        self.write(self.C, "cccc")
+        for sid, place in ((self.B, 1), (self.C, 2)):
+            self.assertEqual(self.waits(sid, place)[1], [[f"stop:{sid}", f"first:{sid}"]])
+        self.calls("slow aaaa")
+        self.release()
+        self.said("answer to cccc")
+        self.calls("slow aaaa", "bbbb", "cccc")
+
+    def test_a_running_answer_is_finished_not_cut(self):
+        self.begin(used=None)
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "slow usage96")    # the second one works already when the level starts
+        self.calls("slow aaaa", "slow usage96")
+        self.wait(lambda: self.state()["usage"].get("five_hour"), "reading")
+        self.write(self.C, "cccc")
+        self.wait(lambda: "Waiting: 5-hour limit 96%, 1 chat at a time, place 1" in (self.work(self.C) or [""])[0],
+                  "C waits")
+        self.calls("slow aaaa", "slow usage96")
+        self.release()
+        for text in ("slow aaaa", "slow usage96", "cccc"):
+            self.said(f"answer to {text}")
+        self.assertNotIn("Stopped.", " ".join(self.tg.texts()))
+
+    def test_run_first_beats_an_earlier_chat_and_is_cleared_after_the_answer(self):
+        self.begin()
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "bbbb")
+        self.write(self.C, "cccc")
+        self.waits(self.C, 2)
+        self.press(f"first:{self.C}")
+        self.toasted("This chat runs first.")
+        self.waits(self.C, 1)
+        self.waits(self.B, 2)
+        self.wait(lambda: self.work(self.C)[1] == [[f"stop:{self.C}", f"progress:{self.C}"]], "no second Run first")
+        self.assertEqual(self.state()["first"], self.C)
+        self.calls("slow aaaa")    # the running one is not cut
+        self.release()
+        self.said("answer to bbbb")
+        self.calls("slow aaaa", "cccc", "bbbb")
+        self.wait(lambda: self.state()["first"] == "", "mark cleared")
+        self.press(f"first:{self.C}")
+        self.toasted("This chat is not waiting any more.")
+        self.assertEqual(self.state()["first"], "")
+
+    def test_run_first_survives_a_restart_and_nothing_is_lost(self):
+        self.begin()
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "bbbb")
+        self.write(self.C, "cccc")
+        self.write(self.B, "eeee")
+        self.waits(self.C, 2)
+        self.press(f"first:{self.C}")
+        self.toasted("This chat runs first.")
+        self.restart()
+        self.said("A restart interrupted this chat", 3)
+        self.assertEqual(self.state()["first"], self.C)
+        self.calls("slow aaaa")
+        self.write(self.D, "slow dddd")
+        self.calls("slow aaaa", "slow dddd")
+        self.press(f"cont:{self.B}", text="x")
+        self.waits(self.B, 1)
+        self.press(f"cont:{self.C}", text="x")
+        self.waits(self.C, 1)    # still first, although it asked later
+        self.release()
+        self.said("answer to eeee")
+        self.said("answer to cccc")
+        self.calls("slow aaaa", "slow dddd", "cccc", "bbbb", "eeee")
+
+    def test_a_routed_message_that_waits_has_at_most_four_buttons(self):
+        self.env = {"ROUTE_MODEL": "haiku"}
+        other = sid_of(9)
+        (self.tmp / "home/projects/other").mkdir()
+        (self.tmp / "route.json").write_text(json.dumps({"about other": [to("s2")]}))
+        now = time.time()
+        self.start(old_state(whatsnew=VERSION, current=self.A,
+                             sessions={self.A: session("demo", 100), other: session("other", 200)},
+                             usage={"seven_day": {"utilization": 0.91, "resetsAt": now + 3600, "at": now},
+                                    "at": now}))
+        self.press(f"use:{self.A}")
+        self.message("slow aaaa")
+        self.calls("slow aaaa")
+        self.message("something about other things entirely", date=int(time.time()) + 60)
+        rows = self.waits(other, 1)[1]
+        self.assertEqual(rows[0], [f"stop:{other}", f"first:{other}"])
+        found = [data for row in rows for data in row]
+        self.assertTrue(any(d.startswith("rw:") for d in found), found)
+        self.assertLessEqual(len(found), 4, found)
+        self.release()
+        self.said("answer to something about other things")
+
+    def test_a_chat_with_a_question_lets_the_next_one_run(self):
+        self.begin()
+        view = self.ask_for("askone", "Which colour?")
+        self.write(self.B, "slow bbbb")
+        self.calls("askone", "slow bbbb")
+        self.answer(view, "Red", "\u2753")
+        self.said("answer to askone")    # goes on although the other chat holds the only place
+        self.assertFalse((self.tmp / "release").exists())
+        self.assertNotIn("answer to slow bbbb", " ".join(self.tg.texts()))
+        self.release()
+        self.said("answer to slow bbbb")
+
+    def test_stop_while_waiting(self):
+        self.begin()
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "bbbb")
+        self.write(self.C, "cccc")
+        self.waits(self.C, 2)
+        self.press(f"stop:{self.B}")
+        self.said("Stopped.")
+        self.waits(self.C, 1)
+        self.calls("slow aaaa")
+        self.release()
+        self.said("answer to cccc")
+        self.calls("slow aaaa", "cccc")
+
+    def test_stop_with_an_open_question_then_the_next_chat_starts(self):
+        self.begin()
+        self.ask_for("askone", "Which colour?")
+        self.press(f"stop:{self.A}")
+        self.said("Stopped.")
+        self.write(self.B, "slow bbbb")
+        self.calls("askone", "slow bbbb")
+        self.write(self.C, "cccc")
+        self.waits(self.C, 1)    # still one at a time: the stopped chat gave nothing back twice
+        self.calls("askone", "slow bbbb")
+        self.release()
+        self.said("answer to cccc")
+
+    def test_a_reset_lets_the_waiting_chat_start_by_itself(self):
+        reset = time.time() + 6
+        self.begin(ahead=6)
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "bbbb")
+        self.waits(self.B, 1)
+        self.wait(lambda: "answer to bbbb" in " ".join(self.tg.texts()), "starts after the reset", timeout=15)
+        self.assertGreaterEqual(time.time(), reset)
+        self.assertFalse((self.tmp / "release").exists())
+        self.release()
+        self.said("answer to slow aaaa")
+
+    def test_menu_usage_and_chat_list_say_who_waits(self):
+        self.begin()
+        self.write(self.A, "slow aaaa")
+        self.calls("slow aaaa")
+        self.write(self.B, "bbbb")
+        self.write(self.C, "cccc")
+        self.waits(self.C, 2)
+        self.message("\u2630 Menu")
+        menu = self.page("Menu</b>")
+        self.assertIn("1 chat, 2 waiting", menu)
+        self.assertIn("\u23f8 Weekly limit 91%: 1 chat at a time.", menu)
+        self.message("\U0001f4ca Usage")
+        self.assertIn("\u23f8 Weekly limit 91%: 1 chat at a time.", self.page("Usage</b>"))
+        self.press("lv:sessions")
+        listed = self.page("waiting their turn")
+        self.assertIn("\u23f3 working: 1", listed)
+        self.assertIn("\u23f8 waiting their turn: 2 (weekly limit 91%)", listed)
+        labels = [label for row in self.keys() for label in row]
+        for start, title_ in (("\u23f8 place 1 \u00b7 ", "T300"), ("\u23f8 place 2 \u00b7 ", "T200")):
+            self.assertTrue(any(x.startswith(start) and title_ in x for x in labels), (start, title_, labels))
+        self.press(f"use:{self.B}")
+        self.assertIn(self.LEVEL + "1", self.page(self.LEVEL))
+        self.assertIn(f"first:{self.B}", [d for row in self.data() for d in row])
+        self.tap_menu("Run first")
+        self.assertIn("\u23eb Runs first", self.page("Runs first"))
+        self.assertNotIn(f"first:{self.B}", [d for row in self.data() for d in row])
+        self.release()
+        self.said("answer to cccc")
 
 
 class ApprovalTests(RequestCase):
@@ -5960,6 +6322,7 @@ class OfferTests(OfferCase):
         self.assertEqual(len(self.prompts()), 3)
 
     def test_double_tap_and_more_starts_than_slots(self):
+        self.env = {**self.env, "MAX_PARALLEL": "3"}
         self.start(old_state())
         self.give([{"project": n, "prompt": "slow " + n} for n in self.others])
         self.offer()
@@ -7350,6 +7713,14 @@ class PilotPureTests(InProcess, unittest.TestCase):
         self.assertIn("5-hour limit", b.usage_reason((10, 2)))
         set_(0.2, 0.9)
         self.assertIn("weekly limit", b.usage_reason((10, 2)))
+
+    def test_nothing_starts_while_fewer_chats_may_work(self):
+        b, now = self.bot, time.time()
+        for name, used, why in (("seven_day", 0.81, "weekly limit 81%"), ("five_hour", 0.51, "5-hour limit 51%")):
+            b.state["usage"] = {name: {"utilization": used, "resetsAt": now + 600, "at": now}}
+            self.assertEqual(b.pilot_gate((1, 1)), f"{why} used, nothing new starts")
+        b.state["usage"] = {"five_hour": {"utilization": 0.5, "resetsAt": now + 600, "at": now}}
+        self.assertNotIn("nothing new starts", b.pilot_gate((1, 1)))
 
     def test_nothing_starts_when_in_doubt(self):
         b = self.bot
