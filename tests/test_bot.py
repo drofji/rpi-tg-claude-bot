@@ -351,7 +351,7 @@ class BotCase(unittest.TestCase):
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
                "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", "TAP_GUARD": "0.05",
-               "KEYS_GAP": "3600",    # no renewed keyboard unless a test wants one
+               "KEYS_SOON": "3600", "KEYS_GAP": "3600",    # no renewed keyboard unless a test wants one
                **self.env}
         self.output = open(self.tmp / "bot.log", "a")
         self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(self.bot_file), str(CODE)], env=env,
@@ -5709,7 +5709,7 @@ class KeyPureTests(InProcess, unittest.TestCase):
 
 
 class KeyNumberTests(MenuCase):
-    env = {"KEYS_GAP": "0.3", "KEYS_SETTLE": "0.2", "KEYS_CHATS": "0.2", "KEYS_COUNT": "0.05", "REFRESH_QUIET": "0.3",
+    env = {"KEYS_SOON": "0.1", "KEYS_GAP": "0.3", "KEYS_SETTLE": "0.2", "KEYS_CHATS": "0.2", "KEYS_COUNT": "0.05", "REFRESH_QUIET": "0.3",
            "REFRESH_SETTLE": "0.05", "REFRESH_GAP": "0.05", "REFRESH_TICK": "0.1"}
     CHATS = "\U0001f4ac Chats"
     NEEDS = "\U0001f514 Needs you"
@@ -5891,7 +5891,7 @@ class KeyRenewTests(InProcess, unittest.TestCase):
 
     def test_a_new_needs_number_does_not_take_a_young_change_along(self):
         self.renew((1, 1))
-        self.bot.keys_seen["since"] -= 6
+        self.bot.keys_seen["since"] -= 21
         self.assertEqual(self.renew(), [((1, 0), True)])
 
     def test_not_more_often_than_the_gap(self):
@@ -5901,6 +5901,64 @@ class KeyRenewTests(InProcess, unittest.TestCase):
         self.assertEqual(self.renew(), [])
         self.bot.keys_at -= 3
         self.assertEqual(self.renew(), [((2, 0), True)])
+
+    def test_a_new_needs_number_must_hold(self):
+        self.renew((1, 0))
+        self.held(19)
+        self.assertEqual(self.renew(), [])
+        self.held(2)
+        self.assertEqual(self.renew(), [((1, 0), True)])
+
+    def test_an_answered_question_never_shows_a_number(self):
+        self.renew((1, 0))
+        self.held(15)
+        self.renew((0, 0))
+        self.held(100)
+        self.assertEqual(self.renew(), [])
+
+    def test_a_smaller_needs_number_follows_soon(self):
+        bot = self.bot
+        bot.state.update(kb_shown=[2, 0, True], active_at=time.time())
+        bot.KEYS_COUNT = 10
+        bot.keys_seen.update(counted=time.monotonic() - 3, counts=(2, 0), needs=2)
+        bot.keys_at = time.monotonic() - 3
+        self.counts = (1, 0)
+        self.assertTrue(0 < bot.renew_keys() <= bot.KEYS_SOON)    # the tap was just now
+        self.assertEqual(self.sent, [])
+        bot.state["active_at"] = time.time() - 2.1
+        self.assertIsNone(bot.renew_keys())
+        self.assertEqual(self.sent, [((1, 0), True)])
+
+    def test_an_answer_right_after_a_count_is_seen_soon(self):
+        bot = self.bot
+        bot.state["kb_shown"] = [1, 0, True]
+        bot.KEYS_COUNT = 10
+        bot.keys_seen.update(counted=time.monotonic(), counts=(1, 0), needs=1)
+        self.assertTrue(0 < bot.renew_keys() <= bot.KEYS_SOON)
+        bot.keys_seen["counted"] -= 2
+        self.assertIsNone(bot.renew_keys())
+        self.assertEqual(self.sent, [((0, 0), True)])
+
+    def test_a_smaller_number_waits_while_the_user_types(self):
+        self.bot.state.update(kb_shown=[1, 0, True], input={"until": time.time() + 60})
+        self.assertIsNone(self.bot.renew_keys())
+        self.assertEqual(self.sent, [])
+
+    def test_a_failed_smaller_number_waits_for_the_gap(self):
+        bot, send = self.bot, self.bot.send_keyboard
+
+        def fail(*a, **k):
+            raise OSError("no network")
+        bot.state["kb_shown"] = [1, 0, True]
+        bot.send_keyboard = fail
+        with self.assertRaises(OSError):
+            bot.renew_keys()
+        bot.send_keyboard = send
+        bot.keys_at -= 10
+        self.assertEqual(self.renew(), [])
+        bot.keys_at -= 25
+        self.assertEqual(self.renew(), [((0, 0), True)])
+        self.assertFalse(bot.keys_seen["failed"])
 
     def test_an_old_message_is_replaced(self):
         self.bot.state["carrier_at"] = time.time() - 39 * 3600

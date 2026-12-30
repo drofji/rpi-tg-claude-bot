@@ -1499,7 +1499,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.33.0"
+__version__ = "0.33.1"
 REQUIRES_SYSTEM = 2
 
 
@@ -1591,10 +1591,11 @@ REFRESH_GAP = number("REFRESH_GAP", 3.0)          # least time between two such 
 REFRESH_QUIET = number("REFRESH_QUIET", 5.0)      # no edit this soon after a tap
 REFRESH_TICK = number("REFRESH_TICK", 10.0)       # look again: roadmap and update files change without a save
 # The numbers on the keyboard: its message is replaced, as Telegram cannot edit a reply keyboard.
-KEYS_SETTLE = number("KEYS_SETTLE", 5.0)    # a new "Needs you" number must hold this long
+KEYS_SETTLE = number("KEYS_SETTLE", 20.0)   # a new "Needs you" number must hold this long
 KEYS_CHATS = number("KEYS_CHATS", 20.0)     # "no chat works" or "one does again" must hold this long
 KEYS_GAP = number("KEYS_GAP", 30.0)         # least time between two replacements
 KEYS_COUNT = number("KEYS_COUNT", 10.0)     # count at most this often
+KEYS_SOON = number("KEYS_SOON", 2.0)        # instead of the others, once fewer things need the user
 ALLOWED = int(os.environ["ALLOWED_USER"])
 TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-sig").strip()
 
@@ -1605,7 +1606,7 @@ PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_
                "PILOT_EVERY", "PILOT_NIGHT", "TAP_GUARD", "MENU_GRACE",
                "REFRESH_SETTLE", "REFRESH_GAP", "REFRESH_QUIET", "REFRESH_TICK", "COMMIT_DELAY",
                "HANG_FACTOR", "WATCH_TICK", "LOCK_WAIT", "AUDIT_EVERY",
-               "KEYS_SETTLE", "KEYS_CHATS", "KEYS_GAP", "KEYS_COUNT", "KB_TICK", "KB_FACTOR",
+               "KEYS_SETTLE", "KEYS_CHATS", "KEYS_GAP", "KEYS_COUNT", "KEYS_SOON", "KB_TICK", "KB_FACTOR",
                "BOX_WAIT")
 
 MODES = {
@@ -1870,7 +1871,10 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.33.0**
+WHATS_NEW = """**What's new in 0.33.1**
+The number on Needs you goes soon after
+your answer. A new one comes only for
+what waits longer than 20 seconds.
 Programs, also Claude, are started by a
 helper process of the bot, and it reads
 and writes the project files.
@@ -1993,7 +1997,8 @@ chat_count = 0    # messages besides files and progress, to notice what came in 
 keys_at = time.monotonic()    # when the keyboard was sent last
 keys_chat = 0                 # chat_count then
 keys_seen = {"counted": float("-inf"), "counts": (0, 0), "needs": None, "since": 0.0,
-             "busy": None, "busy_since": 0.0}    # busy: does any chat work
+             "busy": None, "busy_since": 0.0,    # busy: does any chat work
+             "failed": False}                    # the last replacement was not sent
 polled = False
 last_report = None
 last_cleanup = float("-inf")    # time.monotonic() of the last cleanup
@@ -9415,17 +9420,17 @@ def refresh_menu():
 
 def refresher():
     """Own thread: the open menu and the keyboard follow what waits for the user."""
-    last, gap = 0.0, REFRESH_GAP
+    last, gap, waits = 0.0, REFRESH_GAP, []
     while True:
-        menu_dirty.wait()
+        menu_dirty.wait(min(waits, default=None))    # something changed, or a change had to wait
         time.sleep(max(REFRESH_SETTLE, last + gap - time.monotonic()))
         menu_dirty.clear()
+        waits = []
         try:
             before = dict(drawn)
             wait = refresh_menu()
             if wait:
-                time.sleep(wait)
-                menu_dirty.set()
+                waits.append(wait)
             elif drawn != before:
                 last, gap = time.monotonic(), REFRESH_GAP
         except TelegramError as e:
@@ -9437,7 +9442,9 @@ def refresher():
         except Exception as e:
             log("refresh failed:", repr(e))
         try:
-            renew_keys()
+            wait = renew_keys()
+            if wait:
+                waits.append(wait)
         except TelegramError as e:
             log("keyboard not renewed:", e)
             if e.code == 429:
@@ -9987,30 +9994,38 @@ def send_keyboard(counts=None, renewal=False):
 
 def renew_keys():
     """Replace the keyboard message when its numbers no longer fit or it gets too old to be deleted,
-    but not while the user is busy."""
+    but not while the user is busy. A smaller "Needs you" number follows after KEYS_SOON, because the page
+    shows it at once. The seconds after which to look again for that, else None."""
     global keys_at
     with lock:
         if state["kb"] != KEYBOARD or not state.get("carrier"):
             return
         shown, tidy, sent = list(state["kb_shown"]), state["tidy"], state["carrier_at"]
-        busy = time.time() - max(state["active_at"], state["nav"].get("at", 0)) < REFRESH_QUIET \
-            or (state.get("input") or {}).get("until", 0) > time.time() or state.get("later")
+        quiet = time.time() - max(state["active_at"], state["nav"].get("at", 0))
+        typing = (state.get("input") or {}).get("until", 0) > time.time() or state.get("later")
     if not tidy and not shown[2]:
         return
-    now = time.monotonic()
+    now, fewer = time.monotonic(), False
     if tidy:
-        if now - keys_seen["counted"] >= KEYS_COUNT:
+        stale = (min(KEYS_SOON, KEYS_COUNT) if shown[0] else KEYS_COUNT) - (now - keys_seen["counted"])
+        if stale <= 0:
             keys_seen.update(counted=now, counts=key_counts())
+        elif 0 < shown[0] <= keys_seen["counts"][0]:
+            return stale    # an answer may have come since that count
         needs, chats = keys_seen["counts"]
         if needs != keys_seen["needs"]:
             keys_seen.update(needs=needs, since=now)
         if (chats > 0) != keys_seen["busy"]:
             keys_seen.update(busy=chats > 0, busy_since=now)
-    if busy or now - keys_at < KEYS_GAP:
+        fewer = needs < shown[0] and not keys_seen["failed"]
+    if typing:
         return
+    left = max((KEYS_SOON if fewer else REFRESH_QUIET) - quiet, (KEYS_SOON if fewer else KEYS_GAP) - (now - keys_at))
+    if left > 0:
+        return left if fewer else None
     counts = None
     if tidy:
-        if needs != shown[0] and now - keys_seen["since"] < KEYS_SETTLE:
+        if needs > shown[0] and now - keys_seen["since"] < KEYS_SETTLE:
             needs = shown[0]
         if (chats > 0) != (shown[1] > 0) and now - keys_seen["busy_since"] < KEYS_CHATS:
             chats = shown[1]
@@ -10027,8 +10042,9 @@ def renew_keys():
     with keys_lock:
         if state["kb_shown"] != shown or state["tidy"] != tidy:
             return    # sent meanwhile
-        keys_at = now    # a failed attempt waits as long as a sent one
+        keys_at, keys_seen["failed"] = now, True    # a failed attempt waits for the full KEYS_GAP
         send_keyboard(counts, renewal=True)
+        keys_seen["failed"] = False
 
 
 def menu_view():

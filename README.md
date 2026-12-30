@@ -119,7 +119,8 @@ many chats are working right now (no number for none, `99+` above 99).
 `Needs you` is blue and `Chats` green from 1; an app without button colours shows
 none. Telegram cannot change these buttons, so for a new number the message is
 replaced by a silent one, at least 30 seconds after the one before and not while
-you are busy. A new `Needs you` number must hold 5 seconds. When the first chat
+you are busy. A new `Needs you` number must hold 20 seconds, a smaller one
+follows about 2 seconds after your answer. When the first chat
 starts or the last one stops working, that must hold 20 seconds; another number
 of working chats follows with the next activity. The message is also replaced
 after 40 hours, while Telegram still lets the bot delete it. With tidy chat off

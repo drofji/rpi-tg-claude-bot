@@ -373,9 +373,11 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   `drop_old_keyboards` deletes them, also at the next start. No other message carries a reply keyboard, also not from the outbox.
   `keys_lock` lets one at a time be sent; never take it while holding `lock`.
 - Numbers on the keyboard: `renew_keys` (refresher thread) replaces the message.
-  A new `Needs you` number must hold `KEYS_SETTLE` (5 s), replacements are
+  A new `Needs you` number must hold `KEYS_SETTLE` (20 s), replacements are
   `KEYS_GAP` (30 s) apart and counts are taken every `KEYS_COUNT` (10 s) at most;
-  nothing within `REFRESH_QUIET` of a user action or while input is awaited. The
+  nothing within `REFRESH_QUIET` of a user action or while input is awaited. A
+  smaller `Needs you` number uses `KEYS_SOON` (2 s) instead of all these times,
+  unless the last replacement failed. The
   `Chats` number counts chats that work now (`session_state`). A change between
   none and some must hold `KEYS_CHATS` (20 s), another change of it alone waits
   for other activity. With tidy chat a message older than `CARRIER_AGE` (40 h)
@@ -560,7 +562,7 @@ Optional:
   the lock ended
 - `REFRESH_SETTLE` (1), `REFRESH_GAP` (3), `REFRESH_QUIET` (5), `REFRESH_TICK`
   (10): seconds for the self-updating menu; lower only for tests
-- `KEYS_SETTLE` (5), `KEYS_CHATS` (20), `KEYS_GAP` (30), `KEYS_COUNT` (10): seconds for the numbers
+- `KEYS_SETTLE` (20), `KEYS_CHATS` (20), `KEYS_GAP` (30), `KEYS_COUNT` (10), `KEYS_SOON` (2): seconds for the numbers
   on the keyboard; lower only for tests
 - `KB_TICK` (1 s, between two looks at the knowledge service), `KB_FACTOR` (1,
   scales its restart delays); lower only for tests
