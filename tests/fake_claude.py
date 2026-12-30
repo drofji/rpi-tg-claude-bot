@@ -55,13 +55,14 @@ if "--json-schema" in args:
 prompt = json.loads(sys.stdin.readline())["message"]["content"]
 words = prompt    # the added blocks select nothing
 for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",
-              "memory-rules", "project-rules", "termbot-rules",
+              "memory-rules", "knowledge-rules", "task-knowledge", "project-rules", "termbot-rules",
               "quoted-message", "session-context", "task-feedback"):
     words = words.split(f"\n\n<{block}")[0]
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ),
-                          "roadmap": [os.environ.get("ROADMAP_DIR"), os.environ.get("ROADMAP_APPROVALS")]}) + "\n")
+                          "roadmap": [os.environ.get("ROADMAP_DIR"), os.environ.get("ROADMAP_APPROVALS")],
+                          **({"kb": [os.environ.get("KB_SOCKET"), os.environ["KB_KEY"]]} if "KB_KEY" in os.environ else {})}) + "\n")
 
 
 def emit(**event):
@@ -208,7 +209,10 @@ for word in words.split():
                 queued.write_text(" ".join(found[1:]))
         if kind != "none":
             ok = {"ok": True, "bad": False, "see": None}[kind]
-            tool(["verdict", ident], json.dumps({"points": [{"n": 1, "ok": ok, "why": f"because {kind}"}]}))
+            given = {"points": [{"n": 1, "ok": ok, "why": f"because {kind}"}]}
+            if (box / "conflicts.json").exists():
+                given["conflicts"] = json.loads((box / "conflicts.json").read_text())
+            tool(["verdict", ident], json.dumps(given))
 # The file "flow": the work run changes app.txt and the run the commit tap starts commits it.
 if (box / "flow").exists():
     if words.startswith("The user tapped: commit"):
@@ -227,6 +231,18 @@ if "needperm" in words.split():
     ask("Bash", command="rm -rf build", description="Remove the build folder")
 if "needask" in words.split():
     ask("AskUserQuestion", questions=[question("Which colour?", "Red", "Blue")])
+if "kbsave" in words.split():    # it saves something with the knowledge tools
+    use("k1", "mcp__know__save", title="x")
+    record = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("kbsave.json")
+    if record.exists():    # really: through the MCP server of the run, as the CLI starts it
+        server = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["know"]
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "save", "arguments": json.loads(record.read_text())}}
+        ran = subprocess.run([server["command"], *server["args"]], input=json.dumps(call) + "\n", text=True,
+                             capture_output=True, timeout=20,
+                             env={k: os.path.expandvars(v) for k, v in server["env"].items()})
+        record.with_name("kb.log").write_text(ran.stdout)
+    done("k1")
 if "gatecheck" in words.split() and words.startswith("Check task"):
     wait_for("release")
 if "tools" in words:

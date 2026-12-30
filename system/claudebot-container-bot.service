@@ -1,0 +1,27 @@
+# Installed later as claudebot.service, never beside it: two bots with one token would fight.
+[Unit]
+Description=Telegram bot for Claude Code (container)
+Wants=docker.service
+After=docker.service
+StartLimitIntervalSec=0
+Requires=claudebot-firewall.service
+After=claudebot-firewall.service
+Wants=network-online.target claudebot-kb.service claudebot-claude.service
+After=network-online.target claudebot-kb.service claudebot-claude.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/claudebot-container run bot
+ExecStopPost=/usr/local/bin/claudebot-container stop bot
+KillMode=mixed
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=45
+NoNewPrivileges=yes
+LimitCORE=0
+# No further sandbox: whoever may use Docker is as good as root anyway.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,502 @@
+#!/usr/bin/python3 -I
+"""Starts one container of the bot and watches it; systemd runs this as root.
+
+Not installed by anything yet. "run" also refuses until the program it starts says
+that it can live in a container. From the environment only NOTIFY_SOCKET is read.
+"""
+import contextlib
+import hashlib
+import json
+import os
+import re
+import select
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+DOCKER = ("/usr/bin/docker", "--host", "unix:///run/docker.sock")
+FIREWALL = ("/usr/local/bin/claudebot-firewall",)
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+NETWORKS = {"bot": ("cb-bot", "10.213.71.0/28"), "claude": ("cb-claude", "10.213.71.16/28")}
+DNS = ("9.9.9.9", "1.1.1.1")
+CLAUDE_UID = CLAUDE_GID = 1001      # inside the container
+IMAGE_VERSION = "1"
+IMAGES = {"bot": "claudebot-base", "claude": "claudebot-work", "kb": "claudebot-base"}
+PROGRAMS = {"bot": "bot.py", "claude": "box.py", "kb": "kb.py"}
+NAMES = tuple(PROGRAMS)
+CURRENT = "/opt/claudebot/current"
+CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "SETFCAP", "SETPCAP",
+                "KILL", "AUDIT_WRITE")
+OPTIONAL = ("/etc/claude-code", "/etc/git-policy", "/etc/gitconfig", "/usr/local/bin/git")
+RESERVED = ("HOME", "PATH", "LANG", "TZ", "NOTIFY_SOCKET", "STATE_DIRECTORY", "CREDENTIALS_DIRECTORY",
+            "TERMBOT_SOCKET", "UPDATE_SOCKET_DIR", "CLAUDEBOT_CONTAINER")
+RESERVED_STARTS = ("DOCKER_", "LD_", "PYTHON")
+BRIDGE_NAME = "com.docker.network.bridge.name"
+STATUS = re.compile(rb"STATUS=(polling|starting)( busy=[0-9]{1,3})?")
+DATAGRAM = 4096
+START_LIMIT = 60
+FIREWALL_EVERY = 60
+
+
+class Refused(Exception):
+    """Nothing is started, or what runs is stopped."""
+
+
+def config_env(text):
+    found = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line[0] in "#;":
+            continue
+        name, equals, value = line.partition("=")
+        name, value = name.strip(), value.strip()
+        if not equals or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) or "\0" in value:
+            continue
+        if name in RESERVED or name.startswith(RESERVED_STARTS):
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        found[name] = value
+    return found
+
+
+def remap_base(text):
+    for line in text.splitlines():
+        parts = line.strip().split(":")
+        if parts[0] != "dockremap":
+            continue
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            if int(parts[1]) > 0 and int(parts[2]) >= 65536:
+                return int(parts[1])
+        break
+    raise Refused("no usable dockremap range")
+
+
+def zone(link):
+    _, found, name = (link or "").partition("zoneinfo/")
+    return name if found and re.fullmatch(r"[A-Za-z0-9_+/-]{1,64}", name) else None
+
+
+def mount(source, target=None, readonly=False):
+    value = "type=bind,src=%s,dst=%s" % (source, target or source)
+    return ["--mount", value + (",readonly" if readonly else "")]
+
+
+def variables(*pairs):
+    return [word for pair in pairs if pair for word in ("--env", pair)]
+
+
+def arguments(name, facts):
+    """Everything after "docker run"."""
+    if name not in NAMES:
+        raise Refused("unknown name")
+    tz = "TZ=" + facts["zone"] if facts["zone"] else None
+    present = [path for path in OPTIONAL if path in facts["present"]]
+    head = ["--name", "claudebot-" + name, "--hostname", "claudebot-" + name]
+    rest = ["--pull", "never", "--init", "--restart", "no", "--log-driver", "none", "--stop-timeout", "20",
+            "--cgroupns", "private", "--ipc", "private", "--ulimit", "core=0", "--cap-drop", "ALL"]
+
+    def limits(memory, cpus, pids):
+        return ["--memory", memory, "--memory-swap", memory, "--cpus", cpus, "--pids-limit", pids]
+
+    def closed(tmp_size, user):
+        return ["--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=%s,mode=1777" % tmp_size,
+                "--security-opt", "no-new-privileges", "--userns", "host", "--user", user]
+
+    def network():
+        words = ["--network", "claudebot-" + name]
+        for server in DNS:
+            words += ["--dns", server]
+        return words
+
+    image = "%s:%s" % (IMAGES[name], IMAGE_VERSION)
+    program = "%s/%s" % (CURRENT, PROGRAMS[name])
+    if name == "kb":
+        rest += ["--rm", "--interactive", *closed("16m", "%s:%s" % (facts["kb_uid"], facts["kb_gid"])),
+                 "--network", "none", *limits("256m", "0.5", "64")]
+        for path in ("/var/lib/claudebot-kb", "/run/claudebot/admin", "/run/claudebot/kb"):
+            rest += mount(path)
+        rest += mount("/opt/claudebot", readonly=True)
+        rest += variables("HOME=/tmp", "LANG=C.UTF-8", tz)
+        rest += [image, "/usr/bin/python3", "-I", program, "--serve", "--dir", "/var/lib/claudebot-kb",
+                 "--admin-dir", "/run/claudebot/admin", "--tools-dir", "/run/claudebot/kb"]
+    elif name == "bot":
+        rest += ["--rm", *closed("128m", "%s:%s" % (facts["uid"], facts["gid"])),
+                 *network(), *limits("512m", "1", "256")]
+        for path in ("/var/lib/claudebot", "/run/claudebot/bot"):
+            rest += mount(path)
+        for path in ("/opt/claudebot", "/var/lib/claudebot-update", "/usr/local/bin/claudebot-update",
+                     "/run/claudebot/secret", "/run/claudebot/notify", "/run/claudebot/admin",
+                     "/run/claudebot/gate", *[p for p in present if p == "/etc/git-policy"]):
+            rest += mount(path, readonly=True)
+        rest += variables("HOME=/home/claudebot", "LANG=C.UTF-8", "PATH=/usr/local/bin:/usr/bin:/bin", tz,
+                          "GIT_TERMINAL_PROMPT=0", "STATE_DIRECTORY=/var/lib/claudebot",
+                          "CREDENTIALS_DIRECTORY=/run/claudebot/secret",
+                          "NOTIFY_SOCKET=/run/claudebot/notify/bot.sock",
+                          "TERMBOT_SOCKET=/run/claudebot/gate/termbot-approval.sock",
+                          "UPDATE_SOCKET_DIR=/run/claudebot/gate", "CLAUDEBOT_CONTAINER=1",
+                          *sorted(facts["config"]))
+        rest += [image, "/usr/bin/python3", "-uI", program]
+    else:
+        for capability in CAPABILITIES:
+            rest += ["--cap-add", capability]
+        rest += ["--user", "%d:%d" % (CLAUDE_UID, CLAUDE_GID), "--workdir", "/home/claudebot",
+                 *network(), *limits("5000m", "3.5", "2048"), "--shm-size", "256m"]
+        rest += mount("/var/lib/claudebot-home", "/home/claudebot")
+        for path in ("/opt/claudebot", "/run/claudebot/bot", "/run/claudebot/kb", *present):
+            rest += mount(path, readonly=True)
+        rest += variables("HOME=/home/claudebot", "LANG=C.UTF-8", tz,
+                          "PATH=/usr/local/bin:/home/claudebot/.local/bin:/usr/local/sbin:/usr/sbin:"
+                          "/usr/bin:/sbin:/bin", "CLAUDEBOT_CONTAINER=1")
+        rest += [image, "/usr/bin/python3", "-uI", program, "/run/claudebot/bot/box.sock"]
+    digest = hashlib.sha256("\0".join(head + rest).encode()).hexdigest()
+    return head + ["--label", "claudebot.args=" + digest] + rest
+
+
+def network_arguments(name):
+    """Everything after "docker network create"."""
+    bridge, subnet = NETWORKS[name]
+    return ["--driver", "bridge", "--subnet", subnet, "--opt", "%s=%s" % (BRIDGE_NAME, bridge),
+            "--opt", "com.docker.network.bridge.enable_icc=false", "--label", "claudebot=1",
+            "claudebot-" + name]
+
+
+def network_problem(inspected, name):
+    bridge, subnet = NETWORKS[name]
+    try:
+        if inspected["Driver"] != "bridge":
+            return "wrong driver"
+        if [c["Subnet"] for c in inspected["IPAM"]["Config"]] != [subnet]:
+            return "wrong subnet"
+        if inspected["Options"][BRIDGE_NAME] != bridge:
+            return "wrong bridge name"
+        if inspected["EnableIPv6"] is not False:
+            return "IPv6 is on"
+        if inspected["Internal"] is not False:
+            return "it is internal"
+    except (KeyError, TypeError):
+        return "incomplete answer"
+    return None
+
+
+def relay(data):
+    """What of a datagram from the container may go to systemd."""
+    if len(data) > DATAGRAM:
+        return None
+    lines = [line for line in data.split(b"\n") if line == b"READY=1" or STATUS.fullmatch(line)]
+    return b"\n".join(lines) or None
+
+
+def notify_systemd(data):
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(1)
+        sock.sendto(data, address)
+
+
+def owner_of(info):
+    return info.st_uid
+
+
+class Container:
+    def __init__(self, name, docker=DOCKER, firewall=FIREWALL, root="/", chown=os.chown,
+                 notify=notify_systemd, clock=time.monotonic, sleep=time.sleep):
+        if name not in NAMES:
+            raise Refused("unknown name")
+        self.name, self.docker, self.firewall, self.root = name, tuple(docker), tuple(firewall), root
+        self.chown, self.notify, self.clock, self.sleep = chown, notify, clock, sleep
+        self.container = "claudebot-" + name
+        self.signalled = False
+
+    # ----- reading
+
+    def path(self, path):
+        return os.path.join(self.root, path.lstrip("/"))
+
+    def read(self, path):
+        try:
+            with open(self.path(path), encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def user(self, name):
+        for line in (self.read("/etc/passwd") or "").splitlines():
+            parts = line.split(":")
+            if len(parts) == 7 and parts[0] == name and parts[2].isdigit() and parts[3].isdigit():
+                return int(parts[2]), int(parts[3])
+        return None
+
+    def facts(self):
+        """What could not be found out is a placeholder or None; "run" refuses it."""
+        bot, kb = self.user("claudebot"), self.user("claudebot-kb")
+        facts = {"uid": "UID", "gid": "GID", "kb_uid": "KB_UID", "kb_gid": "KB_GID",
+                 "claude_uid": None, "claude_gid": None, "values": {}}
+        if bot:
+            facts["uid"], facts["gid"] = bot
+        if kb:
+            facts["kb_uid"], facts["kb_gid"] = kb
+        for key, path, inside in (("claude_uid", "/etc/subuid", CLAUDE_UID),
+                                  ("claude_gid", "/etc/subgid", CLAUDE_GID)):
+            with contextlib.suppress(Refused):
+                facts[key] = remap_base(self.read(path) or "") + inside
+        try:
+            facts["zone"] = zone(os.readlink(self.path("/etc/localtime")))
+        except OSError:
+            facts["zone"] = None
+        if self.name == "bot":
+            text = self.read("/etc/claudebot/config.env")
+            if text is None:
+                print("claudebot-container: config.env is not readable", file=sys.stderr)
+            facts["values"] = config_env(text or "")
+        facts["config"] = sorted(facts["values"])
+        facts["present"] = {p for p in OPTIONAL if os.path.exists(self.path(p))}
+        return facts
+
+    # ----- programs
+
+    def call(self, command, timeout=60):
+        try:
+            return subprocess.run(command, env=CLEAN_ENV, stdin=subprocess.DEVNULL, capture_output=True,
+                                  text=True, errors="replace", timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            return subprocess.CompletedProcess(command, 127, "", type(e).__name__)
+
+    def engine(self, *args, timeout=60):
+        return self.call([*self.docker, *args], timeout)
+
+    def inspect(self, *args):
+        done = self.engine(*args)
+        if done.returncode != 0:
+            return None
+        try:
+            return json.loads(done.stdout)
+        except ValueError:
+            raise Refused("Docker gave an unreadable answer")
+
+    def firewall_ok(self):
+        return self.call([*self.firewall, "check"]).returncode == 0
+
+    def stop(self):
+        self.engine("stop", "-t", "20", self.container)
+        if self.name != "claude":
+            self.engine("rm", "--force", self.container)
+
+    # ----- before the start
+
+    def preflight(self, facts):
+        if not self.user("claudebot") or not self.user("claudebot-kb"):
+            raise Refused("the users claudebot and claudebot-kb are needed")
+        if facts["claude_uid"] is None or facts["claude_gid"] is None:
+            raise Refused("no usable dockremap range")
+        if facts["zone"] is None:
+            raise Refused("the time zone of the system is unknown")
+        done = self.engine("info", "--format", "{{json .}}")
+        try:
+            options = list(json.loads(done.stdout)["SecurityOptions"]) if done.returncode == 0 else None
+        except (ValueError, KeyError, TypeError):
+            options = None
+        if options is None:
+            raise Refused("Docker does not answer")
+        if "name=userns" not in options or "name=seccomp,profile=builtin" not in options:
+            raise Refused("Docker needs user mapping and the built-in seccomp profile")
+        image = "%s:%s" % (IMAGES[self.name], IMAGE_VERSION)
+        if self.engine("image", "inspect", image).returncode != 0:
+            raise Refused("image missing: " + image)
+        program = "%s/%s" % (CURRENT, PROGRAMS[self.name])
+        if not re.search(r"^CONTAINER = 1$", self.read(program) or "", re.M):
+            raise Refused("%s cannot run in a container yet" % PROGRAMS[self.name])
+        if self.name != "kb" and not self.firewall_ok():
+            raise Refused("claudebot-firewall check failed")
+        for path, uid in (("/var/lib/claudebot", facts["uid"]), ("/var/lib/claudebot-kb", facts["kb_uid"]),
+                          ("/var/lib/claudebot-home", facts["claude_uid"])):
+            try:
+                info = os.lstat(self.path(path))
+            except OSError:
+                raise Refused("folder missing: " + path)
+            if not stat.S_ISDIR(info.st_mode) or owner_of(info) != uid:
+                raise Refused("not a folder or wrong owner: " + path)
+        if "memory" not in (self.read("/sys/fs/cgroup/cgroup.controllers") or "").split():
+            print("claudebot-container: warning: no memory control, the memory limit does nothing",
+                  file=sys.stderr)
+
+    def folders(self, facts):
+        uid, gid, kb_uid = facts["uid"], facts["gid"], facts["kb_uid"]
+        claude = facts["claude_gid"]
+        for path, user, group, mode in (("", 0, 0, 0o711), ("secret", 0, gid, 0o750), ("notify", 0, gid, 0o750),
+                                        ("gate", 0, 0, 0o755), ("bot", uid, claude, 0o2750),
+                                        ("admin", kb_uid, gid, 0o2750), ("kb", kb_uid, claude, 0o2750)):
+            full = self.path("/run/claudebot/" + path).rstrip("/")
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(full, 0o700)
+            if not stat.S_ISDIR(os.lstat(full).st_mode):
+                raise Refused("not a folder: /run/claudebot/" + path)
+            self.chown(full, user, group)
+            os.chmod(full, mode)
+
+    def copy_token(self, gid):
+        try:
+            with open(self.path("/etc/claudebot/token"), "rb") as f:
+                data = f.read()
+        except OSError:
+            raise Refused("the token cannot be read")
+        target = self.path("/run/claudebot/secret/token")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(target + ".new")
+        fd = os.open(target + ".new", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        self.chown(target + ".new", 0, gid)
+        os.chmod(target + ".new", 0o440)
+        os.replace(target + ".new", target)
+
+    def listen(self, uid, gid):
+        path = self.path("/run/claudebot/notify/bot.sock")
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.bind(path)
+        self.chown(path, uid, gid)
+        os.chmod(path, 0o600)
+        sock.setblocking(False)
+        return sock
+
+    def network(self):
+        found = self.inspect("network", "inspect", self.container)
+        if found is None:
+            if self.engine("network", "create", *network_arguments(self.name)).returncode != 0:
+                raise Refused("the network cannot be created")
+            return
+        problem = network_problem(found[0] if isinstance(found, list) and found else None, self.name)
+        if problem:
+            raise Refused("network %s: %s" % (self.container, problem))
+
+    def command(self, words):
+        """The docker command that runs the container; removes an outdated one."""
+        if self.name == "claude":
+            digest = words[words.index("--label") + 1].partition("=")[2]
+            found = self.inspect("container", "inspect", self.container)
+            with contextlib.suppress(IndexError, KeyError, TypeError):
+                if found[0]["Config"]["Labels"]["claudebot.args"] == digest:
+                    return [*self.docker, "start", "--attach", self.container]
+        self.engine("rm", "--force", self.container)
+        return [*self.docker, "run", *words]
+
+    # ----- running
+
+    def on_signal(self, *_):
+        self.signalled = True
+
+    def run(self):
+        old = {n: signal.signal(n, self.on_signal) for n in (signal.SIGTERM, signal.SIGINT)}
+        sock = None
+        try:
+            facts = self.facts()
+            self.preflight(facts)
+            self.folders(facts)
+            if self.name == "bot":
+                self.copy_token(facts["gid"])
+                sock = self.listen(facts["uid"], facts["gid"])
+            if self.name != "kb":
+                self.network()
+            command = self.command(arguments(self.name, facts))
+            if self.signalled:
+                return 0
+            child = subprocess.Popen(command, env=dict(facts["values"], **CLEAN_ENV),
+                                     stdin=subprocess.PIPE if self.name == "kb" else subprocess.DEVNULL)
+            try:
+                return self.watch(child, sock)
+            finally:
+                if child.poll() is None:
+                    self.end(child)
+                if child.stdin:
+                    child.stdin.close()
+        finally:
+            if sock:
+                sock.close()
+            for number, handler in old.items():
+                signal.signal(number, handler)
+
+    def end(self, child):
+        self.stop_running()
+        try:
+            child.wait(10)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+    def stop_running(self):
+        self.engine("stop", "-t", "20", self.container, timeout=40)
+
+    def forward(self, sock):
+        while sock:
+            try:
+                data = sock.recv(DATAGRAM + 1)
+            except OSError:
+                return
+            allowed = relay(data)
+            if allowed:
+                self.notify(allowed)
+
+    def watch(self, child, sock):
+        ready = self.name == "bot"      # the bot says READY=1 itself
+        started = checked = self.clock()
+        failures = 0
+        while True:
+            if self.signalled:
+                self.end(child)
+                return 0
+            self.forward(sock)
+            if child.poll() is not None:
+                self.forward(sock)
+                return 0 if self.signalled else 1
+            if not ready:
+                done = self.engine("container", "inspect", "--format", "{{.State.Running}}", self.container)
+                if done.returncode == 0 and done.stdout.strip() == "true":
+                    ready = True
+                    self.notify(b"READY=1")
+                elif self.clock() - started >= START_LIMIT:
+                    print("claudebot-container: the container did not start", file=sys.stderr)
+                    return 1
+            if self.name != "kb" and self.clock() - checked >= FIREWALL_EVERY:
+                checked = self.clock()
+                failures = 0 if self.firewall_ok() else failures + 1
+                if failures >= 2:
+                    print("claudebot-container: the firewall is gone, stopping", file=sys.stderr)
+                    return 1
+            if sock:
+                select.select([sock], [], [], 1)
+            else:
+                self.sleep(1 if ready else 0.5)
+
+
+def main(argv):
+    if len(argv) != 2 or argv[0] not in ("args", "run", "stop") or argv[1] not in NAMES:
+        print("use: claudebot-container args|run|stop bot|claude|kb", file=sys.stderr)
+        return 2
+    command, name = argv
+    container = Container(name)
+    try:
+        if command == "args":
+            print("\n".join(arguments(name, container.facts())))
+        elif command == "stop":
+            container.stop()
+        else:
+            if os.geteuid() != 0:
+                raise Refused("run it as root")
+            return container.run()
+    except (Refused, OSError) as e:
+        print("Error: %s" % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

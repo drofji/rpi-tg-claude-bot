@@ -1,5 +1,6 @@
 #!/bin/sh
 # Installs or updates the system part of the Claude Code bot: sudo sh install.sh
+# One of these words does something else and installs nothing: check, memory, memory undo.
 # Safe to run again. Run it only from a clone that root owns, for example in /root.
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -22,6 +23,11 @@ ask() {
     IFS= read -r answer || die "no input"
 }
 
+case "$#:${1-}:${2-}" in
+    0:: | 1:check: | 1:memory: | 2:memory:undo) ;;
+    *) die "use: sudo sh install.sh, or with one of: check, memory, memory undo" ;;
+esac
+
 # 1. Only run from a clean clone that nobody but root can change.
 [ "$(id -u)" -eq 0 ] || die "run it like this: sudo sh install.sh"
 src=$(cd "$(dirname "$0")" && pwd -P)
@@ -40,6 +46,10 @@ origin=$(repo config --get remote.origin.url) || die "this is not a git clone"
 changes=$(repo status --porcelain) || die "git status failed"
 [ -z "$changes" ] || die "the clone has local changes"
 head=$(repo rev-parse --verify HEAD)
+if [ $# -gt 0 ]; then
+    command -v python3 >/dev/null || die "python3 is missing"
+    exec python3 -IB "$src/system/claudebot-setup" "$@"
+fi
 
 for tool in git python3 setpriv systemd-run; do
     command -v "$tool" >/dev/null || die "$tool is missing"

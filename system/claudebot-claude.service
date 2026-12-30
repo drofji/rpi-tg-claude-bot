@@ -1,0 +1,26 @@
+[Unit]
+Description=Claude of the Claude Code bot (container)
+Wants=docker.service
+After=docker.service
+StartLimitIntervalSec=0
+Requires=claudebot-firewall.service
+After=claudebot-firewall.service
+PartOf=claudebot.service
+Before=claudebot.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/claudebot-container run claude
+ExecStopPost=/usr/local/bin/claudebot-container stop claude
+KillMode=mixed
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=45
+NoNewPrivileges=yes
+LimitCORE=0
+# No further sandbox: whoever may use Docker is as good as root anyway.
+
+[Install]
+WantedBy=multi-user.target

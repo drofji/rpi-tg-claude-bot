@@ -1,0 +1,162 @@
+#!/usr/bin/python3 -I
+"""Firewall of the bot's containers: one own nftables table, loaded in one transaction.
+
+Containers reach the internet and nothing else: not the Pi, not the home network,
+not each other, and nothing from outside reaches them.
+"""
+import contextlib
+import hashlib
+import os
+import subprocess
+import sys
+
+TABLE = "claudebot"
+BRIDGES = ("cb-bot", "cb-claude")
+STATE = "/run/claudebot-firewall.rules"
+CLOSED = ("0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+          "172.16.0.0/12", "192.0.0.0/24", "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/3")
+NFT = "/usr/sbin/nft"
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+
+# Written the way nft lists it.
+RULES = """table inet %(table)s {
+\tchain input {
+\t\ttype filter hook input priority filter - 10; policy accept;
+\t\tiifname { %(bridges)s } jump refuse
+\t}
+
+\tchain forward {
+\t\ttype filter hook forward priority filter - 10; policy accept;
+\t\tiifname { %(bridges)s } jump outgoing
+\t\toifname { %(bridges)s } jump incoming
+\t}
+
+\tchain outgoing {
+\t\tmeta nfproto != ipv4 drop
+\t\toifname { %(bridges)s } jump refuse
+\t\tip daddr { %(closed)s } jump refuse
+\t}
+
+\tchain incoming {
+\t\tmeta nfproto != ipv4 drop
+\t\tct state established,related accept
+\t\tdrop
+\t}
+
+\tchain refuse {
+\t\treject with icmp admin-prohibited
+\t\tdrop
+\t}
+}
+"""
+
+
+class Refused(Exception):
+    """nft did not do what was asked."""
+
+
+def rules(bridges=BRIDGES, closed=CLOSED):
+    return RULES % {"table": TABLE, "bridges": ", ".join('"%s"' % b for b in bridges),
+                    "closed": ", ".join(closed)}
+
+
+def script():
+    # Declared first, so that deleting works also when there is no table yet.
+    return "table inet %s {}\ndelete table inet %s\n" % (TABLE, TABLE) + rules()
+
+
+def digest():
+    return hashlib.sha256(rules().encode()).hexdigest()
+
+
+def problems(listing, saved):
+    if listing is None:
+        return ["the table is missing"]
+    if saved is None:
+        return ["there are no saved rules"]
+    head, _, body = saved.partition("\n")
+    found = []
+    if head != "# " + digest():
+        found.append("the saved rules are from another version")
+    if listing != body:
+        found.append("the table was changed")
+    return found
+
+
+def run_nft(*args, text=None):
+    try:
+        done = subprocess.run([NFT, *args], env=CLEAN_ENV, input=text or "",
+                              capture_output=True, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refused("nft: %s" % error) from None
+    if done.returncode:
+        lines = done.stderr.strip().splitlines()
+        raise Refused("nft: %s" % (lines[0] if lines else done.returncode))
+    return done.stdout
+
+
+class Firewall:
+    def __init__(self, nft=run_nft, state=STATE):
+        self.nft, self.state = nft, state
+
+    def listing(self):
+        return self.nft("--stateless", "list", "table", "inet", TABLE)
+
+    def forget(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.state)
+
+    def apply(self):
+        try:
+            self.nft("-f", "-", text=script())
+            data = "# %s\n%s" % (digest(), self.listing())
+            tmp = self.state + ".tmp"
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                f.write(data)
+            os.replace(tmp, self.state)
+        except BaseException:
+            self.forget()
+            raise
+
+    def check(self):
+        try:
+            listing = self.listing()
+        except Refused:
+            listing = None
+        try:
+            with open(self.state, encoding="utf-8", errors="replace") as f:
+                saved = f.read()
+        except OSError:
+            saved = None
+        return problems(listing, saved)
+
+    def remove(self):
+        self.nft("-f", "-", text="table inet %s {}\ndelete table inet %s\n" % (TABLE, TABLE))
+        self.forget()
+
+
+def main(argv, firewall=None):
+    if len(argv) != 1 or argv[0] not in ("apply", "check", "print", "remove"):
+        print("use: claudebot-firewall apply|check|print|remove", file=sys.stderr)
+        return 2
+    firewall = firewall or Firewall()
+    try:
+        if argv[0] == "print":
+            print(rules(), end="")
+        elif argv[0] == "check":
+            found = firewall.check()
+            for text in found:
+                print("Error: " + text, file=sys.stderr)
+            return 1 if found else 0
+        else:
+            getattr(firewall, argv[0])()
+    except (Refused, OSError) as error:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

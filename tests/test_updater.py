@@ -210,7 +210,7 @@ class UpdaterTest(unittest.TestCase):
 
     def test_needs_root(self):
         self.installed_first()
-        new = self.commit(files={"bot/bot.py": bot("2.0.0", 2), "system/x": "1"})
+        new = self.commit(files={"bot/bot.py": bot("2.0.0", up.SYSTEM_VERSION + 1), "system/x": "1"})
         self.check()
         status = self.updater.status()
         self.assertEqual((status["state"], status["system_changed"]), ("needs_root", True))
@@ -338,6 +338,71 @@ class UpdaterTest(unittest.TestCase):
         for minor in range(1, 6):
             self.updater.run_install(self.candidate("1.%d.0" % minor))
         self.assertEqual(len(os.listdir(self.updater.releases)), up.KEEP_RELEASES)
+
+    def release_files(self):
+        return sorted(os.listdir(self.updater.current))
+
+    def test_optional_file_is_installed_and_listed(self):
+        self.installed_first()
+        self.assertEqual(self.release_files(), sorted(up.FILES))
+        new = self.candidate(files={"bot/kb.py": "Y = 1\n"})
+        self.assertIn("bot/kb.py", self.updater.status()["files"])
+        self.assertEqual(self.updater.run_install(new), "ok")
+        self.assertEqual(self.release_files(), sorted((*up.FILES, "kb.py")))
+        # A local edit of an optional file is noticed like any other.
+        with open(os.path.join(self.updater.current, "kb.py"), "a") as f:
+            f.write("# edited\n")
+        self.assertEqual(self.updater.run_install(self.candidate("1.2.0")), "local_changes")
+
+    def test_optional_file_removed_and_rolled_back(self):
+        first = self.commit("1.0.0", files={"bot/kb.py": "Y = 1\n"})
+        self.updater.bootstrap(first)
+        self.git("rm", "-q", "bot/kb.py")
+        new = self.candidate()
+        self.assertIn("bot/kb.py", self.updater.status()["files"])
+        self.assertEqual(self.updater.run_install(new), "ok")
+        self.assertEqual(self.release_files(), sorted(up.FILES))
+        self.updater.rollback()
+        self.assertIn("kb.py", self.release_files())
+
+    def test_optional_file_is_checked(self):
+        self.installed_first()
+        self.write("bot/kb.py", "def (:\n")
+        self.rejected("syntax error: kb.py")
+        self.write("bot/kb.py", "#" * (up.MAX_FILE + 1))
+        self.rejected("too large")
+        os.unlink(os.path.join(self.source, "bot", "kb.py"))
+        os.symlink("/etc/passwd", os.path.join(self.source, "bot", "kb.py"))
+        self.rejected("not a regular file")
+        os.unlink(os.path.join(self.source, "bot", "kb.py"))
+        self.write("bot/kb.py/x", "X = 1\n")
+        self.write("bot/bot.py", bot("1.1.0"))      # a folder alone is not an update
+        self.rejected("not a regular file")
+
+    def old_updater_installed(self):
+        """A release made by an updater that did not know the optional files."""
+        first = self.commit("1.0.0", files={"bot/kb.py": "Y = 1\n"})
+        self.make(optional=()).bootstrap(first)
+        self.assertEqual(self.release_files(), sorted(up.FILES))
+        return first
+
+    def test_bootstrap_completes_a_release(self):
+        first = self.old_updater_installed()
+        self.updater.bootstrap(first)
+        self.assertEqual(self.release_files(), sorted((*up.FILES, "kb.py")))
+
+    def test_incomplete_release_can_be_updated(self):
+        self.old_updater_installed()
+        self.assertEqual(self.updater.run_install(self.candidate()), "ok")
+        self.assertIn("kb.py", self.release_files())
+
+    def test_no_optional_files(self):
+        self.updater = self.make(optional=())
+        self.installed_first()
+        new = self.candidate(files={"bot/kb.py": "def (:\n"})
+        self.assertIn("bot/kb.py", self.updater.status()["other_files"])
+        self.assertEqual(self.updater.run_install(new), "ok")
+        self.assertEqual(self.release_files(), sorted(up.FILES))
 
     def test_bad_protocol_lines(self):
         for line in (b"", b"check", b"CHECK\n", b"check \n", b"install x\n", b"install " + b"A" * 40 + b"\n",

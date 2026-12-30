@@ -1,0 +1,24 @@
+[Unit]
+Description=Knowledge service of the Claude Code bot (container)
+Wants=docker.service
+After=docker.service
+StartLimitIntervalSec=0
+PartOf=claudebot.service
+Before=claudebot.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/claudebot-container run kb
+ExecStopPost=/usr/local/bin/claudebot-container stop kb
+KillMode=mixed
+Restart=always
+RestartSec=5
+TimeoutStartSec=120
+TimeoutStopSec=45
+NoNewPrivileges=yes
+LimitCORE=0
+# No further sandbox: whoever may use Docker is as good as root anyway.
+
+[Install]
+WantedBy=multi-user.target

@@ -3,8 +3,11 @@
 - `bot.py`: Telegram long polling, chats, Claude Code processes, schedule,
   menus. Standard library only.
 - `updates.py`: update status, requests to the updater and `sd_notify`.
+- `kb.py`: the knowledge base, a program of its own (see Knowledge). Standard
+  library only.
 
-Everything new belongs into `bot.py`: the updater installs only these two files.
+Everything new of the bot belongs into `bot.py`: the updater installs only
+`bot.py`, `updates.py` and the optional files of its profile, such as `kb.py`.
 
 `__version__` and `REQUIRES_SYSTEM` are read by the updater with a regular
 expression; keep them as plain assignments at the start of a line.
@@ -44,8 +47,10 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `limit_pause` (window, or `hit` for a refused run, to its reset time),
   `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level` (only written
   so that a rollback works), `keys` (texts of earlier keyboards), `kb` (version of
-  the four fixed buttons), `menu` and `notice` (message ids of the only menu and
-  remark), `pages` (ids of the last 50 menu messages: only these are edited by a
+  the fixed buttons), `kb_shown` (numbers on them: needs you, working chats,
+  tidy), `carrier_old` (replaced keyboard messages still to be deleted),
+  `carrier_at` (when the keyboard was sent), `nostyle_keys`, `menu`
+  and `notice` (message ids of the only menu and remark), `pages` (ids of the last 50 menu messages: only these are edited by a
   tap), `nav` (the live menu and its path, for `⬅️ Back`), `cards` (the last 20
   cards after answers: kind, ident, message ids), `digests` (the last 5 autopilot
   summaries: text, buttons, what was tapped), `asks` (kept message to its
@@ -67,6 +72,14 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   the list for `TOUCH_GRACE` seconds, a new message removes it), `term` (it got
   the term bot rules), `auto` (result rounds since your last message) and `handed`
   (got its prompt from an offer: it may not offer until your next message).
+- Knowledge base, also in `state.json`: `audit_queue` (events that wait for the
+  service: `op` `event` or `resolve`, `ref`, project, title, time, author; the
+  newest 200), `audit_seen` (project to what was last seen of its task list:
+  `uid`, file `mark`, one mark per task, digest of each mirrored task),
+  `kb_since` (project to the time from which it is noted), `kb_asked`
+  (`uid:task` to the time Claude was asked to save something, newest 200),
+  `kb_query` (`scope`, `q`: the last search, for its pages). A session keeps `knew` (`task:phase`
+  whose knowledge it has received).
 - `roadmap.json` (mode 0600): the plans the user approved,
   `{uid: {task id: digest}}`.
 - `inbox` in `state.json`: updates of the user that are not finished (`u`,
@@ -90,6 +103,67 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `REVIEW_EVERY`) sends only its result to a model.
 
 Conversations themselves are kept by Claude Code in `~/.claude/projects`.
+
+- `kb/` (mode 0700), only once the setting "Knowledge" was on: `know.db`,
+  `backups/`, `admin.sock` (bot) and `run.sock` (tools of Claude).
+
+## Knowledge
+
+The setting `knowledge` (`off` by default, common or per project). While it is
+on anywhere and `kb.py` is beside `bot.py`, `kb_watch()` runs
+`kb.py --serve --dir $STATE_DIRECTORY/kb` as a child with only `PATH`, `LANG`,
+`HOME` and `TZ`. It ends when its stdin closes. A crashed service starts again
+after 1, 5, 30, then 300 s (from the start again after 10 minutes of life).
+
+`kb_call()` sends one request to `admin.sock` and never raises; it is never
+called under `lock`. A run of a
+project with the setting on is registered with its `BOT_KEY`, task and role
+(`work`, `plan`, `check`, `autopilot`) and ended afterwards; a changed task
+registers the same key again, and so does a restarted service; the registration
+also names the areas and files of the bound task (`kb_task`). Claude gets
+`--mcp-config` with the server `know` (`kb.py --mcp`, key and socket in
+`KB_KEY` and `KB_SOCKET`, not in the arguments) and the permission
+`mcp__know__*`. The run of a commit tap and the small model calls get nothing.
+
+What the bot notes and shows (section `Knowledge base` of `bot.py`; none of it
+while `kb_on()` is false, and `audit_since` then forgets what was seen):
+
+- The thread `audit_loop` compares each changed task list with
+  `audit_seen` (`audit_changes`), mirrors the tasks (op `task`, labelled with
+  their English terms) and sends the queue in order. Check results, commits,
+  handed work and the autopilot are noted where they happen. No title or text of
+  the user is sent in these; only the search (`block`) carries file names and
+  words of the task.
+- `follow()` adds `<knowledge-rules>` (`knowledge_block`, part of the digest of
+  the rules, replaces `<memory-rules>`) and `<task-knowledge>` (`task_knowledge`:
+  op `block` with the terms, areas, file names and, without terms, words of the
+  task; `knowledge_text` renders at most 1,400 characters). The block is not part
+  of the digest; `visible()` removes both. A tool that binds a task during a run
+  (`bound_extra`: direct order, `start`) appends the same block to its answer and
+  asks for missing terms; `note` asks too (`ROADMAP_TERMS`, set with the tools).
+  A check gets no records of its own task and, with wishes or decisions, the rule
+  to name contradictions as `conflicts` in its verdict (`conflict_points`: each
+  is one more failed point; only ids kept in the check's `rules_shown` count).
+  On a verdict `add_replaced` asks `saved` for the wishes the task replaced and
+  adds them as points for the user; accepted pairs are kept in `kb_asked`. `ask_to_save` (op `saved`) turns the
+  first `done` back if the notes match `DECIDED` and nothing was saved.
+- Pages (ops `areas`, `records`, `record`, `audit`, `doubt`, all through
+  `knowledge_fetch`, which turns a failed or odd answer into a text). Callbacks,
+  the first part always the project: `kn:S[:page]` areas, `kna:S:REF:page`
+  records of an area (REF: 8 characters of the SHA-1 of its path), `knq:S`
+  search, `knf:S:page` results, `knt:S:TASK:page` records of a task, `knr:S:ID`
+  one record, `knu:S:a|o:page` audit, `knx:S:ID` doubt. A run that called
+  `mcp__know__save` asks `saved` with its run key for the `Details`
+  (`saved_lines`, kept as `saved` in `details.json`).
+
+Command line of `kb.py`:
+
+- `--serve --dir DIR`: the service
+- `--mcp`: the tools for Claude (`KB_SOCKET`, `KB_KEY`)
+- `--check --dir DIR`: integrity and counts
+- `--restore FILE --dir DIR`: put a backup back, only while the service is
+  stopped (setting off everywhere, or bot stopped); the replaced file is kept
+- `--measure`: times with random records
 
 ## Behaviour
 
@@ -198,17 +272,31 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - With `tidy`, only message ids the bot recorded itself, or the id of the
   message just handled, are deleted. A failed delete or edit changes nothing
   else.
-- One message carries the four fixed buttons (`send_keyboard`, state `carrier`),
+- One message carries the fixed buttons (`send_keyboard`, state `carrier`),
   because a client may drop the keyboard with its message. It is sent once per
-  `KEYBOARD` version and again for `/start`, never edited; `remove_message`
-  refuses it and the old one goes only after the new one was sent. No other
-  message carries a reply keyboard, also not from the outbox.
+  `KEYBOARD` version, again for `/start` and when its numbers change, never
+  edited; `remove_message` refuses it and the old one goes only after the new one
+  was sent: new id and old ids (`carrier_old`) are saved together, then
+  `drop_old_keyboards` deletes them, also at the next start. No other message carries a reply keyboard, also not from the outbox.
+  `keys_lock` lets one at a time be sent; never take it while holding `lock`.
+- Numbers on the keyboard: `renew_keys` (refresher thread) replaces the message.
+  A new `Needs you` number must hold `KEYS_SETTLE` (5 s), replacements are
+  `KEYS_GAP` (30 s) apart and counts are taken every `KEYS_COUNT` (10 s) at most;
+  nothing within `REFRESH_QUIET` of a user action or while input is awaited. The
+  `Chats` number counts chats that work now (`session_state`). A change between
+  none and some must hold `KEYS_CHATS` (20 s), another change of it alone waits
+  for other activity. With tidy chat a message older than `CARRIER_AGE` (40 h)
+  is replaced too, as Telegram may refuse to delete it after 48 h. `button_target`
+  accepts a fixed label with any number, current or not; anything else is text.
 - Menu pages are drawn by `show` with inline buttons; `bk:FALLBACK` goes back
   along `nav`, else to the fallback. New callbacks: `bk`, `newp:PAGE` (projects
   of New), `npl:ID:PAGE` (projects for a kept message), `projs:PAGE`,
   `tasks:PAGE`, `stp:PAGE` (styles), `stops` (kept for old buttons), `dt:ID`, `rq:ID:m` and `rq:ID:b`
   (More and back), `pj:ID:l:0` (choose an offer), `ap:l:PAGE`. `lv:*` buttons of
   earlier versions open the matching page; lists have 6 entries a page.
+- Progress (`show_tasks`, page `tasks`): `project_progress` reads all task lists
+  first, then the state under one lock; `task_colour`, `bar_cells` and
+  `percent` are pure.
 - Cards: after a run `next_card` sends at most one (plan, offer, idea, finished
   version); the rest stays unmarked and is listed in Needs you. An offer is
   final once marked `shown`. An open task check is its own card.
@@ -222,7 +310,8 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   questions, permission requests and errors ring.
 - Colours are never stored: `keyboard` derives them from the callback
   (`button_style`), one green or blue button per message. If Telegram refuses
-  `style`, `api` repeats once without and remembers it in `nostyle`.
+  `style`, `api` repeats once without and remembers it in `nostyle`, for the
+  reply keyboard separately in `nostyle_keys`.
 - Reply buttons only send their text. Fixed labels are in `BUTTONS`, the others
   in state `keys` (text to callback data, newest 300), written before the
   keyboard is sent. An unknown text that looks like a chat button is refused
@@ -260,6 +349,13 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   1 refused or open tasks, 2 usage, 3 not found, 4 file unusable, 5 locked,
   6 own tracker). `follow()` sets `ROADMAP_DIR` and `ROADMAP_APPROVALS`, not for
   a project with its own tracker.
+- Progress line: `renew_stage` caches stage and `progress_line` on the
+  `Progress`; a finished Bash call with `--roadmap` marks them stale and the
+  reporter renews them once. `runs.jsonl` lines may carry `task` (number only);
+  `usual_check` reads the `check` runs from it.
+- Optional task key `step` (plan step finished last), set by `note ID --step N`.
+  "Still open" of a maybe done task is kept in `roadmap_offered` as
+  `uid:id:still` with the number of moves.
 - `bot.py --roadmap note ID` (text on stdin) adds to the optional task key
   `notes` (`at`, `text`; last 20, 500 characters, secrets blanked; format stays
   1, not part of the approval). `task_notes` puts them into `<roadmap-task>` in
@@ -359,6 +455,8 @@ Optional:
   setting "Choosing the chat"
 - `TASK_EVERY` (default 60 s), `PUSH_POLL` (default 300 s): looks at open task
   checks and at Git while a commit or push is missing
+- `AUDIT_EVERY` (default 10 s): between two looks at the task lists for the
+  knowledge base; lower only for tests
 - `PILOT_EVERY` (default 60 s): steps of the autopilot; `PILOT_NIGHT=off`: its
   summaries also at night (tests)
 - `MENU_GRACE` (default 60 s): a menu used more recently stays open after an
@@ -367,6 +465,10 @@ Optional:
   the lock ended
 - `REFRESH_SETTLE` (1), `REFRESH_GAP` (3), `REFRESH_QUIET` (5), `REFRESH_TICK`
   (10): seconds for the self-updating menu; lower only for tests
+- `KEYS_SETTLE` (5), `KEYS_CHATS` (20), `KEYS_GAP` (30), `KEYS_COUNT` (10): seconds for the numbers
+  on the keyboard; lower only for tests
+- `KB_TICK` (1 s, between two looks at the knowledge service), `KB_FACTOR` (1,
+  scales its restart delays); lower only for tests
 - `TAP_GUARD` (default 1 s): see requests under Behaviour; lower only for tests
 - `TERMBOT_SOCKET` (default `/run/termbot-approval.sock`), `TERMBOT_POLL`
   (default 10 s between status checks; lower only for tests)
@@ -381,5 +483,5 @@ Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
 `ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
-`TOUCH_GRACE`, `COMMIT_DELAY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT` or
-`REFRESH_*`.
+`TOUCH_GRACE`, `COMMIT_DELAY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT`,
+`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR` or `REFRESH_*`.

@@ -114,7 +114,9 @@ class FakeTelegram:
 
     def refusal(self, method, params):
         """Why the real Telegram would refuse to change a message, or None."""
-        if self.no_style and any(styles(params.get("reply_markup", {}))):
+        markup = params.get("reply_markup", {})
+        if self.no_style and (any(styles(markup)) or any(b.get("style") for row in markup.get("keyboard", [])
+                                                         for b in row if isinstance(b, dict))):
             return "Bad Request: BUTTON_STYLE_INVALID"
         if params.get("parse_mode") == "HTML" and nesting(params.get("text", "")):
             return nesting(params["text"])

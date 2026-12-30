@@ -26,6 +26,7 @@ TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(TESTS))
 from fake_telegram import FakeTelegram  # noqa: E402
 from fake_termbot import FakeTermbot  # noqa: E402
+from fake_kb import FakeKb  # noqa: E402
 
 BOT = TESTS.parent / "bot" / "bot.py"
 USER = 123456789
@@ -73,7 +74,8 @@ COLOURS = {None, "success", "primary", "danger"}
 ICONS = set("\U0001f4ac\u2795\u2630\U0001f5fa\U0001f319\U0001f4ca\u2139\u23f3\u2753\u2705\u26a0\U0001f440\U0001f4c2"
             "\U0001f4cd\u21aa\u25b6\U0001f5d1\U0001f4be\U0001f4ce\U0001f4dc\U0001f512\U0001f4c1\U0001f514\u2b05\U0001f4cb"
             "\u23f0\u2699\u26d4\u23f8\U0001f510\u274c\U0001f50e\U0001f4a1\U0001f4e8\u21a9\U0001f501\u270f\u2716\U0001f33f"
-            "\U0001f399\U0001f6ab\U0001f7e2\U0001f7e1\U0001f534\u23eb")
+            "\U0001f399\U0001f6ab\U0001f7e2\U0001f7e1\U0001f534\u23eb"
+            "\U0001f4da\U0001f9fe\U0001f50d\U0001f44e")
 FORBIDDEN = re.compile(r"\b(sessions?|subagents?|tokens?|exit codes?|roadmaps?|callbacks?|digests?|transcripts?|prompts?)\b",
                        re.I)
 DELETES = ("del:", "delyes", "std:", "stdy", "rd:", "wc:", "wcy", "sr:", "sry", "rmk", "ir:", "iry", "id:", "idy")
@@ -94,6 +96,26 @@ def spoken(text):
     """A text without code, which may say anything."""
     text = re.sub(r"<(pre|code)\b.*?</\1>", " ", text, flags=re.S)
     return html.unescape(re.sub(r"<[^>]*>", "", text))
+
+
+NUMBER = re.compile(r"(\U0001f514 Needs you|\U0001f4ac Chats) \(([0-9]{1,2}|99\+)\)")
+
+
+def plain_key(text):
+    """A label of the reply keyboard without its number."""
+    found = NUMBER.fullmatch(text)
+    return found[1] if found else text
+
+
+def key_colour(text):
+    found = NUMBER.fullmatch(text)
+    if not found:
+        return None
+    return "success" if "Chats" in found[1] else "primary"
+
+
+def plain_keys(rows):
+    return [[plain_key(text) for text in row] for row in rows]
 
 
 def faults(method, params, quoted=()):
@@ -136,8 +158,12 @@ def faults(method, params, quoted=()):
             yield 4, f"two icons in {line!r}"
         if FORBIDDEN.search(line):
             yield 5, f"forbidden word in {line!r}"
-    if "keyboard" in markup and [[b["text"] for b in row] for row in markup["keyboard"]] != KEYS:
-        yield 6, "another reply keyboard"
+    if "keyboard" in markup:
+        if [[plain_key(b["text"]) for b in row] for row in markup["keyboard"]] != KEYS:
+            yield 6, "another reply keyboard"
+        for b in (b for row in markup["keyboard"] for b in row):
+            if b.get("style") not in (None, key_colour(b["text"])):
+                yield 6, f"colour of {b['text']!r}"
 
 
 # Rule 7: no message is higher than 10 lines of a phone, a permission request than 20. Counted here on what Telegram gets, apart from the bot.
@@ -231,6 +257,7 @@ def unsaid(history, taps, kept, unedited):
 
 class BotCase(unittest.TestCase):
     env = {}
+    bot_file = BOT    # a copy elsewhere finds another kb.py beside it
     unchecked = ()    # numbers of the rules a test may break; say why where this is set
 
     def check_chat(self):
@@ -281,9 +308,11 @@ class BotCase(unittest.TestCase):
                "FAKE_UPDATES": str(self.tmp / "updates"), "FAKE_BOT_CODE": str(CODE),
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
-               "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", "TAP_GUARD": "0.05", **self.env}
+               "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", "TAP_GUARD": "0.05",
+               "KEYS_GAP": "3600",    # no renewed keyboard unless a test wants one
+               **self.env}
         self.output = open(self.tmp / "bot.log", "a")
-        self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(BOT), str(CODE)], env=env,
+        self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(self.bot_file), str(CODE)], env=env,
                                      stdout=self.output, stderr=subprocess.STDOUT)
         self.wait(lambda: self.tg.of("deleteMyCommands"), "bot start")
 
@@ -562,7 +591,7 @@ class CompatibilityTests(BotCase):
         self.assertEqual(self.state()["mode"], "acceptEdits")
         keyboard = [p["reply_markup"] for p in self.tg.of("sendMessage")
                     if "keyboard" in p.get("reply_markup", {})][0]["keyboard"]
-        self.assertEqual([[b["text"] for b in row] for row in keyboard], KEYS)
+        self.assertEqual([[plain_key(b["text"]) for b in row] for row in keyboard], KEYS)
 
     def test_menus_edit_and_answers_stay(self):
         self.start(old_state())
@@ -977,7 +1006,7 @@ class ProgressTests(FeatureCase):
     def test_content_detail_steps_and_no_late_edit(self):
         self.start(old_state())
         self.message("slow tools")
-        self.said("1 of 2 steps done")
+        self.said("1 of 2 to-dos done")
         closed = self.tg.texts()[-1]
         self.assertNotIn("Running: ls", closed)
         self.press(f"progress:{SID}", text="⏳ x")
@@ -1197,7 +1226,7 @@ class InterfaceTests(FeatureCase):
         self.wait(self.claude_calls, "claude")
         self.message("☰ Menu")
         self.page("☰ <b>Menu</b>")
-        self.assertEqual(self.tg.keyboard[1], KEYS)
+        self.assertEqual(plain_keys(self.tg.keyboard[1]), KEYS)
         self.message("🎛 Settings")
         self.page("Settings</b>")
         self.assertEqual(self.data()[:3], [["sg:-:claude", "sg:-:work"], ["sg:-:habits", "sg:-:git"],
@@ -1738,6 +1767,117 @@ class CleanupProtectionTests(InProcess, unittest.TestCase):
             bot.cleanup_sessions()
         self.assertEqual(set(bot.state["sessions"]), {running, lane, queued, scheduled, later})
         log.assert_called_with("unused sessions deleted:", 2)
+
+
+class TaskProgressTests(InProcess, unittest.TestCase):
+    """In process: the progress line, the first message of a task chat, the usual check time."""
+
+    def setUp(self):
+        super().setUp()
+        b = self.bot
+        self.demo = b.PROJECTS / "demo"
+        (self.demo / ".claude").mkdir(parents=True)
+        b.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.file = self.demo / ".claude" / "ROADMAP.json"
+        self.write()
+        b.state["sessions"]["s"] = {"project": "demo", "title": "t", "created": 1, "updated": 1,
+                                    "task": {"id": 14, "phase": "work"}}
+
+    def write(self, **more):
+        plan = {"goal": "A clear goal " * 20, "steps": ["a"] * 12, "acceptance": [], "out_of_scope": [],
+                "assumptions": [], "open_questions": []}
+        tasks = [{"id": n, "title": "A very long title " * 8, "text": "", "version": "1", "result": "",
+                  "status": status, "created": 1, "updated": 1, "history": [], "plan": plan}
+                 for n, status in ((14, "in_progress"), (15, "done"), (16, "dropped"))]
+        tasks[0].update(more)
+        self.file.write_text(json.dumps({"format": 1, "uid": "u", "next_id": 17, "tasks": tasks,
+                                         "versions": [{"name": "1", "status": "open"}]}))
+
+    def renewed(self):
+        progress = self.bot.Progress()
+        self.bot.renew_stage("s", progress)
+        return progress
+
+    def test_line_with_and_without_a_step_and_with_broken_data(self):
+        b = self.bot
+        self.write(step=3)
+        self.assertEqual(self.renewed().line, "#14 \u00b7 step 3 of 12 \u00b7 tasks 1 of 2")
+        for step in (None, "3", 13, 0):
+            self.write(step=step)
+            self.assertEqual(self.renewed().line, "#14 \u00b7 tasks 1 of 2")
+        self.file.write_text("{broken")
+        self.assertEqual(self.renewed().line, "")
+        b.state["sessions"]["s"].pop("task")
+        self.write(step=3)
+        self.assertEqual(self.renewed().line, "")
+
+    def test_work_message_keeps_the_line_within_the_limit(self):
+        b = self.bot
+        self.write(step=3)
+        progress = self.renewed()
+        progress.details = True
+        progress.arrivals = [{"prompt": "p", "line": "a long remark " * 9, "move": None}] * 2
+        progress.note = "many words " * 20
+        with mock.patch.object(b, "roadmap_load", side_effect=AssertionError("read while drawing")):
+            text = b.progress_text("s", progress, progress.body("s", "detailed"))
+        self.assertLessEqual(b.height(text), b.MAX_LINES, text)
+        seen = [x for x in text.split("\n") if not x.startswith(b.FOLD)]
+        self.assertIn(b.QUIET + progress.line, seen, text)
+
+    def test_only_a_finished_roadmap_call_renews(self):
+        progress = self.bot.Progress()
+        for ident, command in (("a", "ls"), ("b", "python3 bot.py --roadmap note 14")):
+            progress.tool({"type": "tool_use", "id": ident, "name": "Bash", "input": {"command": command}}, None)
+            self.assertFalse(progress.stale)
+            progress.result({"tool_use_id": ident})
+            self.assertEqual(progress.stale, ident == "b")
+
+    def test_where_line_ends_with_the_step(self):
+        b = self.bot
+        self.write(step=3)
+        line = b.where_line("s", "demo")
+        self.assertTrue(line.startswith("\U0001f5fa #14 A very"), line)
+        self.assertTrue(line.endswith("\u00b7 step 3 of 12"), line)
+        self.assertLessEqual(b.height(line), 1)
+
+    def test_first_message(self):
+        b = self.bot
+        task = b.roadmap_find(b.roadmap_load(self.demo), "14")
+        out = b.started_lines("demo", task)
+        self.assertEqual(out[2:], ["Now: work, step 1 of 12", "Next: the bot checks it"])
+        self.assertTrue(out[0].startswith("\u25b6\ufe0f Started #14 A very"))
+        self.assertLessEqual(b.height("\n".join(out)), 5)
+        self.assertEqual(b.started_lines("demo", task, planning=True)[2:],
+                         ["Now: planning, no file changes yet", "Next: you approve the plan"])
+        task["plan"] = {"goal": "", "steps": []}
+        self.assertEqual(b.started_lines("demo", task)[1], "Now: work")
+
+    def test_a_tapped_card_keeps_the_lines_of_the_first_message(self):
+        b = self.bot
+        b.state["cards"]["5"] = {"kind": "plan", "ident": "14", "ids": [5]}
+        b.view.source = 5
+        with mock.patch.object(b, "replace", return_value=True) as edit:
+            b.finish_card("one\ntwo", ready=True)
+        edit.assert_called_once_with(5, "one\ntwo", [])
+
+    def test_usual_check_time(self):
+        b = self.bot
+        self.assertIsNone(b.usual_check())
+        for n in range(9):
+            b.log_run("demo", role="check", outcome="ok", seconds=170 + n)
+        b.log_run("demo", role="check", outcome="error", seconds=9000)
+        b.log_run("demo", role="work", outcome="ok", seconds=9000, task=14)
+        self.assertIsNone(b.usual_check())
+        with b.RUNS_FILE.open("a") as f:
+            f.write('[1]\nnot json\n{"time": 1, "role": "check", "outcome": "ok", "seconds": "x"}\n')
+        b.log_run("demo", role="check", outcome="ok", seconds=180)
+        self.assertEqual(b.usual_check(), 3)
+        self.assertEqual(b.usual_line((3, 4, "check", "Claude")), "Usually about 3 min")
+        self.assertEqual(b.usual_line((2, 4, "work", "Claude")), "")
+        for _ in range(5):
+            b.log_run("demo", role="check", outcome="ok", seconds=4000)
+        self.assertIsNone(b.usual_check())
+        self.assertEqual(b.run_stats(b.run_lines(), 7, time.time() + 1)["work"]["runs"], 17)
 
 
 class SweepTests(InProcess, unittest.TestCase):
@@ -3119,7 +3259,9 @@ class BaseTests(FeatureCase):
         self.restart()
         self.press("cont:" + SID, message_id=1)
         self.said("answer to")
-        self.assertEqual(len(self.tg.refused), 1)
+        # Only the keyboard below the chat may be refused once more, for itself.
+        self.assertLessEqual(len(self.tg.refused), 2)
+        self.assertEqual(len(self.tg.refused) == 2, self.state()["nostyle_keys"] == VERSION)
 
     def test_an_accepted_colour_is_sent(self):
         self.start(self.interrupted())
@@ -3166,11 +3308,24 @@ class BaseTests(FeatureCase):
 class BaseApiTests(InProcess, unittest.TestCase):
     """The fallback for colours, call by call."""
 
+    def test_both_kinds_of_keyboard_are_refused_apart(self):
+        below = {"keyboard": [[{"text": "a", "style": "primary"}]]}
+        for flag, other, first, second in (("nostyle_keys", "nostyle", below, None),
+                                           ("nostyle", "nostyle_keys", None, below)):
+            found = self.calls("BUTTON_STYLE_INVALID", None, None)
+            self.bot.state.update(nostyle="", nostyle_keys="")
+            inline = self.bot.keyboard([[("go", "cont:x")]])
+            self.bot.api("sendMessage", reply_markup=first or inline)
+            self.assertEqual((self.bot.state[flag], self.bot.state[other]), (self.bot.__version__, ""))
+            self.bot.api("sendMessage", reply_markup=second or inline)
+            self.assertEqual(found[2], ["primary" if second else "success"])
+
     def calls(self, *answers):
         bot, found, todo = self.bot, [], list(answers)
 
         def api_call(method, _timeout, _attempts, params):
-            found.append(colours(params["reply_markup"]))
+            found.append([b.get("style") for kind in ("inline_keyboard", "keyboard")
+                          for row in params["reply_markup"].get(kind, []) for b in row])
             answer = todo.pop(0)
             if answer:
                 raise bot.TelegramError(f"{method}: 400 {answer}", code=400)
@@ -3447,7 +3602,7 @@ class PulseLineTests(InProcess, unittest.TestCase):
             text = progress.body("s", detail)
             self.assertLessEqual(bot.height(text), bot.MAX_LINES - 1, text)
             self.assertIn("No signal since", text)
-            self.assertIn("Step 2 of 4", text)
+            self.assertIn("Stage 2 of 4", text)
 
 
 class StatusLineTests(FeatureCase):
@@ -4776,13 +4931,15 @@ class WhereLineTests(SeriesCase):
     """Every request names its task or its chat in one line."""
     CHAT = "00000010-0000-0000-0000-000000000000"
 
-    def bound(self, *asked_):
+    def bound(self, *asked_, step=None):
         folder = self.tmp / "home/projects/demo/.claude"
         folder.mkdir()
         task = {"id": 14, "title": "Make the request cards say where they belong to", "text": "", "version": "1",
                 "result": "", "status": "in_progress", "created": 1, "updated": 1, "history": [],
                 "plan": {"goal": "", **{k: [] for k in ("acceptance", "steps", "out_of_scope",
                                                           "assumptions", "open_questions")}}}
+        if step:
+            task["plan"]["steps"], task["step"] = ["a", "b"], step
         (folder / "ROADMAP.json").write_text(json.dumps(
             {"format": 1, "uid": "u", "next_id": 15, "tasks": [task],
              "versions": [{"name": "1", "status": "open"}]}))
@@ -4810,6 +4967,14 @@ class WhereLineTests(SeriesCase):
         time.sleep(0.2)
         self.answer(second, "Blue", "\u2753")
         self.said("answer to series")
+
+    def test_answer_and_request_say_the_step(self):
+        self.bound(ASK, step=1)
+        view = self.shown("Which colour?")
+        self.assertIn("step 1 of 2", view["text"])
+        self.answer(view, "Blue", "\u2753")
+        self.said("answer to series")
+        self.assertIn("#14 \u00b7 step 1 of 2 \u00b7 tasks 0 of 1", self.last("answer to series")["text"])
 
     def test_chat_without_a_task(self):
         self.begin()
@@ -5213,7 +5378,7 @@ class TidyMoveTests(InProcess, unittest.TestCase):
             self.assertEqual(there, set(), round_)
 
 
-KEYS = [["\U0001f4ac Chats", "\u2795 New"], ["\U0001f514 Needs you", "\u2630 Menu"]]
+KEYS = [["\U0001f4ac Chats", "\U0001f514 Needs you"], ["\u2795 New", "\U0001f5fa Progress", "\u2630 Menu"]]
 
 
 class MenuCase(TidyCase):
@@ -5225,7 +5390,7 @@ class MenuCase(TidyCase):
 
     def tearDown(self):
         super().tearDown()
-        self.assertEqual(self.tg.keyboard and self.tg.keyboard[1], KEYS, self.tg.visible())
+        self.assertEqual(self.tg.keyboard and plain_keys(self.tg.keyboard[1]), KEYS, self.tg.visible())
 
     def begin(self, **extra):
         sessions = {sid_of(1): session("demo", 100), sid_of(2): session("other", 200)}
@@ -5252,6 +5417,275 @@ class MenuCase(TidyCase):
         return [p for p in self.tg.of("sendMessage") if "keyboard" in p.get("reply_markup", {})]
 
 
+class KeyPureTests(InProcess, unittest.TestCase):
+    def test_labels_and_cap(self):
+        needs, chats = "\U0001f514 Needs you", "\U0001f4ac Chats"
+        self.assertEqual(self.bot.key_labels(0, 0), (needs, chats))
+        self.assertEqual(self.bot.key_labels(3, 5), (needs + " (3)", chats + " (5)"))
+        self.assertEqual(self.bot.key_labels(99, 100), (needs + " (99)", chats + " (99+)"))
+
+    def test_colours(self):
+        for count, style in ((0, None), (1, "primary"), (4, "primary"), (5, "primary"), (200, "primary")):
+            self.assertEqual(self.bot.key_styles(count, 0), (style, None), count)
+        self.assertEqual(self.bot.key_styles(0, 1), (None, "success"))
+
+    def test_text(self):
+        self.assertEqual(self.bot.key_text(3, 5), "3 things need you, 5 chats working.")
+        self.assertEqual(self.bot.key_text(1, 1), "1 thing needs you, 1 chat working.")
+        self.assertEqual(self.bot.key_text(0, 0), "Nothing needs you, no chat working.")
+
+    def test_stale_numbers_and_lookalikes(self):
+        for text, data in (("\U0001f514 Needs you (3)", "needs"), ("\U0001f4ac Chats (99+)", "lv:sessions"),
+                           ("\U0001f514 Needs you", "needs"), ("\U0001f5fa Progress", "lv:tasks"),
+                           ("\U0001f5fa Tasks", "lv:tasks"), ("\U0001f514 Needs you (3) please", None),
+                           ("Chats (5)", None), ("\U0001f4ac Chats (100)", None), ("\U0001f4ac Chats(5)", None),
+                           ("\u2630 Menu (2)", None)):
+            self.assertEqual(self.bot.button_target(text), data, text)
+
+
+class KeyNumberTests(MenuCase):
+    env = {"KEYS_GAP": "0.3", "KEYS_SETTLE": "0.2", "KEYS_CHATS": "0.2", "KEYS_COUNT": "0.05", "REFRESH_QUIET": "0.3",
+           "REFRESH_SETTLE": "0.05", "REFRESH_GAP": "0.05", "REFRESH_TICK": "0.1"}
+    CHATS = "\U0001f4ac Chats"
+    NEEDS = "\U0001f514 Needs you"
+
+    def ready(self, **extra):
+        sessions = {sid_of(1): session("demo", 100), sid_of(2): session("other", 200)}
+        self.start(old_state(**{"whatsnew": VERSION, "sessions": sessions, "current": sid_of(1), **extra}))
+        self.message("/menu")
+        self.settled()
+
+    def settled(self):
+        """The message is handled and the keyboard is saved."""
+        self.sync()
+        self.wait(lambda: self.tg.keyboard and self.state()["carrier"] == self.tg.keyboard[0]
+                  and not self.state()["inbox"], "settled")
+
+    def labels(self):
+        return self.tg.keyboard and self.tg.keyboard[1][0]
+
+    def shows(self, chats, needs):
+        self.until(lambda: self.labels() == [chats, needs] and len(self.lines()) == 1, "keyboard")
+
+    def lines(self):
+        return [i for i, m in self.tg.visible() if m["keyboard"]]
+
+    def idea(self, count):
+        """Kept messages count as "Needs you"."""
+        self.settled()
+        self.proc.terminate()
+        self.proc.wait(5)
+        self.output.close()
+        state = self.state()
+        state["waiting"] = {f"w{n}": [{"text": "kept", "message_id": 1}] for n in range(count)}
+        self.write_state(state)
+        self.tg.calls.clear()
+        self.start()
+
+    def test_numbers_colours_and_silent_replacement(self):
+        self.ready()
+        self.shows(self.CHATS, self.NEEDS)
+        old = self.tg.keyboard[0]
+        self.idea(5)
+        self.shows(self.CHATS, self.NEEDS + " (5)")
+        found = [(m, p) for m, p in self.tg.calls
+                 if m == "deleteMessage" and p["message_id"] == old
+                 or m == "sendMessage" and "keyboard" in p.get("reply_markup", {})]
+        self.assertEqual([m for m, _ in found], ["sendMessage", "deleteMessage"])
+        sent = found[0][1]
+        self.assertTrue(sent["disable_notification"])
+        self.assertEqual(sent["text"], "5 things need you, no chat working.")
+        self.assertEqual([b.get("style") for b in sent["reply_markup"]["keyboard"][0]], [None, "primary"])
+        self.assertEqual(self.state()["kb_shown"], [5, 0, True])
+        self.assertEqual(self.state()["keys"][self.NEEDS + " (5)"], "needs")
+        self.idea(1)
+        self.shows(self.CHATS, self.NEEDS + " (1)")
+        self.assertEqual(sorted(x for x in self.state()["keys"] if x.startswith(self.NEEDS)),
+                         [self.NEEDS + " (1)", self.NEEDS + " (5)"])
+
+    def test_a_tapped_number_never_reaches_claude(self):
+        self.ready()
+        for text in (self.NEEDS + " (7)", self.CHATS + " (99+)", "\U0001f5fa Progress"):
+            self.message(text)
+        self.sync()
+        self.assertEqual(self.claude_calls(), [])
+        self.assertEqual(self.chat("user"), [])
+        self.message(self.NEEDS + " (7) please")
+        self.wait(self.claude_calls, "claude")
+        self.until(lambda: self.having("answer to"), "answer")
+        self.done()
+
+    def test_a_failed_renewal_keeps_the_old_one(self):
+        self.ready()
+        self.shows(self.CHATS, self.NEEDS)
+        before = self.tg.keyboard
+        self.tg.faults["sendMessage"] = ["drop"]
+        self.idea(2)
+        self.until(lambda: "keyboard not renewed" in (self.tmp / "bot.log").read_text(), "failure")
+        self.assertEqual(self.tg.keyboard[1], before[1])
+        self.shows(self.CHATS, self.NEEDS + " (2)")
+
+    def test_a_restart_keeps_the_keyboard(self):
+        self.ready()
+        carrier = self.tg.keyboard[0]
+        self.restart()
+        time.sleep(1)
+        self.assertEqual(self.tg.of("sendMessage"), [])
+        self.assertEqual(self.state()["carrier"], carrier)
+
+    def test_odd_state_of_the_numbers(self):
+        self.ready(kb_shown="x")
+        self.settled()
+        self.assertEqual(self.state()["kb_shown"], [0, 0, True])
+
+    def test_start_while_the_numbers_change(self):
+        self.ready()
+        self.tg.delays["sendMessage"] = 0.3
+        self.idea(3)
+        for _ in range(3):
+            self.message("/start")
+        self.sync()
+        self.shows(self.CHATS, self.NEEDS + " (3)")
+        time.sleep(1)
+        self.assertEqual(len(self.lines()), 1)
+        self.assertEqual(self.lines(), [self.state()["carrier"]])
+
+    def test_without_a_tidy_chat_no_numbers_and_one_change(self):
+        self.ready()
+        self.idea(1)
+        self.shows(self.CHATS, self.NEEDS + " (1)")
+        self.press("tidy")
+        self.until(lambda: self.labels() == [self.CHATS, self.NEEDS], "plain")
+        self.tg.calls.clear()
+        self.idea(2)
+        time.sleep(1)
+        self.assertEqual([p for p in self.tg.of("sendMessage") if "keyboard" in p.get("reply_markup", {})], [])
+        self.press("tidy")
+        self.until(lambda: self.labels() == [self.CHATS, self.NEEDS + " (2)"], "numbers again")
+
+    def test_refused_colours_are_left_out_at_once(self):
+        self.tg.no_style = True
+        self.ready()
+        self.idea(1)
+        self.shows(self.CHATS, self.NEEDS + " (1)")
+        self.settled()
+        self.assertEqual(self.state()["nostyle_keys"], VERSION)
+
+    def test_the_chats_number_follows_work(self):
+        self.ready()
+        self.message("slow one")
+        self.shows(self.CHATS + " (1)", self.NEEDS)
+        sent = self.keyboards()[-1]
+        self.assertTrue(sent["disable_notification"])
+        self.assertEqual(sent["text"], "Nothing needs you, 1 chat working.")
+        self.assertEqual([b.get("style") for b in sent["reply_markup"]["keyboard"][0]], ["success", None])
+        (self.tmp / "release").touch()
+        self.shows(self.CHATS, self.NEEDS)
+
+
+class KeyRenewTests(InProcess, unittest.TestCase):
+    """When the keyboard message is replaced, with chosen numbers and times."""
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        bot.state.update(kb=bot.KEYBOARD, carrier=10, kb_shown=[0, 0, True], tidy=True, carrier_at=time.time())
+        bot.KEYS_COUNT, self.counts, self.sent = 0, (0, 0), []
+        bot.key_counts = lambda: self.counts
+        bot.send_keyboard = lambda counts=None, renewal=False: self.sent.append((counts, renewal))
+        bot.keys_at = time.monotonic() - 100
+
+    def renew(self, counts=None):
+        self.counts = counts or self.counts
+        self.bot.renew_keys()
+        return self.sent
+
+    def held(self, seconds):
+        for name in ("since", "busy_since"):
+            self.bot.keys_seen[name] -= seconds
+
+    def test_work_that_is_soon_over_sends_nothing(self):
+        self.renew((0, 0))
+        self.assertEqual(self.renew((0, 1)), [])
+        self.held(19)
+        self.assertEqual(self.renew(), [])
+        self.assertEqual(self.renew((0, 0)), [])
+        self.held(30)
+        self.assertEqual(self.renew(), [])
+        self.renew((0, 1))
+        self.held(21)
+        self.assertEqual(self.renew(), [((0, 1), True)])
+
+    def test_another_number_of_working_chats_waits_for_activity(self):
+        self.bot.state["kb_shown"] = [0, 1, True]
+        self.renew((0, 2))
+        self.held(100)
+        self.assertEqual(self.renew(), [])
+        self.bot.chat_count += 1
+        self.assertEqual(self.renew(), [((0, 2), True)])
+
+    def test_a_new_needs_number_does_not_take_a_young_change_along(self):
+        self.renew((1, 1))
+        self.bot.keys_seen["since"] -= 6
+        self.assertEqual(self.renew(), [((1, 0), True)])
+
+    def test_not_more_often_than_the_gap(self):
+        self.renew((2, 0))
+        self.held(100)
+        self.bot.keys_at = time.monotonic() - self.bot.KEYS_GAP + 2
+        self.assertEqual(self.renew(), [])
+        self.bot.keys_at -= 3
+        self.assertEqual(self.renew(), [((2, 0), True)])
+
+    def test_an_old_message_is_replaced(self):
+        self.bot.state["carrier_at"] = time.time() - 39 * 3600
+        self.assertEqual(self.renew(), [])
+        self.bot.state["carrier_at"] = time.time() - 41 * 3600
+        self.assertEqual(self.renew(), [((0, 0), True)])
+
+
+class KeyLeftoverTests(InProcess, unittest.TestCase):
+    def test_a_stop_before_the_deletion_is_made_up_at_start(self):
+        bot, gone = self.bot, []
+        bot.state.update(carrier=10, carrier_parts=[], carrier_old=[], tidy=True)
+        bot.post_html = lambda *a, **k: {"message_id": 11}
+
+        def stop(ident):
+            raise SystemExit
+        bot.remove_message = stop
+        with self.assertRaises(SystemExit):
+            bot.send_keyboard((0, 0))
+        saved = json.loads(bot.STATE_FILE.read_text())
+        self.assertEqual((saved["carrier"], saved["carrier_old"]), (11, [10]))
+        bot.remove_message = gone.append
+        bot.drop_old_keyboards()    # what welcome() does at a start
+        self.assertEqual((gone, bot.state["carrier_old"]), ([10], []))
+
+    def test_working_chats_only_are_counted(self):
+        bot = self.bot
+        bot.state["sessions"] = {sid_of(n): session("demo", 100 * n) for n in (1, 2, 3)}
+        for found in bot.state["sessions"].values():
+            found["touched"] = time.time()
+        bot.running[sid_of(1)] = None
+        bot.running[sid_of(2)] = None
+        bot.requests["r"] = {"sid": sid_of(2), "waiting": True}    # it waits for the user
+        self.assertEqual(bot.key_counts()[1], 1)
+
+    def test_a_silent_chat_is_yellow(self):
+        bot = self.bot
+        folder = bot.PROJECTS / "demo" / ".claude"
+        folder.mkdir(parents=True)
+        (folder / "ROADMAP.json").write_text(json.dumps(roadmap_of([("in_progress", 1)])))
+        bot.state["sessions"] = {SID: {**session("demo", 100), "task": {"id": 1, "phase": "work"}}}
+        bot.running[SID] = None
+        progress = bot.progresses[SID] = bot.Progress()
+        self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"blue": 1})
+        for name, value in (("late", ("restart", 0)), ("alert", 5)):
+            setattr(progress, name, value)
+            self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"yellow": 1}, name)
+            setattr(progress, name, None)
+
+
 class KeyboardTests(MenuCase):
     def test_the_keyboard_is_sent_once(self):
         self.begin()
@@ -5261,7 +5695,7 @@ class KeyboardTests(MenuCase):
         self.done()
         self.assertEqual(len(self.keyboards()), 1)
         self.assertTrue(self.keyboards()[0]["disable_notification"])
-        self.assertEqual(self.state()["kb"], 2)
+        self.assertEqual(self.state()["kb"], 3)
         self.assertEqual([c["prompt"] for c in self.claude_calls()], ["hello"])
         self.restart()
         self.say("\u2630 Menu", "Menu</b>")
@@ -5318,7 +5752,7 @@ class KeyboardTests(MenuCase):
 
     def test_every_page_from_the_menu_and_no_button_reaches_claude(self):
         self.begin()
-        for part in ("Tasks", "Projects", "Autopilot", "Later", "Usage", "Settings", "Help"):
+        for part in ("Progress", "Projects", "Autopilot", "Later", "Usage", "Settings", "Help"):
             self.say("\u2630 Menu", "Menu</b>")
             self.tap_menu(part)
             self.tap_menu("Back")
@@ -5356,11 +5790,10 @@ class KeyboardTests(MenuCase):
     def test_failed_send_keeps_the_old_keyboard(self):
         self.begin()
         before, keys = self.tg.keyboard, self.state()["keys"]
-        for fault in (["drop"] * 4, ["400"] * 3):
-            self.tg.faults["sendMessage"] = list(fault)
-            self.say("/start")
-            self.assertEqual(self.tg.keyboard, before)
-            self.assertEqual((self.state()["carrier"], self.state()["keys"]), (before[0], keys))
+        self.tg.reject = "chat working."    # only the keyboard message is refused
+        self.say("/start")
+        self.assertEqual(self.tg.keyboard, before)
+        self.assertEqual((self.state()["carrier"], self.state()["keys"]), (before[0], keys))
         self.assertEqual(len(self.keyboards()), 1)    # no late keyboard from the outbox
 
     def test_a_keyboard_that_was_not_sent_is_tried_again(self):
@@ -5368,9 +5801,9 @@ class KeyboardTests(MenuCase):
         self.start(old_state(whatsnew=VERSION))
         self.message("/status")
         self.said("Menu</b>")
-        self.assertNotEqual(self.state().get("kb"), 2)
+        self.assertNotEqual(self.state().get("kb"), 3)
         self.message("\u2630 Menu")
-        self.wait(lambda: self.state().get("kb") == 2 and self.tg.keyboard, "keyboard")
+        self.wait(lambda: self.state().get("kb") == 3 and self.tg.keyboard, "keyboard")
 
     def test_nothing_else_removes_the_keyboard(self):
         self.begin()
@@ -5483,7 +5916,7 @@ class KeyboardTests(MenuCase):
         self.say("/status")
         self.until(lambda: self.tg.keyboard, "keyboard")
         self.assertEqual(len([t for t in self.tg.texts() if f"new in {VERSION}" in t]), 1)
-        self.assertIn(f"new in {VERSION}", self.tg.chat[self.tg.keyboard[0]]["text"])
+        self.assertNotIn(f"new in {VERSION}", self.tg.chat[self.tg.keyboard[0]]["text"])    # it is replaced
         self.assertTrue(self.having("☰ <b>Menu</b>"), "the page asked for stays")
         self.say("/status")
         self.assertEqual(len(self.keyboards()), 1)
@@ -5640,7 +6073,7 @@ class NavigationTests(MenuCase):
         self.begin(menu=55, carrier=56, level="session", keys={"\u2705 T100 \u00b7 demo": f"use:{sid_of(1)}"},
                    input={"kind": "session", "until": time.time() + 600, "cancel": "cancel", "sid": sid_of(1)},
                    pages=[55])
-        self.assertEqual(self.state()["kb"], 2)
+        self.assertEqual(self.state()["kb"], 3)
         self.press("bk:menu", message_id=55)
         self.say("\u2705 T100 \u00b7 demo", "\U0001f4ac <b>demo")
         self.assertEqual(self.claude_calls(), [])
@@ -5918,7 +6351,7 @@ class AnswerTests(SettingsCase):
 
     def test_refused_quotes_then_plain_text(self):
         usage = {"five_hour": {"utilization": 0.1, "resetsAt": None}, "at": time.time()}    # a quote in the menu
-        self.start(old_state(whatsnew=VERSION, kb=2, carrier=1, usage=usage))
+        self.start(old_state(whatsnew=VERSION, kb=3, carrier=1, usage=usage))
         self.tg.faults["sendMessage"] = ["400"]
         self.message("/status")
         found = self.last("Limits:")
@@ -6007,7 +6440,7 @@ class RoadmapTests(RoadmapCase):
         self.assertIn("Now in version 0.10", self.page(move)[0])
         self.page(move)    # a second tap moves no further
         self.assertEqual(self.data_()["tasks"][0]["version"], "0.10")
-        overview = self.page(f"rm:{DEMO}")[1]
+        overview = self.page(f"rmb:{DEMO}")[1]
         first, second = [d for d in overview if d.startswith("rml:")]
         close = self.one(self.page(second)[1], "rmc:")
         text, buttons = self.page(close)
@@ -6034,10 +6467,10 @@ class RoadmapTests(RoadmapCase):
         for n in range(10):
             self.page(f"rma:{DEMO}")
             self.typed(f"Task {n}")
-        listing = self.one(self.page(f"rm:{DEMO}")[1], "rml:")
+        listing = self.one(self.page(f"rmb:{DEMO}")[1], "rml:")
         buttons = self.page(listing)[1]
-        self.assertEqual(len([d for d in buttons if d.startswith("rmt:")]), 6)
-        self.assertEqual(len([d for d in self.page(listing[:-1] + "1")[1] if d.startswith("rmt:")]), 4)
+        self.assertEqual(len([d for d in buttons if d.startswith("rmt:")]), 5)
+        self.assertEqual(len([d for d in self.page(listing[:-1] + "1")[1] if d.startswith("rmt:")]), 5)
         self.assertIn("dropped", self.page(f"rmd:{DEMO}:1")[0])
         self.assertIn("is dropped", self.page(f"rmd:{DEMO}:1")[0])
         self.assertIn("idea", self.page(f"rmo:{DEMO}:1")[0])
@@ -6366,7 +6799,7 @@ class RoadmapOutsideTests(RoadmapCase):
             self.assertIn("Done outside the bot", text)
             self.assertNotIn("outside the roadmap", text)
             self.assertNotIn("without your approval", text)
-            listed = self.page(self.one(self.page(f"rm:{DEMO}")[1], "rml:"))[0]
+            listed = self.page(self.one(self.page(f"rmb:{DEMO}")[1], "rml:"))[0]
             self.assertNotIn("without your approval", listed)
             before = self.file.read_bytes()
             self.assertNotIn("\u26a0", self.page(data)[0])    # a double tap
@@ -6408,6 +6841,216 @@ class RoadmapOutsideTests(RoadmapCase):
         self.assertTrue(any(d.startswith("rmcy:") for d in buttons), buttons)
 
 
+class TaskPageTests(RoadmapCase):
+    ready, set_status = RoadmapDeleteTests.ready, RoadmapDeleteTests.set_status
+
+    def change(self, number, **fields):
+        data = self.data_()
+        next(t for t in data["tasks"] if t["id"] == number).update(fields)
+        self.file.write_text(json.dumps(data))
+
+    def forgotten(self, number):
+        task = next(t for t in self.data_()["tasks"] if t["id"] == number)
+        moves = [{"at": 1000 + n, "what": "moved 0.8 -> 0.9"} for n in range(2)]
+        self.change(number, history=task["history"] + moves)
+
+    def test_main_page_versions_and_task(self):
+        self.ready(*[f"Task {n}" for n in range(1, 9)])
+        plan = {"goal": "A clear goal " * 20, "steps": ["a", "b", "c"], "acceptance": ["x"],
+                "out_of_scope": [], "assumptions": [], "open_questions": []}
+        self.change(2, status="done")
+        self.change(3, status="dropped")
+        self.change(4, status="in_progress", plan=plan, step=2)
+        self.forgotten(5)
+        text, buttons = self.page(f"rm:{DEMO}")
+        self.assertIn("1 of 7 done", text)
+        self.assertIn("All versions: 1 of 7 done", text)
+        self.assertIn("Needs you 1 \u00b7 Working 1", text)
+        self.assertEqual([d.split(":")[2] for d in buttons if d.startswith("rmt:")], ["5", "4", "1", "6", "7"])
+        self.assertIn("step 2 of 3", text)
+        self.assertIn(f"rmb:{DEMO}", buttons)
+        self.assertFalse([d for d in buttons if d.startswith("rml:")])
+        self.assertLessEqual(len(buttons), 10)
+        more = self.page(f"rm:{DEMO}:1")[1]
+        self.assertEqual([d.split(":")[2] for d in more if d.startswith("rmt:")], ["8", "2"])
+        text, buttons = self.page(f"rmb:{DEMO}")
+        self.assertIn("1 of 7 done", text)
+        self.assertIn(f"rmn:{DEMO}", buttons)
+        self.assertEqual(len([d for d in self.page(self.one(buttons, "rml:"))[1] if d.startswith("rmt:")]), 5)
+        text = self.page(f"rmt:{DEMO}:4")[0]
+        for part in ("Stage 2 of", "Step 2 of 3, 1 left", "About: A clear goal"):
+            self.assertIn(part, text)
+        self.assertEqual(text.count("<blockquote expandable>"), 1)
+        self.change(4, step="2")
+        text = self.page(f"rmt:{DEMO}:4")[0]
+        self.assertIn("3 steps", text)
+        self.assertNotIn("Step 2", text)
+        self.change(2, step=1)
+        self.page(f"rmo:{DEMO}:2")
+        self.assertNotIn("step", self.data_()["tasks"][1])
+
+    def test_versions_in_numeric_order_and_damage(self):
+        self.ready("Task")
+        data = self.data_()
+        data["versions"] = [{"name": n, "status": "open"} for n in ("0.10", "0.9")]
+        self.file.write_text(json.dumps(data))
+        buttons = self.page(f"rmb:{DEMO}")[1]
+        order = [d.split(":")[2].split(".")[0] for d in buttons if d.startswith("rml:")]
+        self.assertEqual(order, ["1", "0"])
+        self.file.write_text("{")
+        for page in ("rmb", "rmg"):
+            self.assertIn("damaged", self.page(f"{page}:{DEMO}")[0])
+
+    def test_maybe_done_is_asked_and_guards_the_close(self):
+        self.ready("First", "Second")
+        close = self.one(self.page(self.one(self.page(f"rmb:{DEMO}")[1], "rml:"))[1], "rmc:")
+        old = self.one(self.page(close)[1], "rmcm:")
+        self.assertNotIn("Maybe done", self.page("needs")[0])
+        self.forgotten(1)
+        self.forgotten(2)
+        text, buttons = self.page("needs")
+        self.assertIn(f"rmg:{DEMO}", buttons)
+        self.assertEqual(self.data_()["tasks"][0]["status"], "idea")
+        for data in (close, old):
+            text, buttons = self.page(data)
+            self.assertIn("First say whether #1, #2 are still open", text)
+            self.assertFalse([d for d in buttons if d.startswith(("rmcm:", "rmcy:"))])
+        self.assertEqual(self.data_()["versions"][0]["status"], "open")
+        text, buttons = self.page(f"rmg:{DEMO}")
+        self.assertIn(f"rmf:{DEMO}:1", buttons)
+        self.assertIn(f"rmj:{DEMO}:2", buttons)
+        self.assertIn("#2 stays open", self.page(f"rmj:{DEMO}:2")[0])
+        self.assertNotIn(f"rmj:{DEMO}:2", self.page(f"rmj:{DEMO}:2")[1])    # a double tap
+        self.assertNotIn(f"rmj:{DEMO}:2", self.page(f"rmt:{DEMO}:2")[1])
+        self.page(f"rmj:{DEMO}:99")
+        confirm = self.one(self.page(f"rmf:{DEMO}:1")[1], "rmfy:")
+        self.page(confirm)
+        self.assertNotIn(f"rmg:{DEMO}", self.page("needs")[1])
+        self.assertIn("Close, move 1 to 0.10", json.dumps(self.page_labels(close), ensure_ascii=False))
+        task = self.data_()["tasks"][1]
+        self.change(2, history=task["history"] + [{"at": 2000, "what": "moved 0.9 -> 0.9"}])
+        self.assertIn(f"rmg:{DEMO}", self.page("needs")[1])
+
+    def page_labels(self, data):
+        self.page(data)
+        with self.tg.cond:
+            found = [p for m, p in self.tg.calls if m in ("sendMessage", "editMessageText")]
+        return [b["text"] for row in found[-1]["reply_markup"]["inline_keyboard"] for b in row]
+
+
+class TaskPureTests(InProcess, unittest.TestCase):
+    """In process: order of versions, dates, steps, groups and list lines of tasks."""
+
+    def task(self, status="idea", history=(), **extra):
+        return {"id": 2, "status": status, "created": self.at(28), "title": "T", "version": "1",
+                "plan": {"steps": ["one", "two", "three"]},
+                "history": [{"at": self.at(day), "what": what} for day, what in history], **extra}
+
+    def at(self, day):
+        return int(time.mktime((2026, 12, day, 12, 0, 0, 0, 0, -1)))
+
+    def test_version_order(self):
+        names = ["Next", "1.0.0", "0.10", "1.0.0rc1", "0.9", "1.0.0-beta.1", "1.0.0a1", "v0.9.1", "Next 2",
+                 "1" * 5000]
+        self.assertEqual(sorted(names, key=self.bot.version_key),
+                         ["0.9", "v0.9.1", "0.10", "1.0.0a1", "1.0.0-beta.1", "1.0.0rc1", "1.0.0", "Next",
+                          "Next 2", "1" * 5000])
+        for odd in (None, 3.5, "", "-", "\u0663"):
+            self.bot.version_key(odd)
+
+    def test_current_next_and_targets_go_by_number(self):
+        b = self.bot
+        data = {"versions": [{"name": n, "status": s} for n, s in
+                             (("0.10", "open"), ("Next", "open"), ("0.9", "open"), ("0.8", "closed"))]}
+        stored = json.dumps(data)
+        self.assertEqual(b.roadmap_current(data), "0.9")
+        self.assertEqual(b.roadmap_next_version(data, "0.9"), "0.10")
+        self.assertEqual(b.roadmap_next_version(data, "0.10"), "Next")
+        self.assertEqual(b.roadmap_targets(data, {"version": "0.9"}), ["0.10", "Next", "0.11"])
+        self.assertEqual(json.dumps(data), stored)
+        self.assertIsNone(b.roadmap_current(None))
+
+    def test_dates(self):
+        b = self.bot
+        task = self.task("in_progress", [(1, "idea -> planning"), (2, "planning -> planned"),
+                                         (3, "planned -> in_progress"), (4, "in_progress -> done"),
+                                         (5, "done -> planned"), (6, "planned -> in_progress"),
+                                         (7, "in_progress -> planned")])
+        self.assertEqual(b.task_dates(task), {"added": self.at(28), "planned": self.at(2),
+                                              "started": self.at(6), "finished": None})
+        self.assertIsNone(b.task_dates(self.task("idea", [(1, "direct order"), (2, "in_progress -> done"),
+                                                          (3, "done -> idea")]))["started"])
+        done = b.task_dates(self.task("done", [(1, "direct order"), (2, "in_progress -> done")]))
+        self.assertEqual((done["started"], done["finished"]), (self.at(1), self.at(2)))
+        broken = {"history": [None, {"at": "x", "what": "direct order"}, {"at": 1}, 5], "created": "y"}
+        for task in (broken, {}, {"history": 7}):
+            self.assertEqual(set(b.task_dates(task).values()), {None})
+
+    def test_step(self):
+        b = self.bot
+        self.assertEqual(b.plan_step(self.task(step=2)), (2, 3))
+        for bad in (None, 0, 4, -1, True, "2", 2.0):
+            self.assertIsNone(b.plan_step(self.task(step=bad)), bad)
+        for plan in ({"steps": []}, {}, None, {"steps": "abc"}):
+            self.assertIsNone(b.plan_step({"step": 1, "plan": plan}))
+
+    def test_maybe_done(self):
+        b = self.bot
+        twice = [(1, "moved 1 -> 2"), (2, "moved 2 -> 3")]
+        self.assertTrue(b.maybe_done(self.task("planned", twice), (), ()))
+        self.assertTrue(b.maybe_done(self.task(notes=[{}]), (), ()))
+        for task in (self.task(), self.task("idea", twice[:1]), self.task("planned", notes=[{}]),
+                     self.task("planning", twice), self.task("done", twice),
+                     self.task("planned", twice + [(3, "planned -> in_progress")]),
+                     self.task("planned", twice + [(3, "in_progress -> planned")])):
+            self.assertFalse(b.maybe_done(task, (), ()), task)
+        self.assertFalse(b.maybe_done(self.task("idea", twice), {2}, ()))
+        self.assertFalse(b.maybe_done(self.task("idea", twice), (), {2}))
+
+    def test_groups(self):
+        def found(word, who):
+            return (1, 4, word, who)
+        for args, wanted in (
+                (("dropped", None), "dropped"), (("done", found("done", "")), "done"),
+                (("done", found("install", "your turn")), "done"),
+                (("done", found("commit", "your turn")), "waits"), (("idea", found("plan", "")), "idea"),
+                (("idea", None, False, True), "waits"), (("planning", found("plan", "Claude")), "working"),
+                (("planned", found("plan", "your turn")), "waits"),
+                (("planned", found("plan", "your turn"), True), "ready"), (("planned", None, True), "ready"),
+                (("in_progress", found("work", "")), "working"),
+                (("in_progress", found("check", "your turn")), "waits"),
+                (("in_progress", found("commit", "waits until 17:00")), "working")):
+            self.assertEqual(self.bot.task_group(*args), wanted, args)
+
+    def test_lines(self):
+        line, now = self.bot.task_line, self.at(30)
+        work = self.task("in_progress", [(30, "planned -> in_progress")], step=2)
+        self.assertEqual(line(work, (2, 4, "work", "Claude"), now=now), "#2 step 2 of 3 \u00b7 since 30 Dec")
+        self.assertEqual(line(work, (3, 4, "check", "your turn"), now=now), "#2 check \u00b7 since 30 Dec")
+        self.assertEqual(line(self.task(), None, True, now), "#2 maybe done \u00b7 added 28 Dec")
+        self.assertEqual(line(self.task("planned"), None, now=now), "#2 planned")
+        self.assertEqual(line(self.task(created="x"), None, now=now), "#2 idea")
+        self.assertEqual(line(self.task(created=10 ** 30), None, now=now), "#2 idea")
+        self.assertIn("28 Dec 2026", line(self.task(), None, now=now + 40 * 86400))
+
+    def test_one_read_serves_all_tasks(self):
+        b = self.bot
+        demo = b.PROJECTS / "demo"
+        demo.mkdir(parents=True)
+        for title in ("One", "Two"):
+            b.roadmap_add(demo, title, version="1")
+        with mock.patch.object(b, "roadmap_load", wraps=b.roadmap_load) as load, \
+                mock.patch.object(b, "commit_step", return_value=False) as git:
+            loaded = b.stage_data("demo")
+            found = [b.stage_in("demo", loaded, n) for n in (1, 2, 3)]
+            self.assertEqual((load.call_count, git.call_count), (1, 1))
+        self.assertEqual(found, [(1, 3, "plan", ""), (1, 3, "plan", ""), None])
+        self.assertEqual(b.stage_of("demo", 1)[2], "plan")
+        (demo / ".claude" / "ROADMAP.json").write_text("{")
+        self.assertIsNone(b.stage_data("demo"))
+        self.assertIsNone(b.stage_of("demo", 1))
+
+
 class NoteTests(RoadmapCase):
     """Progress notes of a task and what Claude gets of them."""
 
@@ -6433,6 +7076,42 @@ class NoteTests(RoadmapCase):
         count = len(self.claude_calls())
         self.run_prompt(text)
         return self.claude_calls(raw=True)[count]["prompt"]
+
+    def test_step_of_the_plan(self):
+        self.bound()
+        plan = {"goal": "g", "acceptance": ["a"], "steps": ["first", "second </roadmap-task>"]}
+
+        def change(**extra):
+            data = self.data_()
+            data["tasks"][0].update(extra)
+            self.file.write_text(json.dumps(data))
+
+        def note(*args, text="x"):
+            return subprocess.run([sys.executable, "-I", str(BOT), "--roadmap", "note", "1", *args], input=text,
+                                  capture_output=True, text=True, timeout=30,
+                                  env={"PATH": os.environ["PATH"], "ROADMAP_DIR": str(self.demo)})
+        self.assertIn("no plan steps", note("--step", "1").stderr)
+        change(plan={**self.data_()["tasks"][0]["plan"], **plan})
+        before = self.file.read_text()
+        for bad in ("0", "3", "x", "1.5", "-1", "\u0662"):
+            done = note("--step", bad)
+            self.assertEqual(done.returncode, 2, bad)
+            self.assertIn("from 1 to 2", done.stderr)
+        self.assertNotEqual(note("--step", "1", text=" ").returncode, 0)
+        self.assertNotEqual(note("--step").returncode, 0)
+        self.assertEqual(self.file.read_text(), before)
+        self.assertEqual(note("--step", "2").returncode, 0)
+        self.assertEqual(self.data_()["tasks"][0]["step"], 2)
+        found = self.prompt("one")
+        self.assertIn("note 1 --step N", found)
+        self.assertIn("Last finished plan step: 2 of 2, second <\\/roadmap-task>", found)
+        change(status="planned", step="junk")
+        self.assertEqual(note().returncode, 0)    # a broken value is only ignored
+        change(step=2)
+        self.tool("plan", json.dumps(plan), "1")
+        self.assertEqual(self.data_()["tasks"][0]["step"], 2)
+        self.tool("plan", json.dumps({**plan, "steps": ["other"]}), "1")
+        self.assertNotIn("step", self.data_()["tasks"][0])
 
     def test_a_note_alone_sends_nothing_and_compaction_sends_all_again(self):
         self.bound()
@@ -6523,6 +7202,151 @@ class MemoryTests(SettingsCase):
         self.assertNotIn("Traceback", (self.tmp / "bot.log").read_text())
 
 
+def roadmap_of(tasks, version="0.9"):
+    """A roadmap file with these (status, planned) tasks."""
+    plan = {"goal": "g", "steps": ["s"], "acceptance": ["a"], "out_of_scope": [], "assumptions": [],
+            "open_questions": []}
+    empty = {"goal": "", "steps": [], "acceptance": [], "out_of_scope": [], "assumptions": [], "open_questions": []}
+    return {"format": 1, "uid": "u1", "next_id": len(tasks) + 1,
+            "versions": [{"name": version, "status": "open"}],
+            "tasks": [{"id": n, "title": f"T{n}", "text": "", "version": version, "status": status, "created": 1,
+                       "updated": 1, "result": "", "plan": plan if planned else empty, "history": []}
+                      for n, (status, planned) in enumerate(tasks, 1)]}
+
+
+class ProgressPurePageTests(InProcess, unittest.TestCase):
+    def test_bar_and_percent(self):
+        bar, percent = self.bot.bar_cells, self.bot.percent
+        green, blue, yellow, white = (square for _, square in self.bot.BAR)
+        self.assertEqual(bar({}), white * 10)
+        self.assertEqual(bar({"green": 4}), green * 10)
+        self.assertEqual(bar({"green": 1, "white": 999}), green + white * 9)
+        self.assertEqual(bar({"green": 1, "blue": 1, "yellow": 1, "white": 997}), green + blue + yellow + white * 7)
+        self.assertEqual(bar({"green": 97, "blue": 1, "yellow": 1, "white": 1}), green * 7 + blue + yellow + white)
+        self.assertEqual(bar({"green": 1, "blue": 1, "yellow": 1}), green * 4 + blue * 3 + yellow * 3)
+        for a in range(5):
+            for b in range(0, 30, 7):
+                for c in range(0, 12, 3):
+                    for d in (0, 1, 50):
+                        counts = {"green": a, "blue": b, "yellow": c, "white": d}
+                        cells = bar(counts)
+                        self.assertEqual(len(cells), 10, counts)
+                        for colour, square in self.bot.BAR:
+                            if a + b + c + d:
+                                self.assertEqual(square in cells, bool(counts[colour]), counts)
+        self.assertEqual([percent(*x) for x in ((0, 0), (0, 5), (1, 1000), (999, 1000), (7, 7), (10, 17))],
+                         [0, 0, 1, 99, 100, 58])
+
+    def test_colours_and_precedence(self):
+        def colour(status, check=None, **facts):
+            asking = facts.get("asking", False)
+            found = self.bot.stage(status, None, check, git=True, device=None, busy=False, asking=asking,
+                                   until=None)
+            return self.bot.task_colour(status, found, check, **facts)
+        every = {"asking": True, "working": True, "queued": True, "complete": True, "listed": True}
+        self.assertIsNone(colour("dropped", **every))
+        self.assertEqual(colour("done", working=True, queued=True), "green")
+        self.assertEqual(colour("done", {"phase": "commit", "by": "s1"}), "green")
+        self.assertEqual(colour("done", {"phase": "commit"}), "yellow")
+        self.assertEqual(colour("in_progress", **every), "yellow")
+        for step in ("user", "stuck", "commit"):
+            self.assertEqual(colour("in_progress", {"phase": step}, working=True), "yellow", step)
+        self.assertEqual(colour("in_progress", {"phase": "commit", "granted": {"at": 1}}), "yellow")
+        for step in ("reported", "verify", "back"):
+            self.assertEqual(colour("in_progress", {"phase": step}, queued=True), "blue", step)
+        self.assertEqual(colour("in_progress", {"phase": "commit", "by": "s1"}), "blue")
+        self.assertEqual(colour("planned", working=True, complete=True), "blue")
+        self.assertEqual(colour("in_progress", queued=True), "yellow")
+        self.assertEqual(colour("planned", complete=True), "yellow")
+        self.assertEqual(colour("in_progress"), "blue")
+        self.assertEqual(colour("planning", listed=True), "blue")
+        for status in ("planning", "planned", "idea"):
+            self.assertEqual(colour(status), "white", status)
+
+
+class ProgressPageTests(RoadmapCase):
+    def project(self, name, tasks=None, version="0.9"):
+        folder = self.tmp / "home/projects" / name / ".claude"
+        folder.mkdir(parents=True)
+        if tasks is not None:
+            (folder / "ROADMAP.json").write_text(tasks if isinstance(tasks, str)
+                                                 else json.dumps(roadmap_of(tasks, version)))
+
+    def test_one_project(self):
+        self.project("demo", [("done", 0), ("done", 0), ("in_progress", 0), ("planned", 1), ("idea", 0),
+                              ("dropped", 0)], "0.26.0")
+        self.begin()
+        text, buttons = self.page("lv:tasks")
+        for part in ("\U0001f5fa <b>Progress</b>", "<b>demo</b> \u00b7 40 % \u00b7 2 of 5 done",
+                     "1 working, 1 waiting, 1 inactive", "\U0001f7e9" * 4 + "\U0001f7e6" * 2,
+                     "green done, blue working"):
+            self.assertIn(part, text)
+        self.assertEqual(buttons[0], f"rm:{DEMO}")
+        self.assertEqual(self.tg.of("editMessageText")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"]
+                         if self.tg.of("editMessageText") else
+                         self.tg.of("sendMessage")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"],
+                         "demo \u00b7 0.26.0")
+        self.assertIn("All versions: 2 of 5 done", self.page(buttons[0])[0])
+
+    def test_pages_order_and_broken(self):
+        self.project("aaa-finished", [("done", 0)])
+        self.project("bbb-empty", [("dropped", 0)])
+        self.project("broken", "{")
+        self.project("a-project-with-a-really-long-name-for-a-phone", [("idea", 0)] * 3 + [("done", 0)])
+        self.project("demo", [("in_progress", 0)])
+        self.project("plain")
+        self.begin()
+        first, buttons = self.page("lv:tasks")
+        self.assertIn("(1/2)", first)
+        self.assertIn("damaged", first)
+        self.assertNotIn("plain", first)
+        self.assertEqual(len([d for d in buttons if d.startswith("rm:")]), 2)    # none for the broken one
+        self.assertIn("tasks:1", buttons)
+        second = self.page("tasks:1")[0]
+        self.assertLess(second.index("aaa-finished"), second.index("bbb-empty"))
+        self.assertIn("100 % \u00b7 1 of 1 done", second)
+        self.assertIn("no tasks yet", second)
+
+    def test_three_full_projects_fit(self):
+        for name in ("demo", "second-project-with-a-long-name-indeed", "third"):
+            if name == "demo":
+                (self.demo / ".claude").mkdir()
+                self.file.write_text(json.dumps(roadmap_of(
+                    [("done", 0), ("in_progress", 0), ("planned", 1), ("idea", 0)] * 30)))
+            else:
+                self.project(name, [("done", 0), ("in_progress", 0), ("planned", 1), ("idea", 0)] * 30)
+        self.begin()
+        text = self.page("lv:tasks")[0]
+        self.assertNotIn("expandable", text)
+        self.assertEqual(text.count("30 working, 30 waiting"), 3)
+
+    def test_foreign_tracker(self):
+        folder = self.demo / ".claude"
+        folder.mkdir()
+        (folder / "issues.json").write_text(json.dumps({"issues": [
+            {"id": 1, "title": "a", "status": "done"}, {"id": 2, "title": "b", "status": "in_progress"},
+            {"id": 3, "title": "c", "status": "open"}]}))
+        (folder / "issues.py").write_text("")
+        self.begin()
+        text = self.page("lv:tasks")[0]
+        for part in ("33 % \u00b7 1 of 3 done", "1 working, 1 inactive (read-only)"):
+            self.assertIn(part, text)
+
+    def test_open_request_turns_yellow(self):
+        (self.demo / ".claude").mkdir()
+        self.file.write_text(json.dumps(roadmap_of([("in_progress", 1)])))
+        state = old_state(whatsnew=VERSION)
+        state["sessions"][SID]["task"] = {"id": 1, "phase": "work"}
+        self.start(state)
+        self.message("/menu")
+        self.sync()
+        self.assertIn("1 working", self.page("lv:tasks")[0])
+        self.message("needperm")
+        self.wait(lambda: any("rm -rf build" in t for t in self.tg.texts()), "request")
+        self.press("lv:tasks")    # the work message keeps changing, so look for the page itself
+        self.said("1 waiting")
+
+
 class ForeignTests(RoadmapCase):
     def test_read_only(self):
         folder = self.demo / ".claude"
@@ -6541,7 +7365,7 @@ class ForeignTests(RoadmapCase):
         text, buttons = read_only(self.page(f"rm:{DEMO}"))
         self.assertIn("read-only", text)
         self.assertIn("1 of 1 done", text)
-        text, buttons = read_only(self.page(self.one(buttons, "rml:")))
+        text, buttons = read_only(self.page(self.one(read_only(self.page(f"rmb:{DEMO}"))[1], "rml:")))
         check = self.one(buttons, "rmr:")
         self.assertIn("Fix &lt;it&gt;", read_only(self.page(f"rmt:{DEMO}:5"))[0])
         self.tap(check)
@@ -7144,7 +7968,7 @@ class ChoiceUnitTests(InProcess, unittest.TestCase):
             self.assertTrue(text.startswith("\u23f3 **" + step[:2]), text)
             seen = [x for x in text.split("\n") if not x.startswith(b.FOLD)]
             if stage:
-                self.assertTrue(any(x.startswith("Step 4 of 4") for x in seen), text)
+                self.assertTrue(any(x.startswith("Stage 4 of 4") for x in seen), text)
             if said and not details:
                 self.assertTrue(any(f"{said - 1} \u27a1" in x for x in seen), text)
             self.assertEqual(sum("\u27a1" in x for x in text.split("\n")), said, text)
@@ -8029,7 +8853,7 @@ class InboxTests(ReplyCase):
 
     def test_crash_while_handling_offers_and_sends_once(self):
         self.unchecked = {5}    # quotes the user's message, redacted, so it is not recognised as theirs
-        self.start(old_state(whatsnew=VERSION, kb=2, carrier=1))
+        self.start(old_state(whatsnew=VERSION, kb=3, carrier=1))
         self.tg.delays["sendMessage"] = 5
         self.message("/in 1h remember token=abc123secret")
         self.wait(lambda: self.tg.of("sendMessage"), "handling")
@@ -8581,7 +9405,7 @@ class WorkMessageTests(TidyCase):
     def test_short_and_details_belong_to_one_run(self):
         self.begin()
         self.message("slow tools")
-        ident, shown = self.until(self.shows("1 of 2 steps done"), "work message")
+        ident, shown = self.until(self.shows("1 of 2 to-dos done"), "work message")
         self.assertLessEqual(len(shown["text"].split("\n")), 4)
         self.assertTrue(shown["silent"])
         self.press(f"progress:{SID}", message_id=ident)
@@ -8594,7 +9418,7 @@ class WorkMessageTests(TidyCase):
         self.done()
         (self.tmp / "release").unlink()
         self.message("slow tools")
-        _, shown = self.until(self.shows("1 of 2 steps done"), "next run")
+        _, shown = self.until(self.shows("1 of 2 to-dos done"), "next run")
         self.assertNotIn("Running: curl", shown["text"])
         self.assertEqual(self.state()["progress"], "normal")
         self.press("progress:gone")
@@ -10477,12 +11301,21 @@ class FlowCountTests(CardCase):
         self.tap_card("Plan for #1", "rmu:")
         return mark
 
+    def carriers(self):
+        return {p["message_id_sent"] for m, p in self.tg.history
+                if m == "sendMessage" and "keyboard" in p.get("reply_markup", {})}
+
     def counted(self, mark, most_rings):
         self.said("is done.")
         self.wait(lambda: self.check()[1].get("phase") == "done" and not self.state()["running"], "done", timeout=20)
         self.idle()
         with self.tg.cond:
-            sent = [p for m, p in self.tg.history[mark:] if m == "sendMessage"]
+            history = self.tg.history[mark:]
+        # A silent keyboard line does not count if it replaced the older one.
+        gone = sum(m == "deleteMessage" and p["message_id"] in self.carriers() for m, p in history)
+        sent = [p for m, p in history if m == "sendMessage"]
+        lines = [p for p in sent if "keyboard" in p.get("reply_markup", {}) and p.get("disable_notification")]
+        sent = [p for p in sent if p not in lines[:gone]]
         rang = [p for p in sent if not p.get("disable_notification")]
         found = "\n".join(f"{'ring' if p in rang else '    '} {p['text'][:90]!r}" for p in sent)
         print(f"\nFLOW sends={len(sent)} rings={len(rang)}\n{found}")
@@ -10746,25 +11579,25 @@ class StageTableTests(InProcess, unittest.TestCase):
         def check(phase, **extra):
             return {"phase": phase, **extra}
         cases = (
-            (("planned", None, None), {}, "Step 1 of 4: plan \u00b7 your turn"),
-            (("planning", "plan", None), {"busy": True}, "Step 1 of 4: plan \u00b7 Claude"),
-            (("planning", "plan", None), {"asking": True, "busy": True}, "Step 1 of 4: plan \u00b7 your turn"),
-            (("in_progress", "plan", None), {}, "Step 1 of 4: plan"),
-            (("in_progress", "work", None), {"busy": True}, "Step 2 of 4: work \u00b7 Claude"),
-            (("in_progress", "work", check("back")), {"busy": True}, "Step 2 of 4: work \u00b7 Claude"),
-            (("in_progress", "work", check("verify")), {"busy": True}, "Step 3 of 4: check \u00b7 Claude"),
-            (("in_progress", "work", check("user")), {}, "Step 3 of 4: check \u00b7 your turn"),
-            (("in_progress", "work", check("stuck")), {}, "Step 3 of 4: check \u00b7 your turn"),
-            (("in_progress", "work", check("commit")), {}, "Step 4 of 4: commit \u00b7 your turn"),
-            (("in_progress", "work", check("commit", by="x")), {}, "Step 4 of 4: commit \u00b7 Claude"),
-            (("in_progress", "work", check("commit", granted=True)), {}, "Step 4 of 4: commit \u00b7 waits"),
+            (("planned", None, None), {}, "Stage 1 of 4: plan \u00b7 your turn"),
+            (("planning", "plan", None), {"busy": True}, "Stage 1 of 4: plan \u00b7 Claude"),
+            (("planning", "plan", None), {"asking": True, "busy": True}, "Stage 1 of 4: plan \u00b7 your turn"),
+            (("in_progress", "plan", None), {}, "Stage 1 of 4: plan"),
+            (("in_progress", "work", None), {"busy": True}, "Stage 2 of 4: work \u00b7 Claude"),
+            (("in_progress", "work", check("back")), {"busy": True}, "Stage 2 of 4: work \u00b7 Claude"),
+            (("in_progress", "work", check("verify")), {"busy": True}, "Stage 3 of 4: check \u00b7 Claude"),
+            (("in_progress", "work", check("user")), {}, "Stage 3 of 4: check \u00b7 your turn"),
+            (("in_progress", "work", check("stuck")), {}, "Stage 3 of 4: check \u00b7 your turn"),
+            (("in_progress", "work", check("commit")), {}, "Stage 4 of 4: commit \u00b7 your turn"),
+            (("in_progress", "work", check("commit", by="x")), {}, "Stage 4 of 4: commit \u00b7 Claude"),
+            (("in_progress", "work", check("commit", granted=True)), {}, "Stage 4 of 4: commit \u00b7 waits"),
             (("in_progress", "work", check("commit", granted=True)), {"until": "17:00"},
-             "Step 4 of 4: commit \u00b7 waits until 17:00"),
-            (("in_progress", "work", check("commit")), {"git": False}, "Step 3 of 3: check \u00b7 your turn"),
-            (("in_progress", "work", None), {"git": False, "busy": True}, "Step 2 of 3: work \u00b7 Claude"),
-            (("in_progress", "work", check("commit")), {"device": False}, "Step 4 of 5: commit \u00b7 your turn"),
+             "Stage 4 of 4: commit \u00b7 waits until 17:00"),
+            (("in_progress", "work", check("commit")), {"git": False}, "Stage 3 of 3: check \u00b7 your turn"),
+            (("in_progress", "work", None), {"git": False, "busy": True}, "Stage 2 of 3: work \u00b7 Claude"),
+            (("in_progress", "work", check("commit")), {"device": False}, "Stage 4 of 5: commit \u00b7 your turn"),
             (("done", "work", check("done")), {}, "Done"),
-            (("done", "work", None), {"device": False}, "Step 5 of 5: install \u00b7 your turn"),
+            (("done", "work", None), {"device": False}, "Stage 5 of 5: install \u00b7 your turn"),
             (("done", "work", None), {"device": True}, "Done"))
         for args, given, wanted in cases:
             found = self.bot.stage(*args, **{"git": True, "device": None, "busy": False, "asking": False,
@@ -10965,18 +11798,18 @@ class CommitMatterTests(CardCase):
         self.add_task("roadmapplan:1 taskdone:1 verdict:1:see")
         self.tap(f"rmp:{DEMO}:1")
         self.noted("Plan for #1")
-        self.assertIn("Step 1 of 4: plan \u00b7 your turn", self.card("Plan for #1")[1]["text"])
+        self.assertIn("Stage 1 of 4: plan \u00b7 your turn", self.card("Plan for #1")[1]["text"])
         self.idle()
         self.tap_card("Plan for #1", "rmu:")
-        self.said("Step 2 of 4: work \u00b7 Claude")    # the work message
+        self.said("Stage 2 of 4: work \u00b7 Claude")    # the work message
         self.phase("user")
-        self.assertIn("Step 3 of 4: check \u00b7 your turn", self.card("Please check")[1]["text"])
+        self.assertIn("Stage 3 of 4: check \u00b7 your turn", self.card("Please check")[1]["text"])
         self.idle()
-        self.assertIn("Step 3 of 4: check \u00b7 your turn", self.page(f"rmt:{DEMO}:1")[0])
+        self.assertIn("Stage 3 of 4: check \u00b7 your turn", self.page(f"rmt:{DEMO}:1")[0])
         sid = self.check()[1]["sid"]
-        self.assertIn("Step 3 of 4: check \u00b7 your turn", self.page(f"use:{sid}")[0])
+        self.assertIn("Stage 3 of 4: check \u00b7 your turn", self.page(f"use:{sid}")[0])
         self.tap_correct()
-        self.assertIn("Step 4 of 4: commit \u00b7 your turn", self.card("Commit and push?")[1]["text"])
+        self.assertIn("Stage 4 of 4: commit \u00b7 your turn", self.card("Commit and push?")[1]["text"])
 
 
 class NextStepCardTests(InProcess, unittest.TestCase):
@@ -11595,13 +12428,14 @@ class PageTests(RoadmapCase):
     def test_every_page(self):
         self.prepare()
         style, rule_ = "u00000001", "r0000001"
-        version = next(d for _, d in (b for row in self.open(f"rm:{DEMO}")[1] for b in row) if d[:4] == "rml:")
+        version = next(d for _, d in (b for row in self.open(f"rmb:{DEMO}")[1] for b in row) if d[:4] == "rml:")
         ref = version.split(":")[2]
         groups = ("claude", "work", "more", "habits", "git", "perm", "sess", "long")
         pages = [
             (f"use:{sid_of(1)}", "demo"), (f"hist:{sid_of(1)}", "\U0001f4dc"), ("sess:0", "Chats"),
             ("new", "New chat"), ("newproj", "New project"), ("projects", "Projects"), (f"p:{DEMO}", "demo"),
-            (f"pp:{DEMO}:0", "demo"), ("lv:tasks", "Tasks"), (f"rm:{DEMO}", "Tasks"), (version, "0.9"),
+            (f"pp:{DEMO}:0", "demo"), ("lv:tasks", "Progress"), (f"rm:{DEMO}", "Tasks"), (f"rmb:{DEMO}", "Versions"),
+            (f"rmg:{DEMO}", "Tasks"), (version, "0.9"),
             (f"rmt:{DEMO}:1", "Feature"), (f"rmv:{DEMO}:1", "which version"), (f"rmk:{DEMO}:1", "Delete task"),
             (f"rmf:{DEMO}:1", "Already done"), (f"rmc:{DEMO}:{ref}", "Close version"),
             ("lv:settings", "Settings"), (f"sg:{DEMO}", "settings"),
@@ -11755,7 +12589,7 @@ class UpdateFrom018Tests(BotCase):
         for name in ("sessions", "checks", "offers", "suggestions", "routes", "moves", "waiting"):
             self.assertLessEqual(set(old[name]), set(state[name]), name)
         self.assertEqual([j["id"] for j in state["jobs"]], ["job1"])
-        self.assertEqual(state["kb"], 2)
+        self.assertEqual(state["kb"], 3)
         self.assertEqual(state["whatsnew"], VERSION)
         for data in OLD_CALLBACKS:
             self.press(data, message_id=42)
@@ -12256,6 +13090,1417 @@ class HangPilotTests(TaskFlowCase):
         self.wait(lambda: "no signal, even after 2 restarts" in self.pilot()["skip"].values(), "given up", timeout=30)
         time.sleep(3)
         self.assertEqual(len(self.claude_calls()), 3)
+
+
+# Speaks the contract of the admin socket. "die" in its folder crashes it, "broken" keeps it from starting.
+FAKE_KB = r"""
+import json, os, socket, sys, threading, time, uuid
+folder = sys.argv[sys.argv.index("--dir") + 1]
+def note(**entry):
+    with open(os.path.join(folder, "fake.log"), "a") as f:
+        f.write(json.dumps(entry) + "\n")
+if os.path.exists(os.path.join(folder, "broken")):
+    sys.exit(3)
+def watch():
+    sys.stdin.read()
+    note(op="eof")
+    os._exit(0)
+threading.Thread(target=watch, daemon=True).start()
+path = os.path.join(folder, "admin.sock")
+if os.path.exists(path):
+    os.unlink(path)
+server = socket.socket(socket.AF_UNIX)
+server.bind(path)
+server.listen(16)
+server.settimeout(0.02)
+boot = uuid.uuid4().hex
+note(op="start", pid=os.getpid(), env=sorted(os.environ), argv=sys.argv[1:], boot=boot)
+while True:
+    if os.path.exists(os.path.join(folder, "die")):
+        os.unlink(os.path.join(folder, "die"))
+        os._exit(1)
+    try:
+        connection = server.accept()[0]
+    except socket.timeout:
+        continue
+    with connection:
+        connection.settimeout(2)
+        data = b""
+        while b"\n" not in data:
+            part = connection.recv(65536)
+            if not part:
+                break
+            data += part
+        request = json.loads(data)
+        if request["op"] != "ping":
+            note(**request)
+        connection.sendall(json.dumps({"ok": True, "boot": boot}).encode() + b"\n")
+"""
+
+
+def knowing(**common):
+    """A state with the setting on."""
+    return old_state(config={"common": {"values": {"knowledge": "on"}, **common}})
+
+
+class KnowledgeTests(SettingsCase):
+    env = {"KB_TICK": "0.05", "KB_FACTOR": "0.05"}
+    service = FAKE_KB    # None: no kb.py beside the bot
+
+    def setUp(self):
+        super().setUp()
+        code = self.tmp / "code"
+        code.mkdir()
+        for name in ("bot.py", "updates.py"):
+            shutil.copy(BOT.parent / name, code / name)
+        if self.service:
+            (code / "kb.py").write_text(self.service)
+        self.bot_file = code / "bot.py"
+        self.folder = self.tmp / "state" / "kb"
+
+    def noted(self, op=None):
+        try:
+            found = [json.loads(x) for x in (self.folder / "fake.log").read_text().splitlines()]
+        except OSError:
+            return []
+        return [x for x in found if op in (None, x["op"])]
+
+    def ready(self, state=None):
+        self.start(state or knowing())
+        self.wait(lambda: self.noted("start"), "service")
+
+    def held(self):
+        """A run that goes on until "release" is there."""
+        self.message("slow")
+        self.wait(self.claude_calls, "claude")
+
+    def finish(self, ends=1):
+        (self.tmp / "release").touch()
+        self.wait(lambda: len(self.noted("end")) >= ends, "end")
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+
+    def allowed(self, call):
+        return json.loads(self.option(call, "--settings") or "{}").get("permissions", {}).get("allow", [])
+
+    def assert_untouched(self, call):
+        self.assertNotIn("--mcp-config", call["args"])
+        self.assertFalse([x for x in call["env"] if x.startswith("KB_")])
+        self.assertNotIn("mcp__know", json.dumps(call["args"]) + call["prompt"])
+
+    def test_off_changes_nothing(self):
+        self.start(old_state())
+        self.assert_untouched(self.run_prompt("plain"))
+        self.assertFalse(self.folder.exists())
+
+    def test_a_run_is_registered_first_and_ended(self):
+        self.ready()
+        self.held()
+        call = self.claude_calls()[-1]
+        [made] = self.noted("register")    # already there while Claude runs
+        self.assertEqual((made["project"], made["role"], made["task"], made["areas"], made["files"]),
+                         ("demo", "work", None, [], []))
+        self.assertEqual(call["kb"], [str(self.folder / "run.sock"), made["key"]])
+        config = json.loads(self.option(call, "--mcp-config"))["mcpServers"]["know"]
+        self.assertEqual(config["args"], ["-I", str(self.tmp / "code" / "kb.py"), "--mcp"])
+        self.assertEqual(config["env"], {"KB_SOCKET": "${KB_SOCKET}", "KB_KEY": "${KB_KEY}"})
+        self.assertEqual((config["command"], config["type"], config["alwaysLoad"]), (sys.executable, "stdio", True))
+        self.assertNotIn(made["key"], " ".join(call["args"]))
+        self.assertNotIn("--strict-mcp-config", call["args"])
+        self.assertIn("mcp__know__*", self.allowed(call))
+        self.assertFalse(self.noted("end"))
+        self.finish()
+        self.assertEqual(self.noted("end")[0]["key"], made["key"])
+        [started] = self.noted("start")
+        self.assertEqual(started["argv"], ["--serve", "--dir", str(self.folder)])
+        self.assertLessEqual(set(started["env"]) - {"LC_CTYPE"}, {"PATH", "LANG", "HOME", "TZ"})
+
+    def test_end_after_an_error_and_a_stop(self):
+        self.ready()
+        self.run_prompt("noresult")
+        self.wait(lambda: len(self.noted("end")) == 1, "end after an error")
+        self.message("slow")
+        self.wait(lambda: len(self.claude_calls()) == 2, "claude")
+        self.message("/stop")
+        self.wait(lambda: len(self.noted("end")) == 2, "end after a stop")
+        self.assertEqual([x["key"] for x in self.noted("register")], [x["key"] for x in self.noted("end")])
+        os.kill(self.noted("start")[0]["pid"], 0)    # the stop did not reach the service
+
+    def test_planning_and_checking_runs(self):
+        for n, phase in enumerate(("plan", "check"), 1):
+            state = knowing()
+            state["sessions"][SID]["task"] = {"id": 7, "phase": phase}
+            if self.proc:
+                self.kill()
+                (self.tmp / "release").unlink()
+                (self.folder / "fake.log").unlink()
+            self.ready(state)
+            call = self.run_prompt("plain")
+            self.wait(lambda: self.noted("end"), "end")
+            found = {(x["role"], x["task"]) for x in self.noted("register")}    # a check may run again
+            self.assertEqual(found, {(phase, 7)})
+            self.assertIn("mcp__know__*", self.allowed(call))
+
+    def test_a_crash_is_survived_and_runs_are_registered_again(self):
+        self.ready()
+        self.held()
+        (self.folder / "die").touch()
+        self.wait(lambda: len(self.noted("start")) == 2, "restart")
+        self.wait(lambda: len(self.noted("register")) == 2, "registered again")
+        first, again = self.noted("register")
+        self.assertEqual(first, again)
+        self.finish()
+        self.said("answer to slow")
+
+    def test_a_run_without_service_is_registered_later(self):
+        self.folder.mkdir()
+        (self.folder / "broken").touch()
+        self.start(knowing())
+        self.held()
+        self.assertIn("--mcp-config", self.claude_calls()[-1]["args"])
+        (self.folder / "broken").unlink()
+        self.wait(lambda: self.noted("register"), "registered later")
+        self.finish()
+
+    def test_switched_on_and_off_while_running(self):
+        self.start(old_state())
+        self.tap(f"sv:{DEMO}:knowledge:on")
+        self.wait(lambda: self.noted("start"), "service")
+        self.assertIn("--mcp-config", self.run_prompt("plain")["args"])
+        self.tap(f"sv:{DEMO}:knowledge:~")
+        self.wait(lambda: self.noted("eof"), "service stopped")
+        self.assert_untouched(self.run_prompt("again"))
+
+    def test_the_service_ends_with_the_bot(self):
+        self.ready()
+        pid = self.noted("start")[0]["pid"]
+        self.kill()
+
+        def gone():
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+            except OSError:
+                return True
+        self.wait(gone, "service gone")
+
+    def test_a_deny_rule_wins(self):
+        self.ready(knowing(rules=[{"id": "a", "action": "deny", "pattern": "mcp__know__save", "hours": None}]))
+        call = self.run_prompt("plain")
+        permissions = json.loads(self.option(call, "--settings"))["permissions"]
+        self.assertIn("mcp__know__save", permissions["deny"])
+        self.assertEqual([x for x in permissions["allow"] if x.startswith("mcp__")], ["mcp__know__*"])
+
+    def test_setting_page(self):
+        self.start(old_state())
+        self.tap("so:-:knowledge")
+        self.assertIn("Nothing is deleted.", self.last("Now: off")["text"])
+        self.tap("sv:-:knowledge:on")
+        self.said("✅ Saved: Knowledge: on")
+
+
+class KnowledgeMissingTests(SettingsCase):
+    bot_file = BOT
+
+    def test_without_kb_py(self):
+        code = self.tmp / "code"
+        code.mkdir()
+        for name in ("bot.py", "updates.py"):
+            shutil.copy(BOT.parent / name, code / name)
+        self.bot_file = code / "bot.py"
+        self.start(knowing())
+        self.tap("so:-:knowledge")
+        self.said("Not installed yet, needs the system update.")
+        self.tap("sg:-:habits")
+        self.wait(lambda: "Knowledge: not installed yet" in str(self.tg.calls), "button")
+        call = self.run_prompt("plain")
+        self.assertNotIn("--mcp-config", call["args"])
+        self.assertFalse((self.tmp / "state" / "kb").exists())
+
+
+class KnowledgeUnitTests(InProcess, unittest.TestCase):
+    def test_roles(self):
+        role = self.bot.kb_role
+        self.assertEqual(role(None, False), "work")
+        self.assertEqual(role({"phase": "work"}, True), "autopilot")
+        self.assertEqual(role({"phase": "plan"}, False), "plan")
+        self.assertEqual(role({"phase": "check"}, False, True), "check")
+        self.assertIsNone(role(None, False, True))    # the run of a commit tap
+        self.assertIsNone(role({"phase": "work"}, False, True))
+
+    def test_a_change_of_task_registers_the_same_key(self):
+        b, asked = self.bot, []
+        b.kb_call = lambda op, **fields: asked.append((op, fields)) or {"ok": True}
+        b.state["sessions"]["s"] = {"project": "demo", "task": {"id": 1, "phase": "plan"}}
+        b.kb_begin("k", "s", "demo", False)
+        b.kb_renew("s")    # nothing changed
+        b.state["sessions"]["s"]["task"] = {"id": 2, "phase": "work"}
+        b.kb_renew("s")
+        b.kb_end("k")
+        b.kb_end("k")
+        self.assertEqual([(op, x.get("task"), x.get("role")) for op, x in asked],
+                         [("register", 1, "plan"), ("register", 2, "work"), ("end", None, None)])
+
+    def test_a_call_never_raises(self):
+        lost = self.bot.kb_call("ping")
+        self.assertEqual((lost["ok"], lost["retry"]), (False, True))
+        self.assertFalse(self.bot.kb_call("event", body="x" * 70000)["retry"])
+        self.assertFalse(self.bot.kb_call("event", body=object())["ok"])
+
+    def test_small_model_calls_get_no_tools(self):
+        self.bot.state["config"]["common"]["values"]["knowledge"] = "on"
+        with mock.patch.object(self.bot.subprocess, "Popen", side_effect=OSError) as popen:
+            with self.assertRaises(OSError):
+                self.bot.call_model("haiku", "{}", 1)
+        self.assertNotIn("--mcp-config", popen.call_args.args[0])
+
+
+def switch_on(state):
+    """The setting "Knowledge" for all projects."""
+    state.setdefault("config", {}).setdefault("common", {}).setdefault("values", {})["knowledge"] = "on"
+    return state
+
+
+class WithFakeKb:
+    """A bot with "Knowledge" on whose own service only waits for the end of its stdin: FakeKb answers
+    on the socket. knows = False leaves the setting off."""
+    knows = True
+
+    def setUp(self):
+        super().setUp()
+        code = self.tmp / "code"
+        code.mkdir()
+        for name in ("bot.py", "updates.py"):
+            shutil.copy(BOT.parent / name, code / name)
+        (code / "kb.py").write_text("import sys\nsys.stdin.read()\n")
+        self.bot_file = code / "bot.py"
+
+    def start(self, state=None):
+        super().start(switch_on(state) if state is not None and self.knows else state)
+
+
+class KnowingInProcess(InProcess):
+    def setUp(self):
+        super().setUp()
+        switch_on(self.bot.state)
+
+
+class RoadmapLabelTests(InProcess, unittest.TestCase):
+    """Terms and areas of a task, set through the tool."""
+
+    def setUp(self):
+        super().setUp()
+        tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.tmp, self.project = tmp, tmp / "demo"
+        (self.project / ".git").mkdir(parents=True)
+        self.approvals = tmp / "state" / "roadmap.json"
+        self.file = self.project / ".claude" / "ROADMAP.json"
+
+    def tool(self, *args, code=0, stdin=""):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.tmp), "ROADMAP_DIR": str(self.project),
+               "ROADMAP_APPROVALS": str(self.approvals)}
+        done = subprocess.run([sys.executable, "-I", "-c", RUN_CODE, str(CODE), str(BOT), "--roadmap",
+                               *map(str, args)], input=stdin, capture_output=True, text=True, timeout=30, env=env)
+        self.assertEqual(done.returncode, code, (args, done.stdout, done.stderr))
+        self.assertNotIn("Traceback", done.stderr)
+        return done.stdout + done.stderr
+
+    def task(self):
+        return json.loads(self.file.read_text())["tasks"][0]
+
+    def add(self, code=0, **labels):
+        return self.tool("add", stdin=json.dumps({"title": "Add a thing", "version": "0.9", **labels}), code=code)
+
+    def plan(self, code=0, **labels):
+        plan = {"goal": "It works", "acceptance": ["shown"], "steps": ["write it"], **labels}
+        return self.tool("plan", 1, stdin=json.dumps(plan), code=code)
+
+    def test_add_plan_set_and_show(self):
+        self.add(terms=["queue", "Queue", "retry", "backend"], areas=["backend/queue"])
+        self.assertEqual(self.task()["terms"], ["queue", "retry", "backend"])
+        self.assertEqual(self.task()["areas"], ["backend/queue"])
+        self.plan(terms=["one", "two", "three"])
+        self.assertEqual(self.task()["terms"], ["one", "two", "three"])
+        self.assertEqual(self.task()["areas"], ["backend/queue"])
+        digest = self.bot.roadmap_digest(self.task())
+        self.bot.roadmap_approve(self.project, self.approvals, 1, digest)
+        history = self.task()["history"]
+        self.tool("set", 1, "terms= red, green ,blue,", "areas=ui,api/v1")
+        self.assertEqual((self.task()["terms"], self.task()["areas"]), (["red", "green", "blue"], ["ui", "api/v1"]))
+        self.assertEqual((self.task()["history"], self.task()["status"]), (history, "planned"))
+        shown = self.tool("show", 1)
+        self.assertIn('"approved": true', shown)
+        self.assertIn('"api/v1"', shown)
+        self.tool("set", 1, "terms=")
+        self.assertEqual(self.task()["terms"], [])
+
+    def test_wrong_ones_are_refused(self):
+        self.add()
+        before = self.file.read_text()
+        for terms in (["a1", "b2"], [f"w{n}" for n in range(9)], ["\u043e\u0447\u0435\u0440\u0435\u0434\u044c", "bb", "cc"]):
+            self.assertIn("terms: 3 to 8 short English words", self.plan(code=1, terms=terms))
+        for areas in (["Back End"], ["a/b/c/d"], ["aa", "bb", "cc", "dd", "ee"]):
+            self.assertIn("areas: at most 4 paths", self.plan(code=1, areas=areas))
+        self.add(code=2, terms="queue")
+        self.tool("set", 1, "areas=Bad One", code=1)
+        self.assertEqual(self.file.read_text(), before)
+
+    def test_terms_while_in_progress_and_a_broken_field(self):
+        self.add()
+        data = json.loads(self.file.read_text())
+        data["tasks"][0]["status"] = "in_progress"
+        data["tasks"][0]["terms"] = {"broken": 1}
+        self.file.write_text(json.dumps(data))
+        self.assertIn("Add a thing", self.tool("list"))
+        self.assertEqual(self.bot.task_labels(self.task()), ([], []))
+        self.tool("set", 1, "title=Other", code=1)
+        self.tool("set", 1, "title=Other", "terms=aa,bb,cc", code=1)
+        self.tool("set", 1, "terms=aa,bb,cc")
+        self.assertEqual(self.task()["terms"], ["aa", "bb", "cc"])
+
+
+class AuditChangeTests(InProcess, unittest.TestCase):
+    """Comparing a task with what was seen of it."""
+
+    def task(self, status="idea", history=(), created=100, **extra):
+        plan = {"goal": "g", "steps": ["a", "b"], "acceptance": ["c"], "out_of_scope": [], "assumptions": [],
+                "open_questions": []}
+        return {"id": 3, "title": "T", "text": "", "status": status, "created": created,
+                "updated": max([created] + [a for a, _ in history]), "plan": plan,
+                "history": [{"at": a, "what": w} for a, w in history], **extra}
+
+    def step(self, before, after, approved=False, since=50):
+        mark = before and self.bot.audit_changes(before, None, False, since)[1]
+        found, _ = self.bot.audit_changes(after, mark, approved, since)
+        return [title for _, op, title in found if op == "event"], [op for _, op, _ in found].count("resolve")
+
+    def test_every_row(self):
+        self.assertEqual(self.step(None, self.task()), (["Task #3 was added."], 0))
+        self.assertEqual(self.step(None, self.task("in_progress", [(100, "direct order")], origin="direct")),
+                         (["Task #3 was added as a direct order and started."], 0))
+        for old, new, said, resolved in (
+                ("idea", "planned", "was planned: 2 steps, 1 acceptance point.", 0),
+                ("planning", "planned", "was planned: 2 steps, 1 acceptance point.", 0),
+                ("planned", "in_progress", "was started.", 0), ("in_progress", "planned", "was paused.", 0),
+                ("in_progress", "done", "is done.", 1),
+                ("planned", "done", "was closed without a check: done outside the bot.", 1),
+                ("idea", "dropped", "was dropped.", 1), ("done", "planned", "was reopened.", 0),
+                ("dropped", "idea", "was reopened.", 0)):
+            titles, found = self.step(self.task(old), self.task(new, [(200, f"{old} -> {new}")]))
+            self.assertEqual((titles, found), ([f"Task #3 {said}"], resolved), (old, new))
+        self.assertEqual(self.step(self.task("in_progress"), self.task("in_progress", [(200, "reported wrong")]))[0],
+                         ["The user reported task #3 as wrong. It is in progress again."])
+        for what in ("done -> in_progress", "moved 0.9 -> 1.0", "edited", "idea -> planning"):
+            self.assertEqual(self.step(self.task(), self.task(history=[(200, what)])), ([], 0), what)
+
+    def test_changed_plan_and_approval(self):
+        old = self.task("planned")
+        new = self.task("planned")
+        new["plan"]["steps"] = ["a"]
+        self.assertEqual(self.step(old, new)[0], ["The plan of task #3 was changed: 1 step, 1 acceptance point."])
+        self.assertEqual(self.step(old, old, approved=True)[0], ["The user approved the plan of task #3."])
+        started = self.task("in_progress", [(200, "planned -> in_progress")])
+        self.assertEqual(self.step(old, started, approved=True)[0],
+                         ["The user approved the plan of task #3.", "Task #3 was started."])
+        mark = self.bot.audit_changes(old, None, True, 50)[1]
+        self.assertEqual(self.bot.audit_changes(old, mark, True, 50), ([], mark))
+
+    def test_the_same_second_twice(self):
+        first = self.task("in_progress", [(200, "planned -> in_progress")])
+        then = self.task("planned", [(200, "planned -> in_progress"), (200, "in_progress -> planned")])
+        self.assertEqual(self.step(first, then)[0], ["Task #3 was paused."])
+
+    def test_a_history_cut_to_its_limit(self):
+        history = [(100 + n, "edited") for n in range(20)]
+        new = history[1:] + [(300, "planned -> in_progress")]
+        self.assertEqual(self.step(self.task("planned", history), self.task("in_progress", new))[0],
+                         ["Task #3 was started."])
+
+    def test_before_the_beginning_and_a_damaged_mark(self):
+        task = self.task("done", [(100, "in_progress -> done")])
+        self.assertEqual(self.step(None, task, approved=True, since=500), ([], 0))
+        for mark in ("", "a|b|c|x|y", 5, "done"):
+            self.assertEqual(self.bot.audit_changes(task, mark, False, 500)[0], [])
+
+
+class AuditQueueTests(KnowingInProcess, unittest.TestCase):
+    """The events that wait for the service."""
+
+    def setUp(self):
+        super().setUp()
+        (self.bot.PROJECTS / "demo").mkdir(parents=True, exist_ok=True)
+
+    def service(self, mode="ok"):
+        found = FakeKb(self.bot.KB_ADMIN, mode)
+        self.addCleanup(found.close)
+        return found
+
+    def queue(self):
+        return self.bot.state["audit_queue"]
+
+    def test_switched_off_nothing_is_noted_and_what_was_seen_is_forgotten(self):
+        self.bot.audit_put("demo", "One.")
+        self.bot.state["audit_seen"]["demo"] = {"tasks": {}}
+        self.bot.state["kb_since"]["demo"] = 1
+        self.bot.set_value(None, "knowledge", "off")
+        self.assertEqual((self.bot.state["kb_since"], self.bot.state["audit_seen"]), ({}, {}))
+        self.bot.audit_put("demo", "Two.")
+        self.assertEqual([x["title"] for x in self.queue()], ["One."])
+        before = int(time.time())
+        self.bot.set_value(None, "knowledge", "on")
+        self.assertGreaterEqual(self.bot.audit_since("demo"), before)
+
+    def test_waits_while_down_keeps_order_arrives_once(self):
+        first = self.service()
+        self.bot.audit_put("demo", "One.", task=1)
+        first.close()
+        self.bot.audit_put("demo", "Two.")
+        self.bot.audit_send()
+        self.assertEqual(len(self.queue()), 2)
+        again = self.service()
+        self.bot.audit_send()
+        self.bot.audit_send()
+        self.assertEqual((again.titles(), len(again.calls), self.queue()), (["One.", "Two."], 2, []))
+        self.assertNotIn("task", again.calls[1])
+
+    def test_only_the_newest_are_kept(self):
+        self.service()
+        for n in range(201):
+            self.bot.audit_put("demo", f"Event {n}.")
+        self.assertEqual((len(self.queue()), self.queue()[0]["title"]), (200, "Event 1."))
+
+    def test_refused_is_dropped_and_a_refused_body_is_left_out(self):
+        fake = self.service("refuse")
+        self.bot.audit_put("demo", "One.")
+        self.bot.audit_send()
+        self.assertEqual((self.queue(), len(fake.calls)), ([], 1))
+        fake.mode, fake.refuse_body = "ok", "secret"
+        self.bot.audit_put("demo", "Two.", body="a secret")
+        self.bot.audit_send()
+        self.assertEqual((fake.titles(), fake.audit[0]["body"], self.queue()), (["Two."], "", []))
+
+    def test_busy_and_garbage_stay_and_a_hang_ends(self):
+        fake = self.service("busy")
+        self.bot.audit_put("demo", "One.")
+        for mode in ("busy", "garbage", "hang"):
+            fake.mode = mode
+            start = time.monotonic()
+            self.bot.audit_send()
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertEqual(len(self.queue()), 1, mode)
+
+    def test_the_commit_that_ends_a_task(self):
+        fake = self.service()
+        demo = self.bot.PROJECTS / "demo"
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(demo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+
+        def commit(name):
+            (demo / name).write_text("x\n")
+            git("add", name)
+            git("commit", "-qm", name)
+            return git("rev-parse", "--short", "HEAD")
+
+        self.bot.audit_commit({"project": "demo", "id": 1}, "without Git")
+        git("init", "-q")
+        head = commit("a")
+        full = git("rev-parse", "HEAD")
+        task = {"project": "demo", "id": 1, "base": {"head": full}}
+        self.bot.audit_commit(task, "without commit and push")
+        one = commit("b")
+        self.bot.audit_commit(task, "pushed " + one)
+        two = commit("c")
+        self.bot.audit_commit(task, "committed")
+        self.bot.audit_commit({"project": "demo", "loose": True, "head": full}, "pushed")
+        self.bot.audit_send()
+        self.assertNotEqual(head, one)
+        self.assertEqual(fake.titles(), [
+            "Task #1 was finished without a commit.", f"Task #1: commit `{one}`, 1 file, pushed.",
+            f"Task #1: 2 commits up to `{two}`, 2 files, not pushed.",
+            f"2 commits up to `{two}` without a task, 2 files, pushed."])
+
+
+    def test_a_sent_resolve_is_saved_before_the_next_event(self):
+        self.service()
+        self.bot.audit_put("demo", "Closed with task #1.", task=1, op="resolve")
+        self.bot.audit_put("demo", "Two.")
+        real, saved = self.bot.kb_call, []
+
+        def call(**entry):
+            if entry["op"] == "event":
+                saved.extend(json.loads(self.bot.STATE_FILE.read_text())["audit_queue"])
+            return real(**entry)
+        with mock.patch.object(self.bot, "kb_call", call):
+            self.bot.audit_send()
+        self.assertEqual([x["title"] for x in saved], ["Two."])
+
+    def test_the_commit_survives_a_crash_and_comes_once(self):
+        demo = self.bot.PROJECTS / "demo"
+        for args in (["init", "-q"], ["commit", "-qm", "a", "--allow-empty"]):
+            subprocess.run(["git", "-C", str(demo), "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                           capture_output=True)
+        task = {"id": 1, "status": "in_progress", "version": "1"}
+        check = {"project": "demo", "id": 1, "result": "", "why": "pushed", "sid": "none", "phase": "commit"}
+
+        def done(*args):
+            task["status"] = "done"
+        with mock.patch.multiple(self.bot, task_of=lambda c: task, roadmap_done=done, set_phase=mock.DEFAULT,
+                                 roadmap_load=lambda path: {"tasks": [], "versions": []}, show_check=mock.DEFAULT,
+                                 close_session=lambda sid: False, look_again=mock.DEFAULT):
+            with mock.patch.object(self.bot, "audit_commit", side_effect=KeyboardInterrupt), \
+                    self.assertRaises(KeyboardInterrupt):
+                self.bot.finish_check("c", check, "pushed")
+            self.assertTrue(check["commit_due"])
+            self.bot.finish_check("c", check, "")
+            self.bot.finish_check("c", check, "")
+        self.assertEqual([x["title"].split("`")[::2] for x in self.queue()],
+                         [["Task #1: commit ", ", pushed."]])
+
+    def test_the_scan_changes_the_state_only_under_the_lock(self):
+        self.service()
+        demo = self.bot.PROJECTS / "demo"
+        (demo / ".git").mkdir(exist_ok=True)
+        self.bot.roadmap_add(demo, "Add a thing", "", "0.9")
+        free = []
+
+        class Watched(dict):
+            def __setitem__(inner, name, value):
+                free.append(self.bot.lock._is_owned())
+                super().__setitem__(name, value)
+        real = self.bot.audit_mirror
+        seen = {}
+
+        def mirror(task):
+            found = self.bot.state["audit_seen"]["demo"]
+            found["sent"] = Watched(found["sent"])
+            seen.update(found=found)
+            return real(task)
+        with mock.patch.object(self.bot, "audit_mirror", mirror):
+            self.bot.audit_scan()
+        self.assertEqual((free, list(seen["found"]["sent"])), ([True], ["1"]))
+
+
+class AuditFlowTests(WithFakeKb, TaskFlowCase):
+    """What happens to a task reaches the service, without a word of the user."""
+    env = {"TASK_EVERY": "0.2", "PUSH_POLL": "0.4", "AUDIT_EVERY": "0.1"}
+    approved, typed_task = None, None    # set below, from VerifyTests
+
+    def setUp(self):
+        super().setUp()
+        self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        self.addCleanup(self.kb.close)
+
+    def noted(self, part, count=1):
+        return self.wait(lambda: sum(part in t for t in self.kb.titles()) >= count, f"event {part!r}", timeout=20)
+
+    def assert_no_text(self, *words):
+        # "block" is the search for what is known: it names words of the task on purpose.
+        found = json.dumps([c for c in self.kb.calls if c["op"] != "block"])
+        for word in words:
+            self.assertNotIn(word, found)
+
+    def test_from_the_plan_to_done(self):
+        self.approved("bad")
+        self.noted("was started")
+        self.message("taskdone:1")
+        self.noted("point 1 failed check 1")
+        self.phase("stuck")
+        (self.tmp / "verdicts.txt").write_text("ok\n")    # for the next check
+        self.message("taskdone:1")
+        self.noted("Task #1 is done.")
+        titles = self.kb.titles()
+        order = ["Task #1 was added.", "Task #1 was planned", "The user approved the plan of task #1.",
+                 "Task #1 was started.", "Task #1 was reported done.", "Check 1 of task #1: 0 of 1 points passed",
+                 "Task #1: point 1 failed check 1.", "passed check 2.", "Task #1 is done."]
+        places = [next(i for i, t in enumerate(titles) if part in t) for part in order]
+        self.assertEqual(places, sorted(places), titles)
+        finding = next(e for e in self.kb.audit if e["kind"] == "finding")
+        self.assertEqual((finding["body"], finding["author"], finding["open"]), ("because bad", "checker", False))
+        self.wait(lambda: self.kb.tasks.get(("demo", 1), {}).get("status") == "done", "mirror")
+        self.assert_no_text("roadmapplan", "verdict:", "works")
+
+    def test_direct_order_and_a_task_added_by_the_tool(self):
+        self.begin()
+        self.tasknow(title="Make it purple")
+        self.noted("Task #1 was added as a direct order and started.")
+        self.noted("Task #1 was reported done.")
+        self.noted("Task #1 is done.")
+        subprocess.run([sys.executable, "-I", str(BOT), "--roadmap", "add"], check=True, capture_output=True,
+                       input=json.dumps({"title": "Paint it purple", "terms": ["paint", "colour", "ui"]}), text=True,
+                       timeout=30, env={"PATH": os.environ["PATH"], "ROADMAP_DIR": str(self.demo)})
+        self.noted("Task #2 was added.")
+        self.wait(lambda: self.kb.tasks.get(("demo", 2), {}).get("label") == "paint colour ui", "mirror")
+        self.assert_no_text("purple", "is blue")
+
+    def test_commit_with_hash_and_pushed(self):
+        self.repo(remote=True)
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "work")
+        self.git("push", "-q")
+        head = self.git("rev-parse", "--short", "HEAD").strip()
+        self.noted(f"Task #1: commit `{head}`, 1 file, pushed.")
+
+
+AuditFlowTests.approved, AuditFlowTests.typed_task = VerifyTests.approved, VerifyTests.typed_task
+AuditFlowTests.task_status, AuditFlowTests.plan_buttons = VerifyTests.task_status, VerifyTests.plan_buttons
+
+
+class AuditPilotTests(WithFakeKb, TaskFlowCase):
+    env = {**PilotCase.env, "AUDIT_EVERY": "0.1"}
+    prepare, turn_on = PilotCase.prepare, PilotCase.turn_on
+
+    def test_start_and_end_of_the_autopilot_are_noted(self):
+        kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        self.addCleanup(kb.close)
+        self.prepare("First writefile:a.txt taskdone:1 verdict:1:ok")
+        self.turn_on()
+        for title in ("The autopilot started task #1.", "The autopilot finished task #1."):
+            self.wait(lambda: title in kb.titles(), title, timeout=30)
+
+
+class ReplacedWishTests(KnowingInProcess, unittest.TestCase):
+    """The points for the user about replaced wishes."""
+
+    def check_entry(self):
+        return {"project": "demo", "uid": "u", "id": 1, "points": [{"n": 1, "ok": True, "why": "", "text": "a"}]}
+
+    def test_points_once_accepted_pairs_left_out_and_a_service_that_is_down(self):
+        c = self.check_entry()
+        answer = {"ok": True, "replaced": [{"id": 1, "title": "Blue", "by": 5}, {"id": "x"}, None]}
+        with mock.patch.object(self.bot, "kb_on", return_value=True), \
+                mock.patch.object(self.bot, "kb_call", return_value=answer):
+            self.bot.add_replaced(c)
+            self.bot.add_replaced(c)
+            self.assertEqual([(p["n"], p["ok"]) for p in c["points"]], [(1, True), (2, None)])
+            self.bot.state["kb_asked"]["u:1:K1>K5"] = 1
+            self.bot.add_replaced(c)
+            self.assertEqual((len(c["points"]), c["total"]), (1, 1))
+        with mock.patch.object(self.bot, "kb_on", return_value=True), \
+                mock.patch.object(self.bot, "kb_call", return_value={"ok": False, "error": "gone", "retry": True}), \
+                mock.patch.object(self.bot, "log") as logged:
+            self.bot.add_replaced(c)
+        self.assertEqual(len(c["points"]), 1)
+        self.assertIn("gone", logged.call_args[0])
+
+
+class KnowledgePureTests(KnowingInProcess, unittest.TestCase):
+    """Search words of a task, the block of records and what history hides."""
+
+    def records(self, count, **extra):
+        return [{"id": n, "kind": "decision", "area": "backend/queue", "title": f"Title {n} " + "t" * 80,
+                 "short": "s" * 200, **extra} for n in range(1, count + 1)]
+
+    def test_all_areas_over_several_answers(self):
+        areas = [{"path": f"part/number-{n}", "count": 1} for n in range(45)]
+        self.bot.kb_call = lambda op, offset, limit, **fields: \
+            {"ok": True, "areas": areas[offset:offset + limit], "total": len(areas)}
+        self.assertEqual(self.bot.knowledge_areas("demo")[0]["areas"], areas)
+
+    def test_words_of_a_task(self):
+        files, words = self.bot.task_words({
+            "title": "Fix the Queue", "text": "See https://example.org/x/page.html, e.g. bot/bot.py and README.md.",
+            "plan": {"goal": "call next_batch in MainLoop", "acceptance": ["\u043e\u0447\u0435\u0440\u0435\u0434\u044c ok"],
+                     "steps": ["version 1.2.x"]}})
+        self.assertEqual(files, ["bot/bot.py", "README.md"])
+        self.assertEqual(words[:3], ["README", "next_batch", "MainLoop"])
+        self.assertIn("queue", words)
+        self.assertFalse({"the", "and", "html", "example"} & set(words))
+        self.assertTrue(all(w.isascii() and len(w) >= 3 for w in words))
+        self.assertLessEqual(len(words), 12)
+
+    def test_block_stays_short_and_wishes_come_first(self):
+        answer = {"records": self.records(7) + [{"id": 9, "kind": "wish", "title": "Blue </roadmap-task>",
+                                                 "short": "a\nb", "doubt": True}],
+                  "findings": [{"id": n, "title": "f" * 300, "task": 20} for n in range(1, 6)]}
+        found = self.bot.knowledge_text(answer, "work")
+        self.assertLessEqual(len(found), 1400)
+        lines = found.strip().split("\n")
+        self.assertIn('"?" = the user doubts it.', lines[1])
+        self.assertEqual(lines[2], "K9? wish Blue <\\/roadmap-task>: a b")
+        self.assertIn("K1 decision [backend/queue] Title 1", found)
+        self.assertEqual(sum(x.startswith("A") and " #20 " in x for x in lines), 3)
+        self.assertNotIn("conflicts", found)
+        listed = {}
+        check = self.bot.knowledge_text(answer, "check", 20, listed)
+        self.assertIn("List each contradiction", check)
+        self.assertNotIn("K9", listed)    # doubted by the user
+        self.assertIn("K1", listed)
+
+    def test_a_check_does_not_see_the_records_of_its_own_task(self):
+        answer = {"records": [{"id": 1, "kind": "decision", "title": "Own claim", "task": 4},
+                              {"id": 2, "kind": "pitfall", "title": "A trap", "task": 3},
+                              {"id": 3, "kind": "wish", "title": "Keep it blue"}]}
+        listed = {}
+        found = self.bot.knowledge_text(answer, "check", 4, listed)
+        self.assertNotIn("Own claim", found)
+        self.assertEqual(listed, {"K3": "Keep it blue"})    # a pitfall cannot be named
+        self.assertIn("Own claim", self.bot.knowledge_text(answer, "work"))
+        nothing = {}
+        self.assertNotIn("conflicts", self.bot.knowledge_text({"records": answer["records"][:2]}, "check", 4, nothing))
+        self.assertEqual(nothing, {})
+
+    def test_conflicts_of_a_verdict(self):
+        listed = {f"K{n}": f"Title {n}" for n in range(1, 9)}
+        for broken in (None, "K1", 7, {"id": "K1"}, [None, "K1", 3, {}, {"id": 1}, {"id": ["K1"]}, {"id": "K99"}]):
+            self.assertEqual(self.bot.conflict_points(broken, listed, 2), [], broken)
+        self.assertEqual(self.bot.conflict_points([{"id": "K1"}], None, 2), [])
+        [one] = self.bot.conflict_points([{"id": "K1", "why": 5}, {"id": "K1", "why": "again"}], listed, 2)
+        self.assertEqual((one["n"], one["ok"], one["why"], one["text"]), (3, False, "", "Contradicts K1: Title 1"))
+        self.assertEqual([p["n"] for p in self.bot.conflict_points([{"id": k} for k in listed], listed, 1)],
+                         [2, 3, 4, 5, 6])
+
+    def test_nothing_and_nonsense(self):
+        for answer in ({}, {"records": [], "findings": []}, {"records": "x", "findings": 7},
+                       {"records": [None, {"id": "1"}, {"id": True}]}):
+            self.assertEqual(self.bot.knowledge_text(answer, "work"), "")
+        found = self.bot.knowledge_text({"records": [{"id": 1, "kind": [1], "title": "half \ud800", "short": {}}]},
+                                        "work")
+        found.encode("utf-8")
+        self.assertIn("K1 half ?", found)
+
+    def test_rules_are_short_and_not_for_a_checker(self):
+        with mock.patch.object(self.bot, "kb_on", return_value=True):
+            self.assertLessEqual(len(self.bot.KNOWLEDGE_RULES.split()), 75)
+            self.assertIn("<knowledge-rules>", self.bot.knowledge_block("demo", None))
+            self.assertEqual(self.bot.knowledge_block("demo", {"id": 1, "phase": "check"}), "")
+        self.bot.state["config"]["common"]["values"]["knowledge"] = "off"
+        self.assertEqual(self.bot.knowledge_block("demo", None), "")
+
+    def test_history_hides_both_blocks(self):
+        rules = "\n\n<knowledge-rules>\nr\n</knowledge-rules>"
+        known = self.bot.knowledge_text({"records": self.records(1)}, "work")
+        task = "\n\n<roadmap-rules>\na\n</roadmap-rules>\n\n<roadmap-task>\nb"
+        term = "\n\n<termbot-rules>\nt\n</termbot-rules>"
+        task += "\n</roadmap-task>"
+        for blocks in (rules, known, task + known, task + rules, task + known + rules,
+                       task + known + rules + term, task + known + term, known + term, rules + term):
+            self.assertEqual(self.bot.visible("hello" + blocks), "hello", blocks)
+
+
+class KnowledgeRunTests(WithFakeKb, RoadmapCase):
+    """What a message to Claude carries of the knowledge base."""
+    bound, tool, prompt = NoteTests.bound, NoteTests.tool, NoteTests.prompt
+    record = {"id": 7, "kind": "wish", "title": "Keep it blue", "short": "always"}
+
+    def service(self, mode="ok", **extra):
+        self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock", mode)
+        self.kb.block_answer = {"records": [dict(self.record)], "findings": []}
+        self.addCleanup(self.kb.close)
+        return self.kb
+
+    def test_once_then_again_after_compaction_and_a_new_phase(self):
+        self.service()
+        self.bound()
+        first = self.prompt("one")
+        self.assertRegex(first, "</roadmap-task>\n\n<task-knowledge>\n.*\nK7 wish Keep it blue: always\n")
+        self.assertIn("<knowledge-rules>", first)
+        self.assertEqual(self.prompt("two"), "two")
+        for n, word in enumerate(("autocompact", "earlycompact")):
+            self.prompt(f"{word} {n}")
+            self.assertIn("</task-knowledge>", self.prompt(f"after {n}"))
+        asked = self.kb.of("block")[0]
+        self.assertEqual((asked["task"], asked["terms"], asked["words"]), (1, [], ["feature"]))
+        state = self.state()
+        self.assertEqual(state["sessions"][SID]["knew"], "1:work")
+        self.message("/history")
+        self.said("(last")
+        shown = [t for t in self.tg.texts() if "(last" in t][0]
+        self.assertNotIn("knowledge", shown)
+        self.assertNotIn("Keep it blue", shown)
+        self.assertEqual(self.prompt("/x"), "/x")
+
+    def test_a_run_tells_areas_and_files_of_its_task(self):
+        self.service()
+        self.bound("plan")
+        data = self.data_()
+        data["tasks"][0].update(status="planning", areas=["backend/queue"], text="See bot/bot.py.")
+        self.file.write_text(json.dumps(data))
+        self.prompt("one")
+        made = next(r for r in self.kb.runs if r["op"] == "register")
+        self.assertEqual((made["task"], made["areas"], made["files"]), (1, ["backend/queue"], ["bot/bot.py"]))
+
+    def test_new_phase_and_terms(self):
+        self.service()
+        self.bound("plan")
+        data = self.data_()
+        data["tasks"][0].update(status="planning", terms=["queue", "batch", "order"])
+        self.file.write_text(json.dumps(data))
+        self.assertIn("</task-knowledge>", self.prompt("one"))
+        asked = self.kb.of("block")[0]
+        self.assertEqual((asked["terms"], asked["words"]), (["queue", "batch", "order"], []))
+        self.assertEqual(self.state()["sessions"][SID]["knew"], "1:plan")
+
+    def test_start_answers_with_knowledge_and_note_asks_for_terms(self):
+        self.service()
+        self.bound()
+        sessions = self.state()["sessions"]
+        data = self.data_()
+        task = data["tasks"][0]
+
+        def note(**env):
+            done = subprocess.run([sys.executable, "-I", str(BOT), "--roadmap", "note", "1"], input="x",
+                                  capture_output=True, text=True, timeout=30,
+                                  env={"PATH": os.environ["PATH"], "ROADMAP_DIR": str(self.demo), **env})
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return done.stdout
+        ask = "set 1 terms=word,word,word (3-8 English search words)"
+        self.assertIn(ask, note(ROADMAP_TERMS="ask"))
+        self.assertNotIn(ask, note())
+        task["terms"] = ["one", "two", "three"]
+        self.file.write_text(json.dumps(data))
+        self.assertNotIn(ask, note(ROADMAP_TERMS="ask"))
+        self.assertIn(SID, sessions)
+
+    def test_switched_off_changes_nothing(self):
+        self.knows = False
+        self.bound()
+        found = self.prompt("one")
+        self.assertNotIn("knowledge", found)
+        self.assertNotIn("knew", self.state()["sessions"][SID])
+
+    def test_a_service_that_is_down_and_comes_later(self):
+        socket_file = self.tmp / "state" / "kb" / "admin.sock"
+        self.bound()
+        socket_file.parent.mkdir(parents=True, exist_ok=True)
+        socket_file.write_text("")    # switched on, nobody answers
+        first = self.prompt("one")
+        self.assertIn("<knowledge-rules>", first)
+        self.assertNotIn("</task-knowledge>", first)
+        socket_file.unlink()
+        self.service()
+        self.assertIn("</task-knowledge>", self.prompt("two"))
+
+    def test_hang_and_nonsense_do_not_hold_a_message(self):
+        self.service("hang")
+        self.bound()
+        for mode, word in (("hang", "one"), ("garbage", "two")):
+            self.kb.mode = mode
+            found = self.prompt(word)
+            self.assertTrue(found.startswith(word), found)
+            self.assertNotIn("</task-knowledge>", found)
+        self.assertNotIn("Traceback", (self.tmp / "bot.log").read_text())
+
+
+class BoundByToolTests(WithFakeKb, TaskFlowCase):
+    """A task that is bound while Claude runs brings what is known with the answer of the tool."""
+    record = KnowledgeRunTests.record
+    ASK = "set 1 terms=word,word,word (3-8 English search words)"
+
+    def service(self, mode="ok"):
+        self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock", mode)
+        self.kb.block_answer = {"records": [dict(self.record)], "findings": []}
+        self.addCleanup(self.kb.close)
+
+    def order(self, **extra):
+        (self.tmp / "tasknow.json").write_text(json.dumps(
+            {"title": "Make it purple", "acceptance": ["is blue"], "now": True, **extra}))
+        self.message("tasknow taskdone:1")
+        return json.dumps(self.wait(lambda: [x for x in self.calls_of_tool() if x[0] != "done"], "tool"))
+
+    def test_direct_order(self):
+        self.service()
+        self.begin()
+        answer = self.order()
+        self.assertIn("recorded as #1", answer)
+        self.assertIn(self.ASK, answer)
+        self.assertIn("K7 wish Keep it blue: always", answer)
+        self.wait(lambda: self.state()["sessions"][SID].get("knew") == "1:work", "knew")
+        self.assertNotIn("</task-knowledge>", self.run_prompt("more")["prompt"])
+
+    def test_terms_are_not_asked_twice_and_a_hanging_service_does_not_fail(self):
+        self.service("hang")
+        self.begin()
+        answer = self.order(terms=["paint", "colour", "purple"])
+        self.assertIn("recorded as #1", answer)
+        self.assertNotIn("search words", answer)
+        self.assertNotIn("task-knowledge", answer)
+        self.assertNotIn("knew", self.state()["sessions"][SID])
+
+    def test_off(self):
+        self.knows = False
+        self.begin()
+        answer = self.order()
+        self.assertNotIn("search words", answer)
+        self.assertNotIn("knowledge", answer)
+
+
+class SaveQuestionTests(WithFakeKb, TaskFlowCase):
+    """Claude is asked once to save what was decided."""
+
+    def report(self, note, **service):
+        self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        self.addCleanup(self.kb.close)
+        for name, value in service.items():
+            setattr(self.kb, name, value)
+        self.begin()
+        (self.tmp / "tasknow.json").write_text(json.dumps({"title": "Make it blue", "acceptance": ["is blue"],
+                                                           "now": True}))
+        self.message("tasknow slow taskdone:1")
+        self.wait(lambda: self.file.exists() and self.data_()["tasks"], "recorded")
+        data = self.data_()
+        data["tasks"][0]["notes"] = [{"at": 1, "text": note}]
+        self.file.write_text(json.dumps(data))
+        (self.tmp / "release").touch()
+
+    def reports(self, count):
+        return self.wait(lambda: len([x for x in self.calls_of_tool() if x[0] == "done"]) >= count
+                         and [x for x in self.calls_of_tool() if x[0] == "done"], "done", timeout=20)
+
+    def test_asked_once(self):
+        self.report("we decided to use blue")
+        first = self.reports(1)[0]
+        self.assertNotEqual(first[1], 0)
+        self.assertIn("nothing was saved", json.dumps(first))
+        self.assertEqual(len(self.state()["kb_asked"]), 1)
+        self.message("taskdone:1")
+        self.assertEqual(self.reports(2)[1][1], 0)
+
+    def test_not_asked_without_a_decision(self):
+        self.report("step one is done")
+        self.assertEqual(self.reports(1)[0][1], 0)
+        self.assertFalse(self.kb.of("saved"))
+
+    def test_not_asked_with_a_saved_record(self):
+        self.report("we decided to use blue", saved_ids=[3])
+        self.assertEqual(self.reports(1)[0][1], 0)
+
+    def test_not_asked_while_the_service_is_down(self):
+        self.report("we decided to use blue", mode="busy")
+        self.assertEqual(self.reports(1)[0][1], 0)
+        self.assertEqual(self.state()["kb_asked"], {})
+
+
+class KnowledgeCheckTests(WithFakeKb, TaskFlowCase):
+    """The checker gets the records, not the rules."""
+    approved, typed_task = None, None    # set below, from VerifyTests
+
+    def test_block_and_sentence_without_rules(self):
+        kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        kb.block_answer = {"records": [{"id": 7, "kind": "wish", "title": "Keep it blue"}], "findings": []}
+        self.addCleanup(kb.close)
+        self.approved("ok")
+        self.message("taskdone:1")
+        self.said("1 of 1 points")
+        check = next(c["prompt"] for c in self.claude_calls(raw=True) if c["prompt"].startswith("Check task #1"))
+        self.assertIn("</task-knowledge>", check)
+        self.assertIn("List each contradiction", check)
+        self.assertNotIn("<knowledge-rules>", check)
+        asked = next(c for c in kb.of("block") if c["limit"] == 16)
+        self.assertEqual(asked["chars"], 4000)
+
+    def contradicting(self):
+        kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        kb.block_answer = {"records": [{"id": 7, "kind": "wish", "title": "Keep it blue"}], "findings": []}
+        self.addCleanup(kb.close)
+        (self.tmp / "conflicts.json").write_text(json.dumps([{"id": "K7", "why": "it is red now"}]))
+        self.approved("ok")
+        self.message("taskdone:1")    # all points are ok, the wish is not
+        return kb
+
+    def test_a_contradiction_fails_and_the_next_round_passes_after_the_fix(self):
+        kb = self.contradicting()
+        back = self.wait(lambda: next((c["prompt"] for c in self.claude_calls(raw=True)
+                                       if "The check of task #1 failed" in c["prompt"]), None), "sent back")
+        self.assertIn("- Contradicts K7: Keep it blue: it is red now\n  Follow K7, or if the user has explicitly", back)
+        self.wait(lambda: "Task #1: point 2 failed check 1." in kb.titles(), "finding", timeout=20)
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle", timeout=20)
+        (self.tmp / "conflicts.json").unlink()
+        self.message("taskdone:1")
+        self.wait(lambda: self.task_status() == "done", "done", timeout=30)
+
+    def test_the_user_accepts_in_spite_of_it(self):
+        self.contradicting()
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle", timeout=20)
+        self.message("taskdone:1")
+        self.phase("stuck")
+        cid, check = self.check()
+        self.assertEqual([p["text"] for p in check["points"] if not p["ok"]], ["Contradicts K7: Keep it blue"])
+        self.said("Contradicts K7")
+        self.tap(f"tk:{cid}:a")
+        self.wait(lambda: self.task_status() == "done", "done", timeout=30)
+
+    def replacing(self, count=1):
+        kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        kb.replaced = [{"id": n, "title": f"Keep shade {n}", "by": n + 10} for n in range(1, count + 1)]
+        self.addCleanup(kb.close)
+        self.approved("ok")
+        self.message("taskdone:1")
+        self.phase("user")
+        return kb
+
+    def open_points(self):
+        return [p["text"] for p in self.check()[1]["points"] if p["ok"] is None]
+
+    def test_a_replaced_wish_is_for_the_user_and_is_not_asked_again(self):
+        self.replacing()
+        self.assertEqual(self.open_points(), ["Your wish K1 (Keep shade 1) was replaced by K11"])
+        self.assertEqual(self.task_status(), "in_progress")
+        self.said("Your wish K1 (Keep shade 1) was replaced")
+        cid, check = self.check()
+        self.tap(f"tk:{cid}:y")
+        self.wait(lambda: self.task_status() == "done", "done", timeout=30)
+        self.assertTrue([k for k in self.state()["kb_asked"] if k.endswith(":1:K1>K11")])
+
+    def test_more_than_three_and_not_accepted_is_asked_again(self):
+        self.replacing(5)
+        found = self.open_points()
+        self.assertEqual((len(found), found[-1]), (3, "Your wish K3 (Keep shade 3) was replaced by K13 (and 2 more)"))
+        self.assertEqual(self.state()["kb_asked"], {})
+
+    def test_without_knowledge_the_prompt_is_unchanged(self):
+        self.knows = False
+        self.approved("ok")
+        self.message("taskdone:1")
+        self.said("1 of 1 points")
+        check = next(c["prompt"] for c in self.claude_calls(raw=True) if c["prompt"].startswith("Check task #1"))
+        self.assertNotIn("conflicts", check)
+        self.assertNotIn("task-knowledge", check)
+
+
+KnowledgeCheckTests.approved, KnowledgeCheckTests.typed_task = VerifyTests.approved, VerifyTests.typed_task
+KnowledgeCheckTests.task_status, KnowledgeCheckTests.plan_buttons = VerifyTests.task_status, VerifyTests.plan_buttons
+
+
+def kb_record(n, **extra):
+    return {"id": n, "kind": "wish", "title": f"Keep shade {n}", "short": "Always blue.", "area": "look/colour",
+            "created": 1000, **extra}
+
+
+class KnowledgePageTests(WithFakeKb, RoadmapCase):
+    """The pages of the knowledge base."""
+    check, open = PageTests.check, PageTests.open
+
+    def prepare(self):
+        self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        self.addCleanup(self.kb.close)
+        long_ = kb_record(1, full="word " * 800, task=1, doubt=False, short="A long reason. " * 30,
+                          sources=[{"kind": "file", "ref": "bot/bot.py"}],
+                          history=[{"id": 40, "title": "Old shade", "created": 900, "reason": "too dark"}],
+                          links=[{"id": n, "title": f"Linked {n} " + "far " * 30} for n in range(2, 6)])
+        self.kb.records = [long_] + [kb_record(n, task=1) for n in range(2, 15)]
+        self.kb.areas_ = [{"path": "look/colour", "count": 14}] \
+            + [{"path": f"part/number-{n}", "count": 1} for n in range(7)]
+        for n in range(9):
+            self.kb.once(f"bot:{n}", {"project": "demo", "title": f"Check {n} failed.", "body": "Not blue.",
+                                      "task": 1, "kind": "finding", "open": n < 2, "at": 1000 + n})
+        self.start(old_state(whatsnew=VERSION))
+        self.message("/menu")
+        self.sync()
+        self.tap(f"rm:{DEMO}", f"rma:{DEMO}")
+        self.typed("0.9")
+        self.typed("Feature\nText")
+        self.ref = hashlib.sha1(b"look/colour").hexdigest()[:8]
+
+    def back(self, part):
+        self.press(self.menu()[1][-1][0][1], message_id=self.state()["nav"]["id"])
+        return self.page(part)
+
+    def clean(self):
+        self.assertNotIn("handler failed", (self.tmp / "bot.log").read_text())
+
+    def test_every_page_and_the_way_back(self):
+        self.prepare()
+        self.open(f"p:{DEMO}")
+        rows = self.check(f"kn:{DEMO}", "Records:")
+        self.assertEqual(len([d for row in rows for _, d in row if d.startswith("kna:")]), 6)
+        self.assertIn("(2/2)", self.check(f"kn:{DEMO}:1", "Knowledge")and self.menu()[0])
+        rows = self.check(f"kna:{DEMO}:{self.ref}:0", "look/colour")
+        self.assertIn("(1/3)", self.menu()[0])
+        self.assertEqual(rows[0][0][1], f"knr:{DEMO}:1")
+        self.check(f"kna:{DEMO}:{self.ref}:99", "(3/3)")    # a page that is no more
+        self.check(f"kna:{DEMO}:{self.ref}:0", "(1/3)")
+        rows = self.check(f"knr:{DEMO}:1", "Full text")
+        data = [d for row in rows for _, d in row]
+        self.assertEqual(data[:-1], [f"knr:{DEMO}:{n}" for n in range(2, 6)]
+                         + [f"rmt:{DEMO}:1", f"knx:{DEMO}:1"])
+        self.assertIn("Old shade: too dark", self.menu()[0])
+        self.assertLess(len(self.menu()[0].encode("utf-16-le")) // 2, 3500)
+        self.back("(1/3)")
+        self.back("Tap an area.")
+        self.back("Tap a chat")
+        self.check(f"knt:{DEMO}:1:0", "#1")
+        self.check(f"knu:{DEMO}:a:0", "everything, newest first (1/2)")
+        self.check(f"knu:{DEMO}:a:1", "(2/2)")
+        self.check(f"knu:{DEMO}:o:0", "open findings")
+        self.assertIn("Check 1 failed. \u00b7 open", self.menu()[0])
+        self.kb.once("bot:hash", {"project": "demo", "title": "Task #1: commit `7de5de6`, 1 file, pushed.",
+                                  "kind": "event", "open": False, "at": 1})
+        self.check(f"knu:{DEMO}:a:0", "everything, newest first")
+        self.assertIn("commit 7de5de6, 1 file", self.menu()[0])
+        self.check(f"kna:{DEMO}:00000000:0", "This area is gone.")
+        self.check(f"knr:{DEMO}:99", "This is not there any more.")
+        self.clean()
+
+    def test_search(self):
+        self.prepare()
+        self.open(f"kn:{DEMO}")
+        self.open(f"knq:{DEMO}")
+        self.assertIn("English words to search for", self.menu()[0])
+        self.assertIn("Use English words.", self.typed("\u0441\u0438\u043d\u0438\u0439")[0])
+        text, data = self.typed("shade 7")
+        self.assertIn("shade 7", text)
+        self.assertEqual(data[0], f"knr:{DEMO}:7")
+        self.assertEqual(self.state()["kb_query"], {"scope": DEMO, "q": "shade 7"})
+        self.assertFalse(self.claude_calls())
+        self.open(f"knq:{DEMO}")
+        self.assertIn("Nothing found.", self.typed("zebra")[0])
+        self.run_prompt("hello")    # a message goes to Claude again
+        self.clean()
+
+    def test_doubt_once(self):
+        self.prepare()
+        self.open(f"knr:{DEMO}:2")
+        self.press(f"knx:{DEMO}:2", message_id=self.state()["nav"]["id"])
+        self.page("Claude sees your doubt.")
+        self.assertNotIn(f"knx:{DEMO}:2", [d for row in self.data() for d in row])
+        self.assertEqual(len(self.kb.of("doubt")), 1)
+        self.clean()
+
+    def test_service_gone_nonsense_and_project_gone(self):
+        self.prepare()
+        self.open(f"kn:{DEMO}")
+        pages = (f"kn:{DEMO}", f"kna:{DEMO}:{self.ref}:0", f"knt:{DEMO}:1:0", f"knr:{DEMO}:1",
+                 f"knu:{DEMO}:a:0", f"knx:{DEMO}:1")
+        self.kb.mode = "garbage"
+        for data in pages:
+            rows = self.check(data, "does not answer")
+            self.assertIn("Try again", rows[0][0][0])
+        self.kb.mode = "ok"
+        self.kb.areas_, self.kb.records = [None, {"path": 5}], [{"id": 1, "title": 5, "short": [], "history": 3,
+                                                               "links": "x", "created": "x", "full": None}]
+        for data in (f"kn:{DEMO}", f"knr:{DEMO}:1", f"knt:{DEMO}:1:0"):
+            self.open(data)
+        self.clean()
+        shutil.rmtree(self.demo)
+        self.press(f"kn:{DEMO}", message_id=self.state()["nav"]["id"])
+        self.said("This project is gone.")
+        self.clean()
+
+
+class KnowledgeButtonTests(WithFakeKb, RoadmapCase):
+    """Where the pages are reached from; no page gets more than 10 buttons."""
+    check, open, tool = PageTests.check, PageTests.open, NoteTests.tool
+
+    def prepare(self, service=True):
+        if service:
+            self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+            self.addCleanup(self.kb.close)
+        subprocess.run(["git", "-C", str(self.demo), "init", "-q"], check=True)
+        (self.demo / "package.json").write_text("{}")
+        (self.tmp / "home/projects/other").mkdir()
+        self.start(old_state(whatsnew=VERSION, current=None, waiting={
+            "w1": {"parts": [], "at": time.time()}}))
+        self.message("/menu")
+        self.sync()
+
+    def test_project_page(self):
+        self.prepare()
+        rows = self.check(f"p:{DEMO}", "demo")
+        data = [d for row in rows for _, d in row]
+        self.assertIn(f"kn:{DEMO}", data)
+        self.assertIn(f"tp:{DEMO}", data)
+        self.assertEqual(len(data), 10)
+        self.assertFalse(self.kb.calls)
+
+    def test_project_page_without_service(self):
+        self.knows = False
+        self.prepare(False)
+        data = [d for row in self.check(f"p:{DEMO}", "demo") for _, d in row]
+        self.assertFalse([d for d in data if d.startswith("kn")])
+        self.assertEqual(len([d for d in data if d.startswith("use:")]), 2)
+
+    def test_task_page(self):
+        self.prepare()
+        self.tap(f"rm:{DEMO}", f"rma:{DEMO}")
+        self.typed("0.9")
+        self.typed("Feature\nText")
+
+        def labels():
+            return [t for row in self.check(f"rmt:{DEMO}:1", "Feature") for t, _ in row]
+        self.assertFalse([t for t in labels() if "Knowledge" in t])
+        self.kb.records = [kb_record(n, task=1) for n in range(3)]
+        self.assertIn("\U0001f4da Knowledge (3)", labels())
+        self.tool("plan", json.dumps({"goal": "g", "acceptance": ["a"], "steps": ["s"]}), "1")
+        state = self.state()
+        self.kill()
+        state["sessions"][SID]["task"] = {"id": 1, "phase": "plan"}
+        self.start(state)
+        found = labels()    # check() counts them
+        self.assertIn("\u2705 End planning", found)
+        self.assertFalse([t for t in found if "Knowledge" in t])
+
+
+class KnowledgeDetailsTests(WithFakeKb, RoadmapCase):
+    """Records a run has saved are named in "Details"."""
+
+    def details(self, prompt):
+        self.run_prompt(prompt)
+        rid = self.wait(lambda: next((d for p in reversed(self.tg.of("sendMessage")) for d in self.buttons(p)
+                                      if d.startswith("dt:")), None), "answer")
+        return json.loads((self.tmp / "state" / "details.json").read_text())[rid[3:]]["facts"]
+
+    def test_saved_records(self):
+        self.kb = FakeKb(self.tmp / "state" / "kb" / "admin.sock")
+        self.addCleanup(self.kb.close)
+        self.kb.saved_records = [{"id": 31, "title": "Keep it blue"}]
+        self.begin()
+        self.assertEqual(self.details("hello")["saved"], [])
+        self.assertFalse(self.kb.of("saved"))
+        self.assertEqual(self.details("kbsave")["saved"], ["K31 Keep it blue"])
+        self.assertEqual(len(self.kb.of("saved")), 1)
+        self.assertIn("run", self.kb.of("saved")[0])
+        found = [d for p in self.tg.of("sendMessage") for d in self.buttons(p) if d.startswith("dt:")][-1]
+        self.press(found, message_id=max(i for i, m in self.tg.chat.items()
+                                         if any(b["callback_data"] == found for row in m["buttons"] for b in row)))
+        self.wait(lambda: any("K31 Keep it blue" in p["text"] for p in self.tg.of("editMessageText")), "details")
+
+
+@unittest.skipUnless('"--serve"' in (BOT.parent / "kb.py").read_text(), "kb.py cannot serve yet")
+class KnowledgeRealTests(TaskFlowCase):
+    """The real kb.py as the child of the test bot. No project has Git, so nothing is pushed."""
+    env = {"TASK_EVERY": "0.2", "PUSH_POLL": "0.4", "AUDIT_EVERY": "0.1", "KB_TICK": "0.1"}
+    approved, typed_task = None, None    # set below, from VerifyTests
+    wish = {"title": "Keep the button blue", "short": "The user wants every button of the page to be blue.",
+            "area": "backend", "kind": "wish"}
+
+    def admin(self, **request):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(str(self.tmp / "state" / "kb" / "admin.sock"))
+            s.sendall(json.dumps(request).encode() + b"\n")
+            return json.loads(s.makefile().readline())
+
+    def serving(self):
+        folder = self.tmp / "state" / "kb"
+        self.wait(lambda: (folder / "admin.sock").exists() and (folder / "run.sock").exists(), "sockets")
+
+    def start(self, state=None):
+        super().start(switch_on(state) if state is not None else None)
+        self.serving()
+
+    def audit(self, **more):
+        return self.admin(op="audit", project="demo", limit=20, **more)["entries"]
+
+    def noted(self, part):
+        return self.wait(lambda: [e for e in self.audit() if part in e["title"]], f"audit {part!r}", timeout=20)
+
+    def set_areas(self, ident):
+        subprocess.run([sys.executable, "-I", str(BOT), "--roadmap", "set", str(ident), "areas=backend",
+                        "terms=button,colour,page"], check=True, capture_output=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "ROADMAP_DIR": str(self.demo)})
+
+    def prompt(self, text):
+        count = len(self.claude_calls(raw=True))
+        self.message(text)
+        self.wait(lambda: len(self.claude_calls(raw=True)) > count, "claude")
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle", timeout=20)
+        return self.claude_calls(raw=True)[count]["prompt"]
+
+    def test_a_task_from_planned_to_done_and_what_is_known_afterwards(self):
+        self.approved("ok")
+        self.set_areas(1)
+        (self.tmp / "kbsave.json").write_text(json.dumps(self.wish))
+        self.message("kbsave taskdone:1")
+        self.wait(lambda: self.task_status() == "done", "done", timeout=30)
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle", timeout=20)
+        self.assertIn("saved K1", (self.tmp / "kb.log").read_text())
+        (self.tmp / "kbsave.json").unlink()
+        for part in ("Task #1 was added.", "Task #1 was planned", "approved the plan", "Task #1 was started.",
+                     "Task #1 was reported done.", "Check 1 of task #1: 1 of 1 points passed", "Task #1 is done."):
+            self.noted(part)
+        details = json.loads((self.tmp / "state" / "details.json").read_text())
+        self.assertIn(["K1 Keep the button blue"], [d["facts"].get("saved") for d in details.values()])
+
+        (self.tmp / "tasknow.json").write_text(json.dumps(
+            {"title": "Paint the next one", "acceptance": ["is blue"], "now": True, "areas": ["backend"]}))
+        self.prompt("tasknow")
+        [answer] = [x[2] for x in self.calls_of_tool() if x[0] == "add"]    # the answer of the order has it
+        self.assertRegex(answer, "<task-knowledge>\n(.*\n)*K1 wish \\[backend\\] Keep the button blue")
+        self.assertNotIn("</task-knowledge>", self.prompt("now paint"))    # not sent twice
+
+        self.sync()
+        self.assertIn("Records: 1", self.page(f"kn:{DEMO}")[0].replace("<b>", "").replace("</b>", ""))
+        self.assertIn(f"knt:{DEMO}:1:0", self.page(f"rmt:{DEMO}:1")[1])
+        self.assertIn(f"knr:{DEMO}:1", self.page(f"knt:{DEMO}:1:0")[1])
+        self.page(f"knr:{DEMO}:1")
+        self.page(f"knx:{DEMO}:1")
+        self.said("Claude sees your doubt.")
+        self.prompt("autocompact")
+        self.assertIn("K1? wish", self.prompt("once more"))
+        self.assertNotIn("refused an event", (self.tmp / "bot.log").read_text())
+
+    def test_a_wish_replaced_during_the_task_is_for_the_user(self):
+        self.approved("ok")
+        made = self.admin(op="register", key="k" * 32, project="demo", task=None, role="work", areas=[], files=[])
+        self.assertTrue(made["ok"], made)
+
+        def save(**record):
+            lines = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                      "params": {"name": "save", "arguments": record}}]
+            done = subprocess.run([sys.executable, "-I", str(BOT.parent / "kb.py"), "--mcp"], timeout=20,
+                                  env={"KB_SOCKET": str(self.tmp / "state" / "kb" / "run.sock"), "KB_KEY": "k" * 32},
+                                  input="".join(json.dumps(x) + "\n" for x in lines), text=True,
+                                  capture_output=True, check=True)
+            self.assertIn("saved K", done.stdout)
+        save(**self.wish)
+        self.admin(op="register", key="k" * 32, project="demo", task=1, role="work", areas=[], files=[])
+        save(title="The button is red now", short="Every button of the page is painted red from now on.",
+             area="backend", kind="decision", replaces=["K1"], reason="it looks better", distinct=True)
+        self.message("taskdone:1")
+        self.phase("user")
+        self.assertIn("Your wish K1 (Keep the button blue) was replaced by K2",
+                      [p["text"] for p in self.check()[1]["points"]])
+
+    def test_a_failed_check_is_a_finding_and_a_passed_one_closes_it(self):
+        self.approved("bad")
+        self.message("taskdone:1")
+        self.phase("stuck")
+        self.noted("point 1 failed check 1")
+        [finding] = self.audit(open=True)
+        self.assertEqual((finding["kind"], finding["task"], finding["author"], finding["body"]),
+                         ("finding", 1, "checker", "because bad"))
+        (self.tmp / "verdicts.txt").write_text("ok\n")
+        self.message("taskdone:1")
+        self.wait(lambda: self.task_status() == "done", "done", timeout=30)
+        self.noted("passed check 2")
+        self.wait(lambda: not self.audit(open=True), "closed")
+        self.assertNotIn("refused an event", (self.tmp / "bot.log").read_text())
+
+    def test_the_real_service_takes_a_run(self):
+        folder = self.tmp / "state" / "kb"
+        self.start(knowing())
+        self.wait(lambda: (folder / "admin.sock").exists() and (folder / "run.sock").exists(), "sockets")
+
+        def ask(**request):
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(5)
+                s.connect(str(folder / "admin.sock"))
+                s.sendall(json.dumps(request).encode() + b"\n")
+                return json.loads(s.makefile().readline())
+        self.assertTrue(ask(op="ping").get("boot"))
+        call = self.run_prompt("plain")
+        self.assertIn("--mcp-config", call["args"])
+        for request in ({"op": "register", "key": "k" * 32, "project": "demo", "task": None, "role": "work",
+                         "areas": [], "files": []}, {"op": "end", "key": "k" * 32}):
+            self.assertTrue(ask(**request)["ok"], request)
+            if request["op"] == "register":    # the shim of Claude reaches it with that key
+                lines = [{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                          "params": {"name": "find", "arguments": {}}}]
+                shim = subprocess.run([sys.executable, "-I", str(BOT.parent / "kb.py"), "--mcp"], timeout=20,
+                                      env={"KB_SOCKET": str(folder / "run.sock"), "KB_KEY": request["key"]},
+                                      input="".join(json.dumps(x) + "\n" for x in lines), text=True,
+                                      capture_output=True)
+                answer = json.loads(shim.stdout.splitlines()[0])["result"]
+                self.assertFalse(answer.get("isError"), answer)
+        self.assertNotIn("knowledge service ended", (self.tmp / "bot.log").read_text())
+
+
+KnowledgeRealTests.approved, KnowledgeRealTests.typed_task = VerifyTests.approved, VerifyTests.typed_task
+KnowledgeRealTests.task_status, KnowledgeRealTests.plan_buttons = VerifyTests.task_status, VerifyTests.plan_buttons
 
 
 if __name__ == "__main__":

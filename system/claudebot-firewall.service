@@ -1,0 +1,18 @@
+[Unit]
+Description=Firewall for the containers of the Claude Code bot
+# "nft flush ruleset" of nftables.service would remove the table: follow its restarts and stops.
+After=nftables.service
+PartOf=nftables.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/claudebot-firewall apply
+ExecReload=/usr/local/bin/claudebot-firewall apply
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

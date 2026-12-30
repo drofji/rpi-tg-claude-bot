@@ -26,8 +26,9 @@ import unicodedata
 NAME = "claudebot"
 REPO_URL = "https://github.com/drofji/rpi-tg-claude-bot"
 BRANCH = "main"
-SYSTEM_VERSION = 1
+SYSTEM_VERSION = 2
 FILES = ("bot.py", "updates.py")
+OPTIONAL = ("kb.py", "box.py")   # installed when the commit has them
 SOCKET_MAY_INSTALL = True       # anyone in the socket's group may install the reviewed candidate
 WAIT_FOR_IDLE = True            # wait until no Claude task is running
 # --- end profile ---
@@ -106,8 +107,8 @@ class Updater:
     def __init__(self, name=NAME, url=REPO_URL, opt=None, state=None, unit_dir="/etc/systemd/system",
                  protocols="https", systemctl=systemctl, clock=time.time, sleep=time.sleep,
                  reachable=telegram_reachable, drop=NOBODY, may_install=SOCKET_MAY_INSTALL,
-                 wait_for_idle=WAIT_FOR_IDLE, files=FILES):
-        self.files = files
+                 wait_for_idle=WAIT_FOR_IDLE, files=FILES, optional=OPTIONAL):
+        self.files, self.optional = files, optional
         self.name, self.url, self.protocols = name, url, protocols
         self.opt = opt or "/opt/" + name
         self.state = state or "/var/lib/%s-update" % name
@@ -202,9 +203,13 @@ class Updater:
     def is_ancestor(self, old, new):
         return self.git("merge-base", "--is-ancestor", old, new, ok=(0, 1, 128)).returncode == 0
 
+    def entry(self, commit, path):
+        """The tree entry of a path in a commit, empty if the commit does not have it."""
+        return self.git("ls-tree", "-z", "-l", commit, "--", path).stdout.split(b"\0")[0]
+
     def blob(self, commit, path):
         """Content of a regular file in a commit."""
-        entry = self.git("ls-tree", "-z", "-l", commit, "--", path).stdout.split(b"\0")[0]
+        entry = self.entry(commit, path)
         if not entry:
             raise Refused("missing file: " + path)
         mode, kind, oid, size = entry.split(b"\t", 1)[0].split()
@@ -216,7 +221,8 @@ class Updater:
 
     def validate(self, commit):
         """(files, version, required system version) of an installable commit."""
-        files = {name: self.blob(commit, "bot/" + name) for name in self.files}
+        names = [*self.files, *(n for n in self.optional if self.entry(commit, "bot/" + n))]
+        files = {name: self.blob(commit, "bot/" + name) for name in names}
         for name, data in files.items():
             # What was reviewed as text must be what Python runs: UTF-8 only.
             try:
@@ -293,7 +299,7 @@ class Updater:
         system_changed = any(p.startswith("system/") or p == "install.sh"
                              for p in self.changed(system_base, head))
         paths = [] if head == installed else self.changed(installed, head)
-        ours = {"bot/" + name for name in self.files}
+        ours = {"bot/" + name for name in (*self.files, *self.optional)}
         files = [p for p in paths if p in ours]
         self.set_status(installed=installed, system_changed=system_changed, error=None)
         if not files and not any(p.startswith("system/") or p == "install.sh" for p in paths):
@@ -416,6 +422,11 @@ class Updater:
         os.makedirs(self.releases, 0o755, exist_ok=True)
         final = os.path.join(self.releases, commit)
         if self.installed() == commit:
+            # An updater that did not know an optional file left it out: add it.
+            for name, data in files.items():
+                path = os.path.join(final, name)
+                if name in self.optional and not os.path.lexists(path):
+                    write_file(path, data)
             return
         tmp = final + ".tmp"
         for leftover in (tmp, final):
@@ -512,8 +523,10 @@ class Updater:
             self.finish("interrupted")
 
     def local_changes(self, commit):
-        for name in self.files:
+        for name in (*self.files, *self.optional):
             data = read_bytes(os.path.join(self.current, name))
+            if data is None and name in self.optional:
+                continue        # an older updater left it out; the next release has it
             try:
                 expected = self.blob(commit, "bot/" + name)
             except Refused:

@@ -12,7 +12,8 @@ change, pull as root and run `install.sh` again (read the changes first).
 
 ## Paths (root owned)
 
-- `/opt/claudebot/releases/<commit>/`, `/opt/claudebot/current`: installed Python files (last 3 kept).
+- `/opt/claudebot/releases/<commit>/`, `/opt/claudebot/current`: installed Python files (last 3 kept):
+  `bot.py`, `updates.py`, and `kb.py` and `box.py` when the commit has them.
 - `/var/lib/claudebot-update/`: `status.json`, `candidate.diff` (world readable);
   `private/` holds the bare clone, lock, transaction and the backup of the old unit.
 - `/etc/claudebot/config.env`: settings, mode 0600.
@@ -40,7 +41,10 @@ The socket takes one line: `check` or `install <40 hex>`. The answer is one JSON
 
 - Root never executes code from the repository. It copies only the files named in the
   updater's profile block, as regular files of at most 1 MB, UTF-8 encoded, and
-  compiles them as `nobody` to check the syntax.
+  compiles them as `nobody` to check the syntax. Optional files (`kb.py`, `box.py`)
+  may be absent; if present, the same checks apply.
+- System version 2 added the optional files. A release that an older updater made of
+  the same commit is completed by `install.sh`.
 - The updater waits until no Claude task runs (at most 6 hours, then `timed_out`).
 The bot reports `STATUS=polling busy=N` to systemd. While `state` is `installing`,
 it queues new messages and runs them once the state has changed.
@@ -48,6 +52,52 @@ it queues new messages and runs them once the state has changed.
   otherwise the previous release comes back.
 - `REQUIRES_SYSTEM` in `bot.py` above the updater's `SYSTEM_VERSION` blocks the
   installation until `install.sh` has been run again.
+
+## Containers (not installed yet)
+
+These files are prepared for running the bot, Claude and the knowledge service in
+containers. **Nothing installs or uses them yet**; plain `install.sh` is unchanged.
+
+- `claudebot-setup`: behind `install.sh check`, `memory` and `memory undo` (these
+  three work today).
+- `claudebot-firewall`, `claudebot-firewall.service`: an own nftables table
+  `inet claudebot`, loaded before Docker. Commands `apply`, `check`, `print`,
+  `remove`. Containers reach no service of the computer, no home network and no
+  other container.
+- `claudebot-container`: `args NAME` (shows the Docker arguments, no root),
+  `run NAME`, `stop NAME`; names `bot`, `claude`, `kb`. `run` refuses while the
+  program it starts has no line `CONTAINER = 1`; no program has it yet.
+- `claudebot-kb.service`, `claudebot-claude.service`,
+  `claudebot-container-bot.service`: one unit per container. The last one is meant
+  to replace `claudebot.service`, never to run beside it.
+- `../docker/`: the two images.
+
+Constants: bridges `cb-bot` (10.213.71.0/28) and `cb-claude` (10.213.71.16/28), DNS
+9.9.9.9 and 1.1.1.1, Claude's user and group 1001 inside, image version 1.
+
+### Memory control
+
+The Raspberry Pi starts without memory control, so memory limits do nothing.
+
+```
+sudo sh /root/claude/install.sh check
+sudo sh /root/claude/install.sh memory
+sudo reboot
+sudo sh /root/claude/install.sh memory undo
+```
+
+`check` only reads. `memory` adds `cgroup_enable=memory` to
+`/boot/firmware/cmdline.txt` and keeps `cmdline.txt.before-claudebot` beside it.
+Own memory limits of other services start to count then. `memory undo` removes the
+word again. If the Pi does not start: put the card into a computer and copy
+`cmdline.txt.before-claudebot` over `cmdline.txt`.
+
+### Limits
+
+- Containers share one kernel with the computer.
+- The public address of the router counts as internet: its login page must not
+  answer there.
+- Whoever may use Docker is as good as root.
 
 ## Limits
 

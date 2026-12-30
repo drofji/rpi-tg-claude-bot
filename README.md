@@ -79,6 +79,11 @@ the user `claudebot` if needed, stores token and settings in `/etc/claudebot`,
 installs the service and the updater, and restarts the bot once no Claude task
 is running.
 
+Containers are being prepared, nothing of it is installed. These install nothing:
+`sudo sh /root/claude/install.sh check` shows whether the Pi is ready,
+`sudo sh /root/claude/install.sh memory` switches memory limits on (then reboot),
+`sudo sh /root/claude/install.sh memory undo` takes that back.
+
 Then install Claude Code for that user and log in:
 
 ```sh
@@ -104,15 +109,26 @@ listed in [`bot/README.md`](bot/README.md).
 
 ## Commands and buttons
 
-Four buttons stay below the chat: `💬 Chats`, `➕ New`, `🔔 Needs you` and
-`☰ Menu`. One message of the bot carries them. It stays in the chat, because
-Telegram drops the buttons together with their message. `/start` sends it again
-if they are ever missing.
+Five buttons stay below the chat: `💬 Chats` and `🔔 Needs you`, under them
+`➕ New`, `🗺 Progress` and `☰ Menu`. One message of the bot carries them. It
+stays in the chat, because Telegram drops the buttons together with their
+message. `/start` sends it again if they are ever missing.
+
+`🔔 Needs you (3)` and `💬 Chats (2)` show how many things wait for you and how
+many chats are working right now (no number for none, `99+` above 99).
+`Needs you` is blue and `Chats` green from 1; an app without button colours shows
+none. Telegram cannot change these buttons, so for a new number the message is
+replaced by a silent one, at least 30 seconds after the one before and not while
+you are busy. A new `Needs you` number must hold 5 seconds. When the first chat
+starts or the last one stops working, that must hold 20 seconds; another number
+of working chats follows with the next activity. The message is also replaced
+after 40 hours, while Telegram still lets the bot delete it. With tidy chat off
+there are no numbers and colours, because the old lines would stay.
 
 Everything else is one menu message with buttons under it. A tap edits it in
 place, `⬅️ Back` returns to where you came from.
 
-- **Menu:** how many chats are running and the limits; `🗺 Tasks`, `📁 Projects`,
+- **Menu:** how many chats are running and the limits; `🗺 Progress`, `📁 Projects`,
   `🌙 Autopilot`, `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. It names no
   single chat and has no Stop button: stop in the chat itself, under its work
   message, or with `/stop`.
@@ -360,7 +376,8 @@ one:
   For helpers `Like the main session` sets nothing.
 - Helpers at once (2), helpers of helpers (no), plan big tasks first
   (yes), short answers for the phone (yes: Claude is asked to answer on one screen), check work before finishing (yes),
-  keep READMEs current (no), [answer buttons](#answer-buttons) (yes).
+  keep READMEs current (no), [answer buttons](#answer-buttons) (yes),
+  [knowledge](#knowledge) (off).
 - **Claude inside Claude** (`claude` run in the shell): ask (default), allow or
   deny. An own command rule for `claude *` wins.
 - **Own instructions**: free text, up to 1500 characters. The common and the
@@ -409,7 +426,15 @@ The checks are simple file name rules and can miss things.
 
 ## Task list
 
-`🗺 Tasks` (menu and project pages, or `/roadmap`) keeps versions and tasks
+The `🗺 Progress` button (keyboard and menu) opens **Progress**: every project with a
+task list, 3 on a page, the most recently used first, finished ones last. Each
+shows its percent done, "done of total" and a bar of 10 squares over all
+versions, without dropped tasks: green done, blue working, yellow waiting (for
+you, for its turn, or a chat without a signal), white inactive. The button below opens the project's
+tasks and names its open version. Projects with their own tracker are counted
+by status only.
+
+`🗺 Tasks` (project pages, or `/roadmap`) keeps versions and tasks
 of a project in `.claude/ROADMAP.json`. The order of the versions is the order of
 work. If Git does not ignore the file, the screen warns and offers to fix
 `.gitignore`; it is never changed silently.
@@ -421,8 +446,17 @@ work. If Git does not ignore the file, the screen warns and offers to fix
   `✏️ Change` or `Later version`. An approval counts for exactly that plan;
   any later change of title, text or plan voids it.
 - `✅ End planning` unlocks the chat without approving anything.
+- The page lists the tasks of all versions: what needs you first, then what is
+  being worked on, ready, ideas and done, each with its step and date. It shows
+  how far the current version and all versions are. `🗂 Versions` has all
+  versions in numeric order (0.9 before 0.10), also the closed ones.
 - A task page shows everything about a task, also of done or dropped tasks and
-  closed versions, including its history.
+  closed versions: stage, plan step, dates, and folded away the plan, notes and
+  history.
+- `❓ Maybe done` marks a task that was never started but moved twice or more,
+  or an idea with a note. It is listed in Needs you: `☑️ Already done` or
+  `Still open` (asked again only after the next move). A version with such a task
+  cannot be closed before you answer.
 - `☑️ Already done` on a task that is not started yet (idea, being planned or
   planned) marks it done after a second tap, for work that happened outside the
   bot (the task page says `Done outside the bot`). The bot checks neither the work nor Git. `↩️ Reopen` takes it back.
@@ -433,10 +467,17 @@ work. If Git does not ignore the file, the screen warns and offers to fix
 - When the last task of a version is done, closing is offered: on the done card
   and under `Can wait` in Needs you. Closing makes no tag, release or version
   bump; open tasks are moved first.
-- A task shows its step, such as `Step 2 of 4: work · Claude` (plan, work,
+- A task shows its stage, such as `Stage 2 of 4: work · Claude` (plan, work,
   check, commit; for the bot's own project also install), with whose turn it is
   or until when a commit waits. It is on the plan and check cards, the task page,
   the chat page and the progress message.
+- The plan's steps are counted only as Claude records them (`note ID --step N`);
+  nothing is guessed. The progress message and the answers of a task chat end
+  with `#14 · step 3 of 12 · tasks 10 of 17` (done of all tasks without
+  dropped ones; no step recorded: that part is missing). Requests show the step
+  too. A new task chat starts with what the task is, what happens now and next.
+- While a check runs the bot may say `Usually about 3 min`: only with at least
+  10 successful checks that took similar times. Tasks get no time estimate.
 
 Claude uses the same data through a command of the bot, for example
 `/usr/bin/python3 -I /path/to/bot.py --roadmap list`. It can add, plan and start
@@ -452,10 +493,75 @@ the bot only shows it, runs its release check and can start a discussion.
 
 While working on a task, Claude records after each step what is done, what was
 decided and what comes next (`bot.py --roadmap note ID`, text on standard
-input, at most 500 characters; the last 20 are kept). Recognised passwords and
+input, at most 500 characters; the last 20 are kept). `note ID --step N` also
+records that plan step N is finished; a changed plan clears it. Recognised passwords and
 tokens are blanked out. Notes do not change the status or your approval. The task
 page and `show ID` list them; a new or compacted chat of the task gets them
 again with the plan. The chat that checks a task does not.
+
+## Knowledge
+
+Settings → Working habits → `Knowledge` (off by default, common or per project):
+Claude finds and saves lasting knowledge of the project in its own database.
+Nothing is deleted. Text that is not English or holds something like a password,
+key or e-mail address is refused; this filter knows common forms, not every
+secret. While it is on anywhere, the bot runs a small local service
+(`bot/kb.py`, standard library only) and gives Claude's runs five tools, which
+are used without asking; your own deny rules for them still win. The runs of a
+commit tap and the small model calls get none. A memory tool of your own stays
+as it is. If the setting says `not installed yet`, the system part needs an
+update first. While the setting is off, nothing changes and nothing is noted;
+switched on again, the history starts from that moment.
+
+The bot notes what happens to tasks: added, planned, approved,
+started, reported, checked, done, dropped or deleted, the commit that ended a
+task, work handed to another project and the autopilot. The notes are short
+fixed English sentences with numbers. Titles and texts you wrote are not sent;
+the only words about a task are its English search words (`terms`, 3 to 8) and
+`areas` (paths like `backend/queue`), which Claude sets with `add`, `plan` or
+`set` of the task list tool, and the reason of a failed check if it is in
+English. While the service is down, the newest 200 notes wait.
+
+Claude gets two things. A short rule to use the knowledge tools replaces the
+rule for a memory tool (below); a task check does not get it. And a chat bound
+to a task gets what is known about it, at most 1,400 characters: wishes,
+pitfalls, other records and open findings, marked as background and not as
+instructions. To find it, the bot gives the service the file names the task
+mentions and, while the task has no `terms`, up to 12 words of it in Latin
+letters; the service runs on this machine and these words are not noted as
+events. Without `terms`, a record that only matches such words needs two of
+them. It is sent once for each task and phase, and again after the chat
+was compacted; a direct order and a task that Claude starts itself get it with
+the tool's answer, which also asks once for missing `terms`, as `note` does; a check gets it too. Commands never carry it. If the service does
+not answer within 2 seconds, your message goes without it and it comes with a
+later one. Your history shows neither.
+
+A check does not see what was saved during the task it checks. It compares the
+change with every wish and decision it is shown; each contradiction counts as a
+failed point, also if the task asked for it. Claude then follows the record or,
+if you have explicitly changed your mind, replaces it. You can still accept.
+A wish that was replaced during the task is shown to you on the check card (at
+most 3): the task does not pass without your tap, and an accepted replacement is
+not asked about again. Direct orders have no check and so no such question.
+
+If the notes of a task name a decision and nothing was saved for it, Claude's
+first "done" is turned back once with the request to save it.
+
+You see what is kept in the chat, without a call to Claude:
+
+- A project page has `📚 Knowledge` (then one chat less is listed there): the
+  number of records, open findings and doubts, and the areas. An area lists its
+  records, `🔍 Search` finds them by English words, `🧾 Audit` shows what was
+  noted, all of it or only the open findings.
+- A record shows its short text, and folded the full text, sources and older
+  versions; buttons lead to linked and newer records and to its task.
+  `👎 Not true any more` marks your doubt at once. It cannot be taken back; a new
+  record puts a wrong tap right.
+- A task page has `📚 Knowledge (n)` if records belong to the task and the page
+  has room for the button (at most 10).
+- `Details` below an answer lists the records the run saved.
+
+If the service does not answer, the page says so and offers `Try again`.
 
 ## Memory tool
 
@@ -792,7 +898,7 @@ lift a level or a pause.
 
 
 While Claude works, one short message shows the task's step if the chat has a
-task, the current step, how many steps of
+task, its progress line, the current step, how many steps of
 its list are done, how many messages wait, and the time, with `⛔ Stop` and
 `🔎 Details` (`⏫ Run first` instead while the chat waits for its turn). Details shows for this task the last finished steps (✓/✗), the task
 list, the number of changed files, commands and helpers, waiting messages and
@@ -920,6 +1026,7 @@ Details of the units and the updater: [`system/README.md`](system/README.md).
 - [`bot/`](bot): the bot
 - [`voice/`](voice): optional speech recognition
 - [`system/`](system): service, updater
+- [`docker/`](docker): images for containers, not used yet
 - [`tests/`](tests): tests, without root, Telegram or Claude
 
 ```sh

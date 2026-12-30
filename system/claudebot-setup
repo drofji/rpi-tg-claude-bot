@@ -1,0 +1,515 @@
+#!/usr/bin/python3 -I
+"""Prepares the Pi for containers. Started by install.sh from root's clone.
+
+check reads and reports, memory switches the kernel's memory control on.
+It imports no files of this project and reads no environment variables.
+"""
+import contextlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+WORD = "cgroup_enable=memory"
+FOLDER = "/boot/firmware"
+LIMIT = 2000
+BACKUP = "cmdline.txt.before-claudebot"
+BRIDGES = ("cb-bot", "cb-claude")
+SUBNETS = ("10.213.71.0/28", "10.213.71.16/28")     # in the order of BRIDGES
+PREFIX = "claudebot-"
+TOOLS = {"docker": "docker.io", "nft": "nftables", "git": "git", "setpriv": "util-linux",
+         "systemd-run": "systemd"}
+DOCKER = ("/usr/bin/docker", "--host", "unix:///run/docker.sock")
+PATHS = ("usr/sbin", "usr/bin", "sbin", "bin")
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+GB = 1 << 30
+
+
+class Refused(Exception):
+    """Something that must not be done; the text says why."""
+
+
+# ----- the kernel command line
+
+def enabled(words):
+    state = False
+    for word in words:
+        key, _, value = word.partition("=")
+        if key in ("cgroup_enable", "cgroup_disable") and "memory" in value.split(","):
+            state = key == "cgroup_enable"
+    return state
+
+
+def add_word(text):
+    if enabled(text.split()):
+        return text
+    end = "\n" if text.endswith("\n") else ""
+    return text[:len(text) - len(end)] + " " + WORD + end
+
+
+def remove_word(text):
+    found = list(re.finditer(r"(?<!\S)%s(?!\S)" % re.escape(WORD), text))
+    if not found:
+        return text
+    start, end = found[-1].span()
+    if text[:start].endswith(" "):
+        start -= 1
+    elif text[end:].startswith(" "):
+        end += 1
+    return text[:start] + text[end:]
+
+
+def valid(text):
+    line = text[:-1] if text.endswith("\n") else text
+    if not text.isascii():
+        raise Refused("cmdline.txt has characters that are not ASCII")
+    if "\n" in line or "\r" in line or not line.strip():
+        raise Refused("cmdline.txt must be exactly one line, without CR")
+    if len(line) > LIMIT:
+        raise Refused("cmdline.txt is longer than %d characters" % LIMIT)
+    words = line.split()
+    if not any(w.startswith("root=") for w in words):
+        raise Refused("cmdline.txt names no root= file system")
+    if "--" in words:
+        raise Refused("cmdline.txt has a word --, what follows goes to init")
+
+
+def config_blocks(config_text):
+    return any(re.match(r"\s*(cmdline|os_prefix)\s*=", line) for line in config_text.splitlines())
+
+
+def read(path):
+    # One byte is one character, so that valid() sees every byte as it is.
+    with open(path, "rb") as f:
+        return f.read().decode("latin-1")
+
+
+def create(path, text):
+    """A new file, written through to the card and compared."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o755)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("latin-1"))
+            f.flush()
+            os.fsync(f.fileno())
+        if read(path) != text:
+            raise Refused("%s reads back differently" % os.path.basename(path))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def replace(path, text):
+    new = path + ".new"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(new)
+    create(new, text)
+    try:
+        os.replace(new, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(new)
+        raise
+    sync_dir(os.path.dirname(path))
+    os.sync()
+
+
+def change(folder, edit, is_mount=os.path.ismount):
+    path = os.path.join(folder, "cmdline.txt")
+    if not os.path.isdir(folder) or not is_mount(folder):
+        raise Refused("%s is missing or nothing is mounted there" % folder)
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise Refused("%s is missing or not a regular file" % path)
+    try:
+        config = read(os.path.join(folder, "config.txt"))
+    except FileNotFoundError:
+        config = ""
+    if config_blocks(config):
+        raise Refused("config.txt sets cmdline= or os_prefix=, so another file may be in use")
+    if os.statvfs(folder).f_flag & os.ST_RDONLY:
+        raise Refused("%s is mounted read-only" % folder)
+    old = read(path)
+    valid(old)
+    new = edit(old)
+    valid(new)
+    if new == old:
+        return False
+    backup = os.path.join(folder, BACKUP)
+    if not os.path.lexists(backup):
+        create(backup, old)
+        sync_dir(folder)
+    replace(path, new)
+    if read(path) != new:
+        replace(path, old)
+        raise Refused("cmdline.txt reads back differently, the old text was written again")
+    return True
+
+
+def memory(undo, folder=FOLDER, run=None, is_mount=os.path.ismount):
+    if undo:
+        if not os.path.isfile(os.path.join(folder, BACKUP)) or not change(folder, remove_word, is_mount):
+            print("Nothing to undo.")
+        else:
+            print("Removed %s from %s/cmdline.txt." % (WORD, folder))
+            print("Now type: sudo reboot")
+        return
+    if not change(folder, add_word, is_mount):
+        print("Nothing to do: cmdline.txt already switches memory control on.")
+        print("If you have not restarted since, type: sudo reboot")
+        return
+    print("Added %s to %s/cmdline.txt." % (WORD, folder))
+    limits = service_limits(run or command)
+    if limits:
+        print("Own memory limits of these services start to count: " + ", ".join(limits))
+    print("Now type: sudo reboot")
+    print("Undo: sudo sh /root/claude/install.sh memory undo")
+    print("After the reboot, install.sh check tells whether it worked.")
+    print("If the Pi does not start: put the card into a computer and copy")
+    print("%s over cmdline.txt." % BACKUP)
+
+
+# ----- check
+
+def command(args):
+    """(exit code, output) of a program that only reads; None when it is missing."""
+    program = args[0]
+    if not program.startswith("/"):
+        found = [os.path.join("/", d, program) for d in PATHS]
+        program = next((p for p in found if os.access(p, os.X_OK)), None)
+    if not program or not os.access(program, os.X_OK):
+        return None
+    try:
+        done = subprocess.run([program, *args[1:]], env=CLEAN_ENV, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, errors="replace", timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return (1, "")
+    return (done.returncode, done.stdout)
+
+
+def output(run, args):
+    done = run(args)
+    return done[1] if done and done[0] == 0 else None
+
+
+def parsed(text, kind):
+    try:
+        data = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, kind) else None
+
+
+def service_limits(run):
+    text = output(run, ["systemctl", "show", "*.service", "-p", "Id", "-p", "MemoryMax",
+                        "-p", "MemoryHigh"]) or ""
+    names = []
+    for block in text.split("\n\n"):
+        values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+        if any(values.get(k, "infinity") not in ("", "infinity") for k in ("MemoryMax", "MemoryHigh")):
+            names.append(values.get("Id", "?"))
+    return names
+
+
+def docker_names(run, *args):
+    text = output(run, [*DOCKER, *args])
+    return None if text is None else [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def collect(run=command, root="/"):
+    def path(name):
+        return os.path.join(root, name.lstrip("/"))
+
+    def text(name):
+        try:
+            with open(path(name), encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return ""
+
+    def free(name):
+        where = path(name)
+        while not os.path.exists(where) and where != os.path.dirname(where):
+            where = os.path.dirname(where)
+        try:
+            return shutil.disk_usage(where).free
+        except OSError:
+            return None
+
+    facts = {"machine": os.uname().machine,
+             "cgroup2": os.path.exists(path("sys/fs/cgroup/cgroup.controllers")),
+             "controllers": (text("sys/fs/cgroup/cgroup.controllers") or "").split()}
+    number = (text("proc/sys/user/max_user_namespaces") or "").strip()
+    facts["userns"] = int(number) if number.isdigit() else 0
+    facts["tools"] = {name: any(os.access(path(d + "/" + name), os.X_OK) for d in PATHS)
+                      for name in TOOLS}
+
+    info = None
+    if facts["tools"]["docker"]:
+        info = parsed(output(run, [*DOCKER, "info", "--format", "{{json .}}"]), dict)
+        if info and (info.get("ServerErrors") or not info.get("ServerVersion")):
+            info = None
+    facts["docker"] = info
+    facts.update(containers=None, images=None, volumes=None, networks=None, subnets=None)
+    if info:
+        facts["containers"] = docker_names(run, "ps", "--all", "--format", "{{.Names}}")
+        facts["images"] = docker_names(run, "images", "--format", "{{.Repository}}:{{.Tag}}")
+        facts["volumes"] = docker_names(run, "volume", "ls", "--format", "{{.Name}}")
+        facts["networks"] = docker_names(run, "network", "ls", "--format", "{{.Name}}")
+        if facts["networks"] is not None:
+            facts["subnets"] = []
+            for name in facts["networks"]:
+                config = parsed(output(run, [*DOCKER, "network", "inspect", name, "--format",
+                                             "{{json .IPAM.Config}}"]), (list, type(None)))
+                facts["subnets"] += [(name, c["Subnet"]) for c in config or [] if c.get("Subnet")]
+
+    facts["daemon"] = text("etc/docker/daemon.json")
+    facts["defaults"] = text("etc/default/docker") or ""
+
+    users, primary = {}, []
+    for line in (text("etc/passwd") or "").splitlines():
+        parts = line.split(":")
+        if len(parts) > 3 and parts[2].isdigit():
+            users[parts[0]] = int(parts[2])
+            primary.append((parts[0], parts[3]))
+    facts["users"], facts["group"] = users, []
+    for line in (text("etc/group") or "").splitlines():
+        parts = line.split(":")
+        if len(parts) > 3 and parts[0] == "docker":
+            members = {m for m in parts[3].split(",") if m}
+            facts["group"] = sorted(members | {name for name, gid in primary if gid == parts[2]})
+    facts["subuid"] = text("etc/subuid") or ""
+    facts["subgid"] = text("etc/subgid") or ""
+
+    places = ["/var/lib"] + ([info["DockerRootDir"]] if info and info.get("DockerRootDir") else [])
+    facts["free"] = {name: free(name) for name in places}
+
+    facts["cmdline"] = text(FOLDER + "/cmdline.txt")
+    facts["booted"] = text("proc/cmdline") or ""
+    found = re.search(r"^MemTotal:\s+(\d+)", text("proc/meminfo") or "", re.M)
+    facts["ram"] = int(found.group(1)) // 1024 if found else None
+    facts["limits"] = service_limits(run)
+
+    routes = parsed(output(run, ["ip", "-json", "route", "show", "table", "all"]), list)
+    facts["routes"] = None if routes is None else [(r.get("dst", ""), r.get("dev", "?")) for r in routes]
+    try:
+        facts["links"] = os.listdir(path("sys/class/net"))
+    except OSError:
+        facts["links"] = []
+    done = run(["systemctl", "is-active", "nftables", "ufw", "firewalld"])
+    states = done[1].split() if done else []
+    facts["firewalls"] = [n for n, s in zip(("nftables", "ufw", "firewalld"), states) if s == "active"]
+    return facts
+
+
+def some(names):
+    text = ", ".join(n[:40] for n in names[:5])
+    return text + (" and %d more" % (len(names) - 5) if len(names) > 5 else "")
+
+
+def network(value):
+    try:
+        return ipaddress.ip_network(value, strict=False)
+    except ValueError:
+        return None
+
+
+def report_docker(facts, say):
+    info = facts["docker"]
+    if not info:
+        if facts["tools"]["docker"]:
+            say("stop", "Docker does not answer")
+        return
+    version = str(info.get("ServerVersion", ""))
+    major = version.split(".")[0]
+    if not major.isdigit() or int(major) < 26:
+        say("stop", "Docker %s is too old, 26 or newer is needed" % version[:20])
+    else:
+        say("ok", "Docker " + version[:20])
+    options = [str(o) for o in info.get("SecurityOptions") or []]
+    if not any(o.startswith("name=seccomp") for o in options) or any("unconfined" in o for o in options):
+        say("stop", "Docker runs without its seccomp filter")
+    if any(o.startswith("name=rootless") for o in options):
+        say("stop", "Docker runs rootless")
+    mapped = any(o.startswith("name=userns") for o in options)
+    foreign = []
+    for kind in ("containers", "images", "volumes", "networks"):
+        if facts[kind] is None:
+            say("stop", "cannot list Docker's " + kind)
+            continue
+        names = [n for n in facts[kind] if not n.startswith(PREFIX)
+                 and not (kind == "networks" and n in ("bridge", "host", "none"))]
+        if names:
+            foreign.append(kind)
+            level = "note" if mapped or kind == "networks" else "stop"
+            say(level, "Docker's user mapping would hide these %s: %s" % (kind, some(names)))
+    if not foreign:
+        say("ok", "nothing else in Docker")
+
+
+def report_daemon(facts, say):
+    if facts["daemon"] is None:
+        say("ok", "no daemon.json")
+    else:
+        data = parsed(facts["daemon"], dict)
+        if data is None:
+            say("stop", "/etc/docker/daemon.json is not readable JSON")
+        else:
+            say("note", "daemon.json sets: " + (some(sorted(data)) or "nothing"))
+            if data.get("iptables") is False:
+                say("stop", "daemon.json: iptables is false")
+            if "tcp" in str(data.get("hosts", "")):
+                say("stop", "daemon.json: Docker listens on the network (tcp)")
+            if data.get("userns-remap", "default") != "default":
+                say("stop", "daemon.json: userns-remap is not default")
+    if re.search(r"^\s*DOCKER_OPTS\s*=", facts["defaults"], re.M):
+        say("note", "/etc/default/docker sets DOCKER_OPTS")
+    if "claudebot" in facts["group"]:
+        say("stop", "claudebot is in the group docker: that equals root")
+    others = [n for n in facts["group"] if n != "claudebot"]
+    if others:
+        say("note", "members of the group docker: " + some(others))
+
+
+def report_memory(facts, say):
+    for place, free in facts["free"].items():
+        if free is None:
+            say("stop", "cannot read the free space at " + place)
+        else:
+            level = "stop" if free < 10 * GB else "note" if free < 20 * GB else "ok"
+            say(level, "%d GB free at %s" % (free // GB, place))
+    active = "memory" in facts["controllers"]
+    if active:
+        say("ok", "memory control is on")
+    elif enabled(facts["booted"].split()):
+        say("stop", "memory control: this kernel ignores " + WORD)
+    elif enabled((facts["cmdline"] or "").split()):
+        say("note", "memory control is off until you reboot")
+    else:
+        say("note", "memory control is off: type install.sh memory")
+    if facts["ram"] is None or facts["ram"] < 7500:
+        say("note", "less than 7500 MB RAM")
+    if not active and facts["limits"]:
+        say("note", "limits that do nothing today: " + some(facts["limits"]))
+
+
+def report_networks(facts, say):
+    own = [n for n in facts["networks"] or [] if n.startswith(PREFIX)]
+    clashes = []
+    if facts["routes"] is None:
+        say("stop", "cannot read the routes")
+    for bridge, subnet in zip(BRIDGES, SUBNETS):
+        wanted = network(subnet)
+        used = [(dst, dev) for dst, dev in facts["routes"] or []
+                if not (dev in BRIDGES and PREFIX + dev[3:] in own)]
+        used += [(dst, "Docker network " + name) for name, dst in facts["subnets"] or []
+                 if not name.startswith(PREFIX)]
+        for dst, where in used:
+            other = network(dst)
+            if other and other.version == 4 and other.prefixlen and other.overlaps(wanted):
+                clashes.append((bridge, where))
+    for bridge, where in sorted(set(clashes)):
+        say("stop", "the subnet of %s is already used by %s" % (bridge, where))
+    for bridge in BRIDGES:
+        if bridge in facts["links"] and PREFIX + bridge[3:] not in own:
+            say("stop", "an interface %s exists without its Docker network" % bridge)
+    if not clashes and facts["routes"] is not None:
+        say("ok", "the two subnets are free")
+    if facts["firewalls"]:
+        say("note", "other firewall services run: " + ", ".join(facts["firewalls"]))
+
+
+def ranges(text):
+    found = []
+    for line in text.splitlines():
+        parts = line.strip().split(":")
+        if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            found.append((int(parts[1]), int(parts[1]) + int(parts[2]), parts[0]))
+    return sorted(found)
+
+
+def report_users(facts, say):
+    users = facts["users"]
+    if "claudebot" in users:
+        say("ok", "user claudebot exists")
+    else:
+        say("stop", "user claudebot is missing")
+    if "termbot" not in users:
+        say("note", "user termbot is missing")
+    for name in ("claudebot-kb", "dockremap"):
+        if name not in users:
+            say("ok", "user %s is created later" % name)
+    for kind in ("subuid", "subgid"):
+        end, owner = 0, ""
+        for first, last, name in ranges(facts[kind]):
+            if first < end:
+                say("stop", "/etc/%s: ranges of %s and %s overlap" % (kind, owner[:30], name[:30]))
+            if last > end:
+                end, owner = last, name
+            inside = sorted(u for u, uid in users.items() if first <= uid < last)
+            if inside:
+                say("stop", "/etc/%s: the range of %s holds users: %s" % (kind, name[:30], some(inside)))
+
+
+def report(facts):
+    lines = []
+
+    def say(level, text):
+        lines.append((level, text))
+
+    say("note", "containers cannot be switched on in this version yet")
+    if facts["machine"] not in ("aarch64", "x86_64"):
+        say("stop", "processor %s is not supported" % facts["machine"])
+    if not facts["cgroup2"]:
+        say("stop", "cgroup v2 is missing")
+    if facts["userns"] <= 0:
+        say("stop", "user namespaces are switched off")
+    for name, package in TOOLS.items():
+        if not facts["tools"].get(name):
+            say("stop", "%s is missing (package %s)" % (name, package))
+    report_docker(facts, say)
+    report_daemon(facts, say)
+    report_memory(facts, say)
+    report_networks(facts, say)
+    report_users(facts, say)
+    return lines
+
+
+def check(facts):
+    lines = report(facts)
+    for level, text in lines:
+        print("%-6s%s" % (level, text))
+    stops = sum(level == "stop" for level, _ in lines)
+    print("Ready for containers: " + ("yes" if not stops else
+          "no, %d point%s to solve" % (stops, "" if stops == 1 else "s")))
+    return 2 if stops else 0
+
+
+def main(argv):
+    try:
+        if argv == ["check"]:
+            return check(collect())
+        if argv in (["memory"], ["memory", "undo"]):
+            memory(len(argv) == 2)
+            return 0
+        raise Refused("use: check, memory, memory undo")
+    except (Refused, OSError) as error:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

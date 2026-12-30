@@ -8,6 +8,13 @@ python3 -m unittest discover -s tests
 
 - `test_updater.py`: the root updater with a local Git repository; paths, `systemctl`
   and the clock are passed to the constructor. Also the client side in `bot/updates.py`.
+- `test_setup.py` (`system/claudebot-setup` and the new words of `install.sh`),
+  `test_firewall.py` (`system/claudebot-firewall`; the real load only where an own
+  network namespace is allowed) and `test_container.py`
+  (`system/claudebot-container` with a fake Docker, the units' constants and the
+  Dockerfiles). Real Docker is not covered, and the container parts are not
+  installed or used yet.
+- `test_kb.py`: the knowledge base `bot/kb.py` on its own.
 - `test_repo.py`: syntax, `systemd-analyze verify`, and a search for private data
   and non-English text.
 - `test_bot.py` compiles `bot.py` once into a temporary folder and every started
@@ -68,6 +75,8 @@ python3 -m unittest discover -s tests
 - Fewer chats near a limit: `ParallelPureTests` (levels, waiting order, due jobs)
   and `SlotStateTests` (places, open requests), both in process, and `LevelTests`
   (stored usage, waiting text, `Run first`, open questions, `Stop`, restart).
+- Task list and progress: `TaskPageTests`, `WhereLineTests` and `TaskProgressTests`
+  (progress line, first message of a task chat, usual check time, run log).
 - Commits: `CommitTapTests` (files on the card, quiet run, `Correct, commit and
   push`), `CommitMatterTests` (one question per project, `[[commit]]`, step
   line), `CommitShownTests` (a tap covers what was shown, deleted chats),
@@ -77,6 +86,26 @@ python3 -m unittest discover -s tests
 - `StageTableTests` (step line), `NeedsCountTests` (what is counted),
   `AskAgainTests` (question sent again) and `RefreshTests` (menu updates itself;
   `REFRESH_*` shortened).
+- Progress page: `ProgressPurePageTests` (bar, percent, colours, in process) and
+  `ProgressPageTests`.
+- Keyboard numbers: `KeyPureTests` (labels, colours, text), `KeyNumberTests`
+  (replacement by a running bot), `KeyRenewTests` (hold times, gap, old message)
+  and `KeyLeftoverTests` (stop before the deletion, working chats only, a silent
+  chat on the Progress page).
+- Knowledge base: `KnowledgeTests`, `KnowledgeMissingTests` and
+  `KnowledgeUnitTests` (runs and service), on a copy of `bot.py` beside a small
+  fake `kb.py` (`die` and `broken` in its folder crash it or keep it from
+  starting). What the bot notes and shows is tested against `fake_kb.py`, which
+  stands in for the admin socket while the bot's own `kb.py` only waits
+  (`WithFakeKb`): `RoadmapLabelTests` (terms and areas), `AuditChangeTests` and
+  `AuditQueueTests` (in process), `AuditFlowTests` and `AuditPilotTests`
+  (`AUDIT_EVERY=0.1`), `KnowledgePureTests` (in process), `KnowledgeRunTests`
+  (what a message carries; a plain file in place of the socket is a service that
+  is down), `SaveQuestionTests` and `KnowledgeCheckTests` (what the checker
+  gets), `KnowledgePageTests` (pages, search, doubt, odd answers),
+  `KnowledgeButtonTests` (the limit of 10 buttons) and `KnowledgeDetailsTests`.
+  `KnowledgeRealTests` runs the real `kb.py` as the child of the bot
+  (`fake_claude.py`: `kbsave`, with `kbsave.json` it saves through the MCP server).
 - `fake_termbot.py`: a fake approval socket (off, hanging, invalid, refusing or
   dropping). The real term bot and the real Claude CLI are not covered.
 
