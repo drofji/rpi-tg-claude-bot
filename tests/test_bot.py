@@ -8699,6 +8699,55 @@ class PilotCase(TaskFlowCase):
         self.assertNotIn("autopilot", self.state()["config"]["projects"]["demo"]["values"])
 
 
+class ReviewNowTests(FeatureCase):
+    """The button on the statistics page, checked like every message."""
+
+    def test_review_from_the_statistics_page(self):
+        (self.tmp / "home/projects/rpi-tg-claude-bot").mkdir()
+        (self.tmp / "state" / "runs.jsonl").write_text("".join(
+            json.dumps({"time": time.time() - age * 86400, "role": "work", "outcome": "ok", "seconds": 60,
+                        "model": "claude-opus-5-6", "cost_usd": 0.1}) + "\n"
+            for age in (0, 8, 20) for _ in range(12)))
+        answer = self.tmp / "review.json"
+        answer.write_text(json.dumps({"ideas": []}))
+        self.start()
+        self.message("/menu")
+        self.sync()
+        for data, part in (("usage", "Usage"), ("stats:7", "Statistics")):
+            self.press(data, message_id=self.state()["nav"]["id"])
+            self.page(part)
+        self.assertIn("same as before", self.menu()[0])
+        self.tap_menu("Review now")
+        self.said("nothing new")
+        answer.write_text(json.dumps({"ideas": [{"title": "Show the median", "text": "Short."}]}))
+        self.press("stats:review", message_id=self.state()["nav"]["id"])
+        self.said("Show the median")
+        self.press("stats:review", message_id=self.state()["nav"]["id"])
+        self.said("decide the last review idea")
+
+
+class RunCostTests(FeatureCase):
+    """The CLI reports the cost of a resumed chat as a running total."""
+
+    def test_each_run_is_logged_with_its_own_cost(self):
+        self.start()
+        path = self.tmp / "state" / "runs.jsonl"
+
+        def lines():
+            return [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        for n, total in enumerate((9.09, 9.13, 0.5, None, 0.9, 1.0), 1):
+            given = self.tmp / "total.txt"
+            given.unlink(missing_ok=True)
+            if total is not None:
+                given.write_text(str(total))
+            self.message(f"question {n}")
+            self.wait(lambda: len([x for x in lines() if x["role"] == "work"]) == n, f"run {n}")
+        found = [x for x in lines() if x["role"] == "work"]
+        self.assertEqual([x["cost_usd"] for x in found], [9.09, 0.04, 0.5, None, None, 0.1])
+        self.assertEqual([x["total_cost_usd"] for x in found], [9.09, 9.13, 0.5, None, 0.9, 1.0])
+        self.assertEqual([v["cost_total"] for v in self.state()["sessions"].values()], [1.0])
+
+
 class LearningTests(InProcess, unittest.TestCase):
     """Statistics, the weekly self-review and no chains of ideas."""
 
@@ -8733,7 +8782,8 @@ class LearningTests(InProcess, unittest.TestCase):
         bot = self.bot
         now = int(time.time())
         found = bot.run_stats(self.lines(now), 7, now)
-        self.assertEqual(found["work"], {"runs": 11, "ok_percent": 91, "median_minutes": 2.0, "denials": 10})
+        self.assertEqual(found["work"], {"runs": 11, "ok_percent": 91, "median_minutes": 2.0, "denials": 10,
+                                         "limit": 0, "stopped": 0, "errors": 1})
         self.assertEqual(found["tasks"], {"first_checks": 10, "passed_first": 5, "reported_wrong": 1})
         self.assertEqual(found["router"], {"by_rule": 3, "by_model": 1, "asked": 1, "failed": 1,
                                            "wrong_rule": 1, "wrong_model": 2})
@@ -8790,6 +8840,201 @@ class LearningTests(InProcess, unittest.TestCase):
             bot.state["review"] = {}
             bot.review()
             self.assertEqual(bot.state["suggestions"], {})
+
+    def log(self, now, *groups):
+        """Writes runs.jsonl; a group is (count, age in days, fields)."""
+        self.bot.RUNS_FILE.write_text("".join(
+            json.dumps({"time": now - age * 86400, "role": "work", "project": "secretproject", **fields}) + "\n"
+            for count, age, fields in groups for _ in range(count)))
+
+    def page_of_statistics(self, days=7):
+        pages = []
+        with mock.patch.object(self.bot, "show", lambda text, rows=None, *a, **k: pages.append((text, rows))):
+            self.bot.show_stats(days)
+        return pages[0]
+
+    def test_pauses_and_stops_are_no_failures(self):
+        bot, now = self.bot, int(time.time())
+        self.log(now, (9, 0, {"outcome": "ok", "seconds": 120}), (1, 0, {"outcome": "error", "seconds": 120}),
+                 (20, 0, {"outcome": "limit", "seconds": 6000}), (3, 0, {"outcome": "stopped", "seconds": 120}),
+                 (2, 0, {}), (1, 0, {"outcome": "new kind"}))
+        work = bot.run_stats(bot.run_lines(), 7, now)["work"]
+        self.assertEqual((work["runs"], work["ok_percent"], work["median_minutes"]), (36, 90, 2.0))
+        self.assertEqual((work["limit"], work["stopped"], work["errors"]), (20, 3, 1))
+        text = self.page_of_statistics()[0]
+        for part in ("36 runs, 90% OK", "**Paused by the limit:** 20", "**Stopped by you:** 3", "**Errors:** 1"):
+            self.assertIn(part, text)
+        self.assertLessEqual(bot.height(text), 10)
+        self.assertEqual(bot.quotes(text), 1)
+        self.log(now, (12, 0, {"outcome": "stopped"}))
+        self.assertIn("12 runs, none finished", self.page_of_statistics()[0])
+
+    def test_models_and_their_cost(self):
+        bot, now = self.bot, int(time.time())
+        self.log(now, (6, 0, {"model": "claude-opus-5-6", "cost_usd": 0.5, "seconds": 60}),
+                 (1, 0, {"model": "claude-opus-5-6", "seconds": 60}),
+                 (1, 0, {"model": "claude-opus-5-6", "cost_usd": True}),
+                 (1, 0, {"model": "claude-opus-5-6", "cost_usd": -3}),
+                 (1, 0, {"model": "claude-opus-5-6", "cost_usd": float("nan")}),
+                 (1, 0, {"model": "claude-opus-5-6", "cost_usd": float("inf")}),
+                 (4, 0, {"model": "sonnet"}), (2, 0, {"model": "bad name\n**x**"}), (1, 0, {"model": 5}))
+        models = bot.run_stats(bot.run_lines(), 7, now)["models"]
+        self.assertEqual(list(models), ["claude-opus-5-6", "sonnet", "other"])
+        self.assertEqual(models["claude-opus-5-6"],
+                         {"runs": 11, "median_minutes": 1.0, "cost_usd": 3.0, "without_cost": 5})
+        self.assertEqual((models["sonnet"]["cost_usd"], models["sonnet"]["without_cost"]), (None, 4))
+        text = self.page_of_statistics()[0]
+        for part in ("**Models:** opus-5-6 11, sonnet 4, +1", "about $3.00, 5 without cost", "cost unknown",
+                     "not a bill"):
+            self.assertIn(part, text)
+        self.assertNotIn("bad name", text)
+
+    def test_the_cost_of_one_run(self):
+        cost = self.bot.run_cost
+        for given, expected in (((None, 2, True), (None, 2)), ((float("nan"), 2, True), (None, 2)),
+                                ((-1, 2, False), (None, 2)), ((True, None, False), (None, None)),
+                                ((3, None, False), (3, 3)), ((3, 9, False), (3, 3)), ((0, 2, True), (0, 2)),
+                                ((3, None, True), (None, 3)), ((3, "x", True), (None, 3)),
+                                ((3, float("inf"), True), (None, 3)), ((9.13, 9.09, True), (0.04, 9.13)),
+                                ((2, 2, True), (0, 2)), ((1, 5, True), (1, 1))):
+            with self.subTest(given):
+                self.assertEqual(cost(*given), expected)
+
+    def test_old_totals_are_not_summed(self):
+        bot, now = self.bot, int(time.time())
+        self.log(now, (12, 0, {"model": "sonnet", "total_cost_usd": 9.0}))
+        found = bot.run_stats(bot.run_lines(), 7, now)["models"]["sonnet"]
+        self.assertEqual((found["cost_usd"], found["without_cost"]), (None, 12))
+
+    def test_the_period_before(self):
+        bot, now = self.bot, int(time.time())
+        current = (10, 0, {"outcome": "ok", "seconds": 60})
+        before = (8, 8, {"outcome": "ok", "seconds": 180}), (2, 8, {"outcome": "error", "seconds": 180})
+        self.log(now, current, *before)    # the log does not reach back far enough
+        self.assertIsNone(bot.previous_stats(bot.run_lines(), 7, now))
+        self.assertNotIn("point", self.page_of_statistics()[0])
+        self.log(now, current, *before, (1, 20, {}))
+        found = bot.previous_stats(bot.run_lines(), 7, now)
+        self.assertEqual((found["work"]["runs"], found["work"]["ok_percent"]), (10, 80))
+        text = self.page_of_statistics()[0]
+        for part in ("100% OK, \u2191 20 points", "1.0 min (before 3.0 min)", "**Before:** 10 runs, 80% OK"):
+            self.assertIn(part, text)
+        self.log(now, current, (9, 8, {"outcome": "ok"}), (1, 20, {}))    # too few before
+        self.assertIsNone(bot.previous_stats(bot.run_lines(), 7, now))
+        self.log(now, (10, 7, {"outcome": "ok"}), (1, 20, {}))    # on the border: counted once
+        self.assertEqual(bot.run_stats(bot.run_lines(), 7, now)["work"]["runs"], 10)
+        self.assertEqual(bot.run_stats(bot.run_lines(), 7, now - 7 * 86400, at_end=False)["work"]["runs"], 0)
+        for share, words in ((10, "same as before"), (9, "\u2193 10 points")):
+            self.log(now, (share, 0, {"outcome": "ok"}), (10 - share, 0, {"outcome": "error"}),
+                     (10, 8, {"outcome": "ok"}), (1, 20, {}))
+            self.assertIn(words, self.page_of_statistics()[0])
+
+    def test_review_now_needs_the_project(self):
+        bot = self.bot
+        self.assertIn("stats:review", str(self.page_of_statistics()[1]))
+        shutil.rmtree(self.own)
+        self.assertNotIn("stats:review", str(self.page_of_statistics()[1]))
+        bot.review_now()
+        self.assertIn("Review needs the project", self.sent[-1])
+
+    def asked(self):
+        """Presses "Review now" and returns what was said, once the review is over."""
+        bot = self.bot
+        del self.sent[:]
+        bot.review_now()
+        self.assertTrue(bot.review_busy.acquire(timeout=5))
+        bot.review_busy.release()
+        return list(self.sent)
+
+    def manual(self):
+        bot = self.bot
+
+        def send(text, rows=None, about=None, ids=None, **kwargs):
+            self.sent.append(text)
+            if ids is not None:
+                ids.append(len(self.sent))
+            return {"message_id": len(self.sent)}
+        mock.patch.object(bot, "send", send).start()
+        mock.patch.object(bot, "replace", lambda i, text, *a, **k: self.sent.append(text) or True).start()
+        mock.patch.object(bot, "quiet", lambda *a, **k: {}).start()
+        self.log(int(time.time()), (10, 0, {"outcome": "ok"}))
+
+    def test_review_now_is_refused(self):
+        bot, now = self.bot, time.time()
+        self.manual()
+        calls = []
+        mock.patch.object(bot, "call_model", lambda *a: calls.append(a)).start()
+        bot.review_busy.acquire()
+        bot.review_now()
+        self.assertIn("already running", self.sent[-1])
+        bot.review_busy.release()
+        bot.state["limit_pause"] = {"five_hour": now + 3600}
+        self.assertIn("paused until", self.asked()[0])
+        bot.state["limit_pause"] = {}
+        bot.state["jobs"] = [{"kind": "limit"}]
+        self.assertIn("still wait for a usage limit", self.asked()[0])
+        bot.state["jobs"] = []
+        self.log(int(now), (9, 0, {"outcome": "ok"}), (5, 31, {"outcome": "ok"}))
+        self.assertIn("(9 of 10 runs in 30 days)", self.asked()[0])
+        self.log(int(now), (10, 0, {"outcome": "ok"}))
+        bot.state["suggestions"]["a"] = {"project": bot.SUGGEST_ALSO, "title": "old", "status": "open",
+                                         "source": "review", "at": now, "sid": None, "shown": True}
+        self.assertIn("Needs you", self.asked()[0])
+        self.assertEqual(calls, [])
+
+    def test_review_now_always_answers(self):
+        bot = self.bot
+        self.manual()
+        bot.add_suggestion(bot.SUGGEST_ALSO, "Known already", "t")
+        answers = [({"ideas": []}, "nothing new"), ({"ideas": [{"title": "Known already", "text": "t"}]},
+                                                   "nothing new"),
+                   (None, "did not work"), (RuntimeError("x"), "did not work")]
+        for answer, words in answers:
+            def model(*args):
+                if isinstance(answer, Exception):
+                    raise answer
+                return answer, 0.01
+            mock.patch.object(bot, "call_model", model).start()
+            said = self.asked()    # works with the weekly setting off
+            self.assertEqual(len(said), 2, said)    # the wait and its one answer
+            self.assertIn("Reviewing", said[0])
+            self.assertIn(words, said[1])
+        with mock.patch.object(bot, "send_idea", side_effect=RuntimeError("x")):
+            mock.patch.object(bot, "call_model", lambda *a: ({"ideas": [{"title": "Lost", "text": ""}]}, 0)).start()
+            self.assertIn("did not work", self.asked()[-1])
+
+    def test_a_double_tap_is_one_review_and_the_new_idea_shows(self):
+        bot, now = self.bot, time.time()
+        self.manual()
+        bot.state["suggestions"]["a"] = {"project": "secretproject", "title": "An older one", "text": "",
+                                         "status": "open", "at": now, "sid": None, "shown": False}
+        calls, go = [], threading.Event()
+
+        def model(*args):
+            calls.append(args)
+            go.wait(5)
+            return {"ideas": [{"title": "Show the median", "text": "t"}, {"title": "A night mode", "text": ""}]}, 0
+        mock.patch.object(bot, "call_model", model).start()
+        bot.review_now()
+        bot.review_now()
+        go.set()
+        self.assertTrue(bot.review_busy.acquire(timeout=5))
+        bot.review_busy.release()
+        self.assertEqual(len(calls), 1)
+        cards = [t for t in self.sent if "\U0001f4a1" in t]
+        self.assertEqual(len(cards), 1, self.sent)
+        self.assertIn("Show the median", cards[0])
+        self.assertIn("1 more in Needs you", cards[0])
+        given = json.loads(calls[0][1])
+        self.assertIsNone(given["7"]["previous"])
+        for text in ("secretproject", bot.SUGGEST_ALSO, "An older one"):
+            self.assertNotIn(text, calls[0][1])
+        bot.set_value(None, "review", "weekly")
+        bot.state["suggestions"].clear()
+        with mock.patch.object(bot, "pilot_why", lambda: "nothing"), \
+                mock.patch.object(bot, "pilot_gate", lambda cost: ""):
+            self.log(int(now), (40, 0, {"outcome": "ok"}))
+            self.assertFalse(bot.review_due(time.time()))    # not right after a manual one
 
     def test_no_chains_and_the_rule_for_sessions(self):
         bot = self.bot

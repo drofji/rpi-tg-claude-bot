@@ -686,21 +686,40 @@ project 100, reason 200, description 1000 characters, 10 commands of 2000.
 
 ## Statistics and self-review
 
-`📊 Usage` → `📈 Statistics` shows the last 7 or 30 days: runs (share that ended
-well, median time, denials), tasks (passed at the first check, reported wrong),
-the choice of the chat (by rule, by model, asked, wrong chat) and the
-autopilot (done, stuck, points of the 5-hour window per task). A group with
-fewer than 10 samples says `too few`. Only a model's choice has a
-`↩️ Wrong chat` button, so the rules' count stays 0.
+`📊 Usage` → `📈 Statistics` shows the last 7 or 30 days:
 
-`Weekly self-review` (Settings → Chats, common, off by default) makes
-one short Sonnet call without tools at most once a week, after 30 new runs, when
-the limits allow it and the autopilot has nothing to start. It reads only the
-numbers of the statistics, no texts or names, and may offer at most 2 ideas for
-the bot; this needs the bot's own repository as a project
-(`rpi-tg-claude-bot`). Nothing is added or started without your tap. A chat
-working on a task that came from an idea cannot suggest further ideas for the
-bot.
+- Work: runs and the share that ended well. Runs paused by a usage limit or
+  stopped by you do not count as failures and are listed on their own, as are
+  errors and denials. The median time leaves out paused runs. The change in
+  points against the 7 or 30 days before appears once the run log reaches back
+  that far and that period had at least 10 runs.
+- Models: runs, median time and cost per main model. The cost is an estimate at
+  API prices, not a bill, and includes the helpers of those runs. The cost of
+  runs logged before 0.26.0 is unknown.
+- Tasks (passed at the first check, reported wrong), the choice of the chat (by
+  rule, by model, asked, wrong chat) and the autopilot (done, stuck, points of
+  the 5-hour window per task).
+
+A group with fewer than 10 samples says `Not enough data yet`. Only a model's
+choice has a `↩️ Wrong chat` button, so the rules' count stays 0.
+
+A review is one short Sonnet call without tools. It reads only these numbers
+(with the model names), no texts or project names, and may offer at most 2 ideas
+for the bot; this needs the bot's own repository as a project
+(`rpi-tg-claude-bot`) without a tracker of its own. Nothing is added or started
+without your tap. It starts in two ways:
+
+- `Weekly self-review` (Settings → Chats, common, off by default): at most once
+  a week, after 30 new runs, when the limits allow it and the autopilot has
+  nothing to start. It stays silent if there is nothing new.
+- `Review now` on the statistics page: at once, whatever the setting says. It
+  always answers: the new idea, nothing new, or that it did not work. It does
+  not start while a review runs, while a usage limit pauses the bot, with fewer
+  than 10 runs in 30 days, or while the last review idea is undecided. The
+  weekly review then waits a week again.
+
+A chat working on a task that came from an idea cannot suggest further ideas for
+the bot.
 
 ## Usage limits
 

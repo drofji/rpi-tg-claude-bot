@@ -35,6 +35,10 @@ if args[:2] == ["-p", "/usage"]:
 if "--json-schema" in args:
     folder = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
     model, asked = args[args.index("--model") + 1], json.loads(sys.stdin.read())
+    if "message" not in asked:    # the self-review: review.json is its answer
+        answer = json.loads((folder / "review.json").read_text())
+        print(json.dumps({"type": "result", "total_cost_usd": 0.001, "structured_output": answer}))
+        sys.exit(0)
     with open(folder / "route.log", "a") as log:
         log.write(json.dumps({"args": args, "model": model, "input": asked, "env": sorted(os.environ),
                               "cwd": os.getcwd(), "pid": os.getpid()}) + "\n")
@@ -335,10 +339,12 @@ if words.startswith("/compact") or "autocompact" in words:
     emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
 # "scripted …" answers with the text a test put into answer.txt.
 script = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answer.txt")
+total = script.with_name("total.txt")    # the running total of the chat, if a test sets one
 emit(type="result", is_error=False,
      result=script.read_text() if words.startswith("scripted") else f"answer to {words}",
      **({"num_turns": 2, "total_cost_usd": 0.25, "usage": {"input_tokens": 3, "output_tokens": 7}}
         if "cost" in words.split() else {}),
+     **({"total_cost_usd": float(total.read_text())} if total.exists() else {}),
      **({"permission_denials": [{"tool_name": "Bash"}]} if "denials" in words.split() else {}))
 if "hang" in words:
     # a background process that keeps stdout open
