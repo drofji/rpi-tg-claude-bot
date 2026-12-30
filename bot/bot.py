@@ -1224,7 +1224,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.26.0"
+__version__ = "0.26.1"
 REQUIRES_SYSTEM = 1
 
 
@@ -1535,7 +1535,7 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: tasks, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.26.0**
+WHATS_NEW = """**What's new in 0.26.1**
 Statistics: costs per model.
 Change against the period before.
 Pauses and stops are no failures.
@@ -8238,8 +8238,9 @@ def show_tasks(page=0):
     show(text, rows + nav + [back()], page=("tasks", f"tasks:{page}"))
 
 
-def chat_rows(sid):
-    """The buttons of a chat, only those that apply."""
+def chat_rows(sid, started=False):
+    """The buttons of a chat, only those that apply. started: it was just created or given a task,
+    so only what matters now; the rest is there when the chat is opened from the list."""
     with lock:
         project = state["sessions"][sid]["project"]
         working = sid in running
@@ -8262,6 +8263,8 @@ def chat_rows(sid):
     binding = task_binding(sid)
     if binding and binding["phase"] == "plan":
         rows.append([("✅ End planning", f"rmq:{key(project)}:{binding['id']}")])
+    if started:
+        return rows + [back()]
     git = [("💾 Commit", f"gc:{key(project)}")] if is_repo(project) else []
     with lock:
         noted = last_details(sid) and sum(map(len, rows)) + len(git) < 5    # a menu has at most 10
@@ -8273,9 +8276,9 @@ def chat_rows(sid):
     return rows + [back()]
 
 
-def chat_page(sid, text):
+def chat_page(sid, text, started=False):
     """The page of a chat with the given text."""
-    show(f"{text}\n{footer(sid)}", chat_rows(sid), page=f"use:{sid}", about=sid)
+    show(f"{text}\n{footer(sid)}", chat_rows(sid, started), page=f"use:{sid}", about=sid)
     return True
 
 
@@ -9214,7 +9217,7 @@ def bring_requests(sid):
         threading.Thread(target=lambda: [present(rid, again=True) for rid in found], daemon=True).start()
 
 
-def show_session(sid, last=None, note=""):
+def show_session(sid, last=None, note="", started=False):
     if sid not in state["sessions"]:
         return notice("This chat is gone.")
     with lock:
@@ -9224,7 +9227,7 @@ def show_session(sid, last=None, note=""):
         last = last or used_at(s)
         working = sid in running
     head = tile(f"💬 **{bare(label(sid))}**", session_status(sid, last))
-    chat_page(sid, tucked(head, note or last_exchange(sid), room=MAX_LINES - 1))
+    chat_page(sid, tucked(head, note or last_exchange(sid), room=MAX_LINES - 1), started)
     if working:
         bring_requests(sid)
 
@@ -9407,7 +9410,7 @@ def show_new(page=0):
 
 def new_in_project(project):
     sid = new_session(project)
-    show_session(sid, note=f"➕ New chat in **{bare(project)}**. What should Claude do?")
+    show_session(sid, note=f"➕ New chat in **{bare(project)}**. What should Claude do?", started=True)
 
 
 def recent_waiting():
@@ -11318,7 +11321,7 @@ def roadmap_discuss(project, task_id):
     if not task:
         return roadmap_show(project, note="This task is gone.")
     sid = new_session(project)
-    chat_page(sid, f"💬 New chat in **{bare(project)}** to discuss #{task['id']}.")
+    chat_page(sid, f"💬 New chat in **{bare(project)}** to discuss #{task['id']}.", started=True)
     submit(sid, styled(sid, f"Discuss issue #{task['id']} of this project: {task['title']}\n{DISCUSS}."))
 
 
@@ -11517,7 +11520,7 @@ def roadmap_survey(project, task_id, change=""):
     sid = bind_session(project, task["id"], "plan")    # locked before anything can run
     roadmap_planning(path, task["id"])
     if getattr(view, "edit", None):    # tapped on a page
-        chat_page(sid, f"📝 Planning #{task['id']} in **{bare(project)}**. No file changes yet.")
+        chat_page(sid, f"📝 Planning #{task['id']} in **{bare(project)}**. No file changes yet.", started=True)
     prompt = f"Change the plan of task #{task['id']}: {change}" if change \
         else f"Plan task #{task['id']}: {task['title']}"
     submit(sid, styled(sid, prompt))
@@ -11548,7 +11551,7 @@ def roadmap_go(project, task_id, digest, approve, start):
     sid = bind_session(project, task["id"], "work")
     finish_card(f"✅ Started in {project}: #{task['id']} {task['title']}")
     if getattr(view, "edit", None):    # tapped on a page, not on the card
-        chat_page(sid, f"▶️ Started #{task['id']} in **{bare(project)}**.")
+        chat_page(sid, f"▶️ Started #{task['id']} in **{bare(project)}**.", started=True)
     submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"), origin="bot")
 
 

@@ -4966,6 +4966,17 @@ class NavigationTests(MenuCase):
         self.tap_menu("Back")
         self.page("Chats</b>")
 
+    def test_a_new_chat_has_only_what_matters_now(self):
+        self.begin()
+        self.say("\u2795 New", "In which project?")
+        self.tap_menu("demo")
+        self.page("New chat in <b>demo")
+        self.assertEqual(self.data(), [["bk:menu"]])
+        sid = self.state()["current"]
+        self.press(f"use:{sid}", message_id=self.state()["menu"])
+        self.wait(lambda: f"retitle:{sid}" in sum(self.data(), []), "all buttons")
+        self.assertIn(f"del:{sid}", sum(self.data(), []))
+
     def test_after_a_restart(self):
         self.begin()
         self.say("\U0001f4ac Chats", "Chats</b>")

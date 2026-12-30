@@ -125,6 +125,8 @@ place, `⬅️ Back` returns to where you came from.
 - **A chat:** its state and last exchange; what applies of `▶️ Continue`,
   `⛔ Stop`, the open question, `✅ End planning`, `💾 Commit`, `📜 History`,
   `✏️ Rename`, `📁 Project` and `🗑 Delete`.
+  A chat that was just created shows none of these yet, only what matters now
+  (for example `⛔ Stop`); open it from `💬 Chats` for the rest.
 - **📁 Projects:** 6 a page and `➕ New project` (local folder, Git or clone).
 - **A project:** up to 3 chats, `💬 All chats`, `➕ New here`, `🗺 Tasks`,
   `🌿 Git`, `⚙️ Settings`, `💡 Tips`.
