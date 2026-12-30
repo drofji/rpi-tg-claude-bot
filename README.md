@@ -35,6 +35,8 @@ Telegram chat. The bot serves exactly one Telegram user.
 - Commands only you may run can go to a term bot for your approval
   ([Commands to the term bot](#commands-to-the-term-bot)).
 - Work modes: Auto, Edit files only, Plan only. Stop at any time.
+- The work message shows whether Claude is still alive; a chat without a signal
+  is restarted, at most twice, or you are only told ([Progress](#progress)).
 - Prompt styles, built in or your own.
 - 5-hour and weekly usage with the time until reset.
 - Messages for later (`Later`, `/in`, `/at`); near or at a usage limit messages
@@ -110,9 +112,10 @@ if they are ever missing.
 Everything else is one menu message with buttons under it. A tap edits it in
 place, `⬅️ Back` returns to where you came from.
 
-- **Menu:** the active chat, running chats and limits; `🗺 Tasks`, `📁 Projects`,
-  `🌙 Autopilot`, `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. A Stop button
-  appears only while something runs and says what it stops.
+- **Menu:** how many chats are running and the limits; `🗺 Tasks`, `📁 Projects`,
+  `🌙 Autopilot`, `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. It names no
+  single chat and has no Stop button: stop in the chat itself, under its work
+  message, or with `/stop`.
 - **🔔 Needs you:** open requests and questions (also those with answer
   buttons), plans to approve, tasks to check or commit (one commit per project),
   kept messages, offers, interrupted chats (the entry only opens the chat) and a
@@ -122,7 +125,8 @@ place, `⬅️ Back` returns to where you came from.
   this page update themselves, silently.
 - **💬 Chats:** grouped by project, the most recently used project first, 6 a
   page. **➕ New:** pick a project, then write.
-- **A chat:** its state and last exchange; what applies of `▶️ Continue`,
+- **A chat:** its state (while it works also the
+  [status line](#progress)) and last exchange; what applies of `▶️ Continue`,
   `⛔ Stop`, the open question, `✅ End planning`, `💾 Commit`, `📜 History`,
   `✏️ Rename`, `📁 Project` and `🗑 Delete`.
   A chat that was just created shows none of these yet, only what matters now
@@ -161,7 +165,8 @@ Limits show below the text only from 80 %. Errors start with `⚠️` and offer
 `🔁 Retry`. After `Retry`, `▶️ Continue` or `🔁 Send again` the message stays,
 ends with a line such as `🔁 Retried` and has no buttons any more.
 
-A message takes at most 10 lines of a phone (estimated at 40 characters a line).
+A message takes at most 10 lines of a phone (estimated at 40 characters a line),
+a permission request at most 20.
 A longer answer shows its beginning, then one collapsed part that opens with a
 tap, then its closing question. Code that does not fit at the top is inside that
 part and still copies with a tap. Pages work the same way: what matters stays in
@@ -240,9 +245,11 @@ target; it never starts commands or approvals.
 
 - If it is unsure, the bot asks `📍 Where does this belong?` and keeps the
   message until you choose.
-- A message that went to another chat than the active one can be moved with
+- A message whose chat was chosen by a rule or by the model can be moved with
   `↩️ Wrong chat`, below its progress message and later in `Details` of the
-  answer. A queued one is removed from the wrong chat, a task running for it
+  answer. If it stayed in the open chat, the button is in `Details` only. A
+  reply and a chat you picked yourself have none. An album or a split text moves
+  as a whole. A queued one is removed from the wrong chat, a task running for it
   alone is stopped. Otherwise that chat has already worked on it and its changes
   stay. Several such messages taken together are moved together.
 - A file without a caption waits for your next words.
@@ -263,7 +270,8 @@ by a usage limit, interrupted or idle), your last message and Claude's last
 answer, both shortened (`📜 History` shows more). Open questions of a working
 chat move below it. In lists `⏳` marks a working chat, `❓` one that needs you,
 `✅` the active one and `💬` any other; a chat of a task also shows its number
-and status. Lists are grouped by project; in each project working chats come
+and status. A working chat that is overdue also shows `no signal` and the
+minutes. Lists are grouped by project; in each project working chats come
 first, then those that need you, and lines below count them.
 
 `➕ New` asks for the project (with only one it starts at once). A message, file
@@ -328,6 +336,9 @@ messages keep a short last line, further parts of a card only lose buttons.
 `📁 Projects` → project → `⚙️ Settings`. It lists what differs from the
 common settings; in its groups `📌` marks a value only this project has.
 `Use the common value` and `Reset all to common` go back.
+
+`Chats` → `Long tasks` holds `Chat without a signal` (`restart it` or
+`only tell me`, see [Progress](#progress)) and `Longest task time`.
 
 Git settings (commit and push: when asked, when work is finished or never;
 message style and language; author; blocked hours) apply to projects with a Git
@@ -590,12 +601,17 @@ A permission request is one short question with the complete command or change:
 `✅ Allow`, `❌ Deny` and `More …`. More shows exactly what `✅ Always` would
 store (only if Claude suggests a rule), `✏️ Deny and say why` and `⬅️ Back`.
 
-If the complete request does not fit in 10 lines, you only see its start, how
-much is missing, `👀 Read all` and `❌ Deny`. There is no way to allow it before
-it was opened: `Read all` shows everything in that message (from 2500 characters
-on, and for text with code fences, as a file), and only then `Allow` and `More …`
-appear. The bot refuses other callbacks too, and `Always` of another request
-never allows one you have not opened.
+Every request (permission, question or plan) says in one line above its title
+what it belongs to: `🗺 #14 title of the task`, or `💬 title of the chat` for a
+chat without a task. The footer shows the project and the time limit.
+
+A permission request may take 20 lines. If the complete request does not fit,
+you see its start, how much is missing, `✅ Allow`, `❌ Deny` and `👀 Read all`.
+**`Allow` on such a cut request also allows the part that is not shown**;
+`Details` then says `(not read in full)`. `Read all` shows everything in that
+message (from 2500 characters on, and for text with code fences, as a file), and
+only then `More …` with `Always` appears. The bot refuses `Always` for a request
+you have not opened, and `Always` of another request never allows one.
 
 Only a button gives permission, never a text message. `Settings` → `Permissions`
 → `Approvals` → `deny automatically` turns the questions for permission off. A
@@ -620,9 +636,11 @@ answered. If nobody answered in time, it says so.
 Without an answer a request is denied after the `Answer time limit` (default
 1 h). A chat with an open question keeps no place among the parallel ones and
 goes on at once after your answer. `Longest task time`
-(Settings → Chats) stops a task that works too long (waiting does not count);
-queued messages still run. Background work keeps a task open and is ended after
-1 h of silence, or soon if messages are queued and only shell commands are left.
+(Settings → Chats → Long tasks) stops a task that works too long (waiting does
+not count); queued messages still run. Background work keeps a task open and is
+ended after 1 h of silence, or soon if messages are queued and only shell
+commands are left. Commands that use the processor are not silent, for up to
+6 h.
 
 ## Messages for other projects
 
@@ -702,8 +720,8 @@ project 100, reason 200, description 1000 characters, 10 commands of 2000.
   rule, by model, asked, wrong chat) and the autopilot (done, stuck, points of
   the 5-hour window per task).
 
-A group with fewer than 10 samples says `Not enough data yet`. Only a model's
-choice has a `↩️ Wrong chat` button, so the rules' count stays 0.
+A group with fewer than 10 samples says `Not enough data yet`. `↩️ Wrong chat`
+counts for whoever chose the chat: a rule or the model.
 
 A review is one short Sonnet call without tools. It reads only these numbers
 (with the model names), no texts or project names, and may offer at most 2 ideas
@@ -740,7 +758,12 @@ From 99 % of the 5-hour or the weekly window nothing new is sent to Claude. Your
 message is saved and goes 20 minutes after the reset; if both windows are full,
 the later one counts. A task that is already running is not interrupted, and the
 messages waiting behind it are kept in their order. A run that Claude refuses
-because of a limit makes all chats wait in the same way. `⏰ Later` shows what
+because of a limit makes all chats wait in the same way; if Claude names no
+reset time, they wait 50 minutes.
+
+Then all waiting chats go on by themselves, the interrupted work before newer
+messages. They start one after the other: the next one as soon as Claude answers
+in the one before, after 2 minutes at the latest. `⏰ Later` shows what
 waits; `▶️` starts it by hand once the limit has reset, `🗑` or `/stop` drops it.
 
 ## Fewer chats near a limit
@@ -776,6 +799,49 @@ list, the number of changed files, commands and helpers, waiting messages and
 limits. The setting `Progress detail` chooses Normal, Detailed (open from the
 start) or Compact (no second line). Passwords and tokens that are easy to
 recognise are blanked out; do not rely on that.
+
+### Is it alive?
+
+The second line of the work message, also on the chat page, tells what was last
+heard from Claude:
+
+- `Active`: a signal in the last 2 minutes.
+- `Quiet since 14:05`: nothing for longer than that.
+- `Command still working`: nothing to hear, but a command uses the processor.
+- `Connection trouble`: Claude is retrying its connection.
+- `In the background`: Claude has answered, work goes on.
+- `No signal since 14:05, restart at 14:25`: overdue. `stop at` instead of
+  `restart at` means that it will not be restarted.
+
+Most of these lines end with `updated` and the time they were drawn. A chat is
+overdue after 10 minutes without a signal and ended after 20. With an open
+command or helper this is 15 and 30 minutes; a command with its own longer time
+limit gets that limit, plus 10 minutes before it is ended. A command that uses
+the processor counts as a signal. A chat that waits for your answer or
+permission, or for its turn, is never treated as hung. Work after the answer
+follows its own rule ([Approvals and questions](#approvals-and-questions)).
+
+A hung chat is ended with its commands and told to go on: first look at what is
+done, do not blindly repeat. This happens at most twice in a row, then it stops
+with `▶️ Continue` and is listed in `🔔 Needs you`. Each restart uses a little
+of your limit, and `Longest task time` starts again.
+
+With `only tell me` (Settings → Chats → Long tasks) nothing is ended: one message
+rings and offers `🔁 Restart it` and `⛔ Stop`.
+
+Special cases:
+
+- A commit you tapped is never repeated by itself: its card asks again.
+- A task check without a signal is restarted the same way, then the task waits
+  for you.
+- An autopilot run is started again at most twice, then the task waits for you,
+  whatever the setting says.
+
+`⛔ Stop` also ends commands that were started in that run and detached from it.
+A server left running after a run that ended normally stays.
+
+If the bot itself loses a chat, it says so and offers `▶️ Continue`. If the bot
+is stuck for 5 minutes, it restarts and tells you.
 
 ## Prompt styles
 

@@ -70,6 +70,9 @@ def emit(**event):
 
 folder = Path.home() / ".claude" / "projects" / "fake"
 folder.mkdir(parents=True, exist_ok=True)
+if "limitearly" in words.split():    # refused before anything is written down
+    emit(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + 3600})
+    sys.exit(1)
 with open(folder / f"{sid}.jsonl", "a") as f:
     f.write(json.dumps({"type": "user", "message": {"content": prompt}}) + "\n")
 
@@ -141,6 +144,13 @@ if start.exists():
     emit(type="system", subtype="init", **json.loads(start.read_text()))
 if "earlycompact" in words:
     emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
+# Refused before the first answer, with or without the time of the reset.
+if {"limitnow", "limitopen"} & set(words.split()):
+    info = {"status": "rejected"}
+    if "limitnow" in words.split():
+        info["resetsAt"] = time.time() + 3600
+    emit(type="rate_limit_event", rate_limit_info=info)
+    sys.exit(1)
 use("t0", "Bash", command="ls")
 # "termsubmit" hands the request in termbot.json to the real tool, "termsubmit2" twice.
 if {"termsubmit", "termsubmit2"} & set(words.split()):
@@ -250,6 +260,51 @@ if "week99" in words:
     limits(0.2, 0.99)
 if "full99" in words:
     limits(0.99, 0.99)
+if "week96" in words:
+    limits(0.2, 0.96)
+if "overage" in words.split():    # paid credits, no unifiedWindows
+    emit(type="rate_limit_event", rate_limit_info={"status": "allowed", "rateLimitType": "five_hour",
+                                                   "isUsingOverage": True, "resetsAt": time.time() + 3 * 3600})
+# Signs of life. "mute": nothing comes until the file "speak"; with "mutealways" beside the log every run does.
+beside = Path(os.environ["FAKE_CLAUDE_LOG"]).parent
+# "mutecommit" beside the log: the runs of a commit tap are mute; "mutecheck": those of a checking chat.
+mute_run = (beside / "mutecommit").exists() and words.startswith("The user tapped") \
+    or (beside / "mutecheck").exists() and "Check task #" in (folder / f"{sid}.jsonl").read_text()
+if "mute" in words.split() or (beside / "mutealways").exists() or mute_run:
+    done("t0")
+    wait_for("speak")
+# "muteopen" and "busychild": a command in a session of its own, idle or busy; its pid goes to child.pid.
+if {"muteopen", "busychild"} & set(words.split()):
+    busy = "busychild" in words.split()
+    command = [sys.executable, "-c", "import time\nend = time.time() + 60\nwhile time.time() < end: pass"] \
+        if busy else ["sleep", "60"]
+    child = subprocess.Popen(command, start_new_session=True, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    (beside / "child.tmp").write_text(str(child.pid))
+    (beside / "child.tmp").rename(beside / "child.pid")
+    wait_for("speak")
+    if busy:
+        child.kill()
+        child.wait()
+        done("t0")
+# "partial": pieces of a message; "beats": only what says nothing; "retrying": the API is retried once.
+if {"partial", "beats"} & set(words.split()):
+    done("t0")
+    while not (beside / "speak").exists():
+        if "partial" in words.split():
+            emit(type="stream_event", event={"type": "content_block_delta"})
+        else:
+            emit(type="keep_alive")
+            emit(type="tool_progress", tool_use_id="t9", tool_name="Bash", parent_tool_use_id="t0",
+                 elapsed_time_seconds=30)
+        time.sleep(0.05)
+if "retrying" in words.split():
+    emit(type="system", subtype="api_retry", attempt=1)
+    wait_for("speak")
+if "chatty" in words.split():    # a long run: the request is far from the end of the transcript
+    with open(folder / f"{sid}.jsonl", "a") as f:
+        for n in range(10):
+            f.write(json.dumps({"type": "assistant", "message": {"content": f"step {n}"}}) + "\n")
 if "slow" in words:
     release = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("release")
     while not release.exists():
@@ -339,6 +394,9 @@ if words.startswith("/compact") or "autocompact" in words:
     emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
 # "scripted …" answers with the text a test put into answer.txt.
 script = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answer.txt")
+if "mutelate" in words.split():    # silent just before the answer
+    done("t0")
+    wait_for("speak")
 total = script.with_name("total.txt")    # the running total of the chat, if a test sets one
 emit(type="result", is_error=False,
      result=script.read_text() if words.startswith("scripted") else f"answer to {words}",

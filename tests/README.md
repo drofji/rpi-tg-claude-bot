@@ -17,7 +17,8 @@ python3 -m unittest discover -s tests
   edited: at most 4 buttons (10 on menu pages), one green or blue button, delete
   buttons alone, menus, progress, files and the keyboard silent, one icon a
   line, no internal words (chat, not session) outside code, and no other reply
-  keyboard than the four buttons. Rule 7: at most 10 lines of a phone and one
+  keyboard than the four buttons. Rule 7: at most 10 lines of a phone (permission
+  requests 20) and one
   folded quote, counted by the test itself; exempt are requests opened with
   `Read all` or `More` and, with `Long answers: full`, answers. Rule 8: a message
   that loses its last choice buttons says what happened; exempt only where just
@@ -51,6 +52,19 @@ python3 -m unittest discover -s tests
 - Usage gate: `LimitPauseTests` and `LimitGateTests` (in process, exact times). In
   a prompt `usage98`, `usage99`, `week99` and `full99` make `fake_claude.py`
   report those shares of the windows.
+- Going on after a limit: `ResumeTests`, and `LimitGateTests` for jobs that are
+  overtaken or interrupted. In a prompt `limitnow` and `limitopen` refuse the run
+  with and without a reset time, `limitearly` before the transcript is written;
+  `chatty` writes a long transcript.
+- Signs of life: `PulseTests`, `PulseLineTests`, `StatusLineTests`, `FamilyTests`
+  and `StopFamilyTests` (real processes), `HangTests`, `HangRaceTests`,
+  `HangCommitTests`, `HangCheckTests`, `HangPilotTests` (`HANG_FACTOR=0.002`,
+  `WATCH_TICK=0.1`), `SelfCheckTests` and `StuckStartTests`. In a prompt `mute`
+  and `mutelate` stay silent until the file `speak`, `muteopen` and `busychild`
+  run an idle or busy command, `partial`, `beats` and `retrying` send only those
+  events. The files `mutealways`, `mutecommit` and `mutecheck` beside the log
+  make every run, commit runs or checks silent.
+- In-process tests do not see the updater of the machine.
 - Fewer chats near a limit: `ParallelPureTests` (levels, waiting order, due jobs)
   and `SlotStateTests` (places, open requests), both in process, and `LevelTests`
   (stored usage, waiting text, `Run first`, open questions, `Stop`, restart).

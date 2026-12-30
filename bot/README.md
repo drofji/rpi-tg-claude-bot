@@ -18,10 +18,11 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
 - `state.json`, previous version in `state.json.bak`. A damaged file is set
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
-  `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
+  `marks` (chat id to the size of the transcript when the running prompt was
+  handed over), `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
   `usage`, `warned`, `first` (the chat marked `Run first`, else empty), `memory` (project to the name of its memory server),
   `routes` (open "Where does this belong?" questions with
-  their messages, newest 20), `moves` (the newest 20 routed messages that "Wrong
+  their messages, newest 20), `moves` (the newest 30 routed messages that "Wrong
   place" can move), `routed` (last delivery), `opened` (when you last opened a
   chat), `handoffs` (open requests to the term bot: chat, project,
   reason, id, state, count; never commands), `offers` (prompts Claude offered
@@ -35,7 +36,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   14 days, at most 30; `pilot` marks a quiet check of the autopilot, `group`
   and `files` a common commit; `loose` a commit without a task, `granted`,
   `only` and `tree` (digest per file) what was tapped, `sent`, `by` and `said`
-  the commit run), `pilot` (`paused`, `run`, `trees`: project to its
+  the commit run, `mute` (time of the last signal of a commit or check run that
+  was ended as silent)), `pilot` (`paused`, `run` (with `mutes`, restarts for
+  silence), `trees`: project to its
   own uncommitted files, `skip`, `fails`, `report`, `digest`), `week_use` (day to
   points of the weekly limit, 20 days), `active_at`, `suggestions` (ideas of Claude, 90 days), `styles`, `style`, `progress`, `input`, `whatsnew`,
   `limit_pause` (window, or `hit` for a refused run, to its reset time),
@@ -77,7 +80,9 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   paragraph of the README). Written without a model, secrets hidden. A missing
   or damaged file counts as empty. Deleting a chat removes its texts.
 - `runs.jsonl` (mode 0600): one line of numbers per run (time, project hash,
-  role, model, effort, duration, turns, tokens, cost, outcome, denials, usage),
+  role, model, effort, duration, turns, tokens, cost, outcome (`ok`, `error`,
+  `stopped`, `limit`, `hung`; the last two do not count in times), denials,
+  usage),
   no texts, names or paths; at most 4000 lines. Other roles: `route` (one per
   routed message: `sent`, `asked`, `failed`; `model` `rule` or a model),
   `wrong` (`by`), `verdict` (`ok`, `failed`, `user`, `wrong`, `round`), `pilot`
@@ -107,11 +112,35 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
   With the tidy chat a decided permission message is handed over to the next
   request; its allow and deny buttons count only after `TAP_GUARD`. The counter lives in
   `series` (memory only). `close_requests` marks all as `dropped` first.
-- A permission request higher than `MAX_LINES` (`whole_request`, `unread`) has
-  only `Read all` (`rq:ID:v`, `read_all`) and `Deny`. `decide` refuses `y` and
-  `a` for it, and `Always` skips waiting ones. `item["read"]` is set only after
-  the whole request was shown. Decided permission requests become receipt lines
-  (`put_receipt`); questions and plans keep their text (`kept_text`).
+- A permission request higher than `REQUEST_LINES` (`whole_request`, `unread`)
+  is cut: `Allow`, `Deny` and `Read all` (`rq:ID:v`, `read_all`). `y` is accepted
+  and noted as `(not read in full)`; `decide` refuses `a` for it, and `Always`
+  skips waiting ones. `item["read"]` is set only after the whole request was
+  shown. `where_line` (task or chat) is read once when the request is made,
+  outside the lock. Permission messages are sent with `full=True`. Decided
+  permission requests become receipt lines (`put_receipt`); questions and
+  plans keep their text (`kept_text`).
+- Signal: every event of the CLI except `keep_alive` and `tool_progress` sets
+  `Progress.signal`; `--include-partial-messages` (`PARTIAL_EVENTS`) makes each
+  piece of a message one. `pulse()` (pure) turns silence, processor use (from
+  `/proc`, commands only), open tools and their own time limits, and open
+  requests into the status line.
+- `watcher` (own thread, every `WATCH_TICK`): two `hung` readings in a row call
+  `cut_hung` (autopilot: `pilot_mute`), or `tell_silent` with `silence` =
+  `tell` (callback `hung:SID`). `cut_hung` refuses with an open request or a
+  fresh signal. `after_hang` puts `UNSTUCK` (or the prompt, if it never
+  arrived) first in the queue, at most `HANG_RESTARTS` times in a row; a stop,
+  a usage limit and a finished result win.
+- `terminate(proc, family=True)` (Stop, time limit, cut) also ends what the run
+  started: its descendants and every process with its `BOT_KEY`.
+- A dead worker thread is cleaned up by `worker_lost`. `guard` ends the process
+  with status 1 if `lock` cannot be taken for `LOCK_WAIT`, after leaving the file
+  `stuck` in the state folder; the next start reports it and systemd does the
+  restart.
+- A due job stays in `jobs` until `pass_on` removes it in the same save as what
+  replaces it. Limit jobs start one at a time: `resumed` holds the next one until
+  Claude answers in the one before (`RESUME_WAIT`, 120 s, at most). While an
+  update is installed they wait.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
@@ -177,7 +206,7 @@ Conversations themselves are kept by Claude Code in `~/.claude/projects`.
 - Menu pages are drawn by `show` with inline buttons; `bk:FALLBACK` goes back
   along `nav`, else to the fallback. New callbacks: `bk`, `newp:PAGE` (projects
   of New), `npl:ID:PAGE` (projects for a kept message), `projs:PAGE`,
-  `tasks:PAGE`, `stp:PAGE` (styles), `stops`, `dt:ID`, `rq:ID:m` and `rq:ID:b`
+  `tasks:PAGE`, `stp:PAGE` (styles), `stops` (kept for old buttons), `dt:ID`, `rq:ID:m` and `rq:ID:b`
   (More and back), `pj:ID:l:0` (choose an offer), `ap:l:PAGE`. `lv:*` buttons of
   earlier versions open the matching page; lists have 6 entries a page.
 - Cards: after a run `next_card` sends at most one (plan, offer, idea, finished
@@ -343,11 +372,14 @@ Optional:
   (default 10 s between status checks; lower only for tests)
 - Timing in seconds, mainly for tests: `SCHEDULER_TICK` (5), `RETRY_DELAY` (2),
   `EXIT_GRACE` (30), `CLONE_TIMEOUT` (900), `PROGRESS_EVERY` (4),
-  `PROGRESS_IDLE` (15), `IDLE_CLOSE` (0.3), `BACKGROUND_TIME` (3600),
-  `TIME_FACTOR` (1, scales the answer and task time limits)
+  `PROGRESS_IDLE` (15), `IDLE_CLOSE` (0.3), `BACKGROUND_TIME` (3600, silence
+  of background work after the answer), `TIME_FACTOR` (1, scales the answer and
+  task time limits), `WATCH_TICK` (5), `LOCK_WAIT` (300), `HANG_FACTOR` (1,
+  scales the times of the signal)
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
 `ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
-`TOUCH_GRACE`, `COMMIT_DELAY` or `REFRESH_*`.
+`TOUCH_GRACE`, `COMMIT_DELAY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT` or
+`REFRESH_*`.

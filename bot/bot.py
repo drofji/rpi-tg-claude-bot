@@ -241,6 +241,7 @@ import collections  # noqa: E402
 import datetime  # noqa: E402
 import fnmatch  # noqa: E402
 import difflib  # noqa: E402
+import faulthandler  # noqa: E402
 import functools  # noqa: E402
 import hashlib  # noqa: E402
 import html  # noqa: E402
@@ -1224,7 +1225,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.26.1"
+__version__ = "0.28.0"
 REQUIRES_SYSTEM = 1
 
 
@@ -1263,6 +1264,17 @@ PROGRESS_IDLE = number("PROGRESS_IDLE", 15.0)     # edit at least this often (ru
 IDLE_CLOSE = number("IDLE_CLOSE", 0.3)            # quiet time after an answer before stdin is closed
 BACKGROUND_TIME = number("BACKGROUND_TIME", 3600.0)    # longest silence of background work
 TIME_FACTOR = number("TIME_FACTOR", 1.0)          # shortens the answer and task limits in tests
+HANG_FACTOR = number("HANG_FACTOR", 1.0)    # shortens the times below in tests
+WATCH_TICK = number("WATCH_TICK", 5.0)      # between two looks of the watcher
+LOCK_WAIT = number("LOCK_WAIT", 300.0)      # a lock held this long: the bot is stuck
+QUIET_AFTER = 120 * HANG_FACTOR             # no signal this long: "Quiet since"
+HANG_NOTICE, HANG_ACT = 600 * HANG_FACTOR, 1200 * HANG_FACTOR              # nothing open
+TOOL_NOTICE, TOOL_ACT = 900 * HANG_FACTOR, 1800 * HANG_FACTOR              # a command or helper is open
+TOOL_EXTRA = 600 * HANG_FACTOR              # after a command's own time limit
+CPU_WINDOW, CPU_SHARE = 60 * HANG_FACTOR, 0.02    # this share of a core over this time counts as work
+BACKGROUND_MAX = 6 * 3600.0                 # work after the answer that uses the processor may stay silent this long
+HANG_RESTARTS = 2
+PARTIAL_EVENTS = True     # every piece of a message is a sign of life; measured: 0.8 s instead of 66 s of silence
 LIMIT_STOP = 0.99          # from this share of a usage window no request goes to Claude
 LIMIT_DELAY = 20 * 60      # and after its reset the bot waits this long
 # Near a limit fewer chats work at once: (share used above, chats at a time), strictest first.
@@ -1287,7 +1299,8 @@ PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_
                "TELEGRAM_API", "COMMIT_CHECK", "MAX_PARALLEL", "TASK_EVERY", "PUSH_POLL", "TOUCH_GRACE",
                "TERMBOT_SOCKET", "TERMBOT_POLL", "ROUTE_MODEL",
                "PILOT_EVERY", "PILOT_NIGHT", "TAP_GUARD", "MENU_GRACE",
-               "REFRESH_SETTLE", "REFRESH_GAP", "REFRESH_QUIET", "REFRESH_TICK", "COMMIT_DELAY")
+               "REFRESH_SETTLE", "REFRESH_GAP", "REFRESH_QUIET", "REFRESH_TICK", "COMMIT_DELAY",
+               "HANG_FACTOR", "WATCH_TICK", "LOCK_WAIT")
 
 MODES = {
     "auto": ("🤖 Auto", "Claude works on its own. Risky actions are checked."),
@@ -1373,7 +1386,8 @@ PROJECT_ONLY = {"autopilot"}    # settings that are never common: off unless a p
 PILOT_NEVER = {"rpi-tg-claude-bot"}    # the autopilot never works on the bot itself
 GROUPS = {"claude": "🤖 Model & style", "work": "👥 Helpers", "habits": "📝 Working habits", "git": "🌿 Git",
           "perm": "🔐 Permissions", "sess": "🧹 Chats"}
-SUBGROUPS = {"more": "work"}    # a page behind "More" of a group
+SUBGROUPS = {"more": "work", "long": "sess"}    # a page behind a button of a group
+SUBNAMES = {"more": "more", "long": "long tasks"}
 SETTINGS = {    # name: (title, group, {value: label}, default); every one can differ per project
     "mode": ("Work mode", "claude", {k: v[0] for k, v in MODES.items()}, "auto"),
     "model": ("Main model", "claude", MODELS, "opus"),
@@ -1410,7 +1424,8 @@ SETTINGS = {    # name: (title, group, {value: label}, default); every one can d
     "handoff": ("Work for other projects", "sess", {"on": "on", "off": "off"}, "on"),
     "routemodel": ("Choosing the chat", "sess", ROUTE_MODELS, ROUTE_DEFAULT),
     "review": ("Weekly self-review", "sess", {"off": "off", "weekly": "weekly"}, "off"),
-    "tasktime": ("Longest task time", "sess",
+    "silence": ("Chat without a signal", "long", {"restart": "restart it", "tell": "only tell me"}, "restart"),
+    "tasktime": ("Longest task time", "long",
                  {"off": "no limit", "30m": "30 min", "1h": "1 h", "3h": "3 h", "6h": "6 h"}, "off"),
 }
 _EFFORT_HELP = {"low": "quick, uses little of the limit", "max": "thinks longest, uses the most"}
@@ -1467,6 +1482,10 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "fold": ("Over 10 lines, an answer shows its start. Tap for the rest.",
              {"folded": "short, tap to read more", "full": "everything is open"}),
     "tasktime": ("A task running longer than this is stopped.", {}),
+    "silence": ("No signal from Claude for 20 min, or 30 min with an open command or helper. A command that uses "
+                "the processor counts as alive.",
+                {"restart": "restarts and goes on, at most twice",
+                 "tell": "a message with buttons, nothing else"}),
 }
 SECONDS = {"15m": 900, "30m": 1800, "1h": 3600, "3h": 10800, "6h": 21600}
 ACTIONS = {"allow": "✅", "ask": "❓", "deny": "⛔"}
@@ -1535,14 +1554,21 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: tasks, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.26.1**
-Statistics: costs per model.
-Change against the period before.
-Pauses and stops are no failures.
-New button: Review now."""
+WHATS_NEW = """**What's new in 0.28.0**
+See whether a chat is alive.
+No signal: I restart it, twice at most.
+Settings, Chats, Long tasks: only tell.
+After a limit all chats go on.
+Requests name their task or chat.
+Allow works without Read all.
+Wrong chat also when a rule chose."""
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
+UNSTUCK = ("Continue the last task. The bot restarted you because nothing was heard from you for a long time, and ended "
+           "a command that was still running. First look at what is already done. Do not blindly repeat what writes, "
+           "sends or deletes something. Give long commands a timeout.")
+RESUMES = (CONTINUE, UNSTUCK)    # prompts of the bot that go on with a task
 LATER = {"1h": "in 1 h", "3h": "in 3 h", "8am": "tomorrow 08:00"}
 YEAR = 365 * 86400
 PAGE = 6    # entries of a list on one page
@@ -1576,7 +1602,7 @@ ROUTE_SURE = 80    # below this confidence the user is asked
 ROUTE_SIZE = 6000    # characters of what the model gets
 ROUTE_TIMES = (10, 8)    # seconds for the chosen model and for the other one
 ROUTES_KEPT = 20    # open "Where does this belong?" questions
-MOVES_KEPT = 20    # routed messages that "Wrong chat" can move
+MOVES_KEPT = 30    # routed messages that "Wrong chat" can move
 SENT_KEPT = 500    # message ids the bot remembers for replies
 CLOSED_KEPT = 50    # notes of automatically deleted sessions
 CLOSED_TIME = 14 * 86400
@@ -1591,11 +1617,13 @@ RAW = "\ue002"    # starts a quoted line that is shown as written, without any f
 CODE = "\ue003"    # after FOLD: a line of code in a folded quote, shown as written and tappable to copy
 # A message is at most MAX_LINES high; 40 characters to a line is an estimate for a phone.
 LINE, MAX_LINES, FOLDED_LINES = 40, 10, 3    # FOLDED_LINES: what a collapsed quote counts
+# A permission request may be higher: what the user allows should be in sight.
+REQUEST_LINES = 20
 # Button colours by callback name, see button_style(). Red means "stops or destroys".
 COLOURS = {**dict.fromkeys(("rq:y", "rmu", "rms", "tk:y", "tk:yc", "tk:c", "ap:c", "ap:y", "pj:s", "pj:a", "su:y",
                             "cont"), "success"),
            **dict.fromkeys(("retry", "ib", "updyes", "guy", "wy", "iy", "ia", "rmcy", "rmcm", "rmfy", "rmp",
-                            "tk:r"), "primary"),
+                            "tk:r", "hung"), "primary"),
            **dict.fromkeys(("stop", "delyes", "stdy", "wcy", "sry", "rd", "rmky", "iry", "idy"), "danger")}
 LATE = ("rq", "su", "qa", "first")    # callbacks answered after their action, with a toast
 HEAD_CHARS, HEAD_LINES = 500, 4    # message_tile() and the visible start of fold()
@@ -1622,7 +1650,10 @@ outbox_lock = threading.RLock()
 view = threading.local()         # message that the current button press may edit
 running = {}      # session id -> Popen, or None while starting
 stopped = set()
-resumed = set()   # sessions restarted after a usage limit, one at a time
+hung = {}        # session id -> wall time of the last signal of a run that was cut as silent
+restarts = {}    # session id -> restarts in a row
+resumed = {}      # session id -> when it was restarted after a usage limit; the next one waits for it
+RESUME_WAIT = 120    # seconds at most
 lanes = {}        # session id -> input waiting behind a download or transcription
 slots = set()     # sessions that currently run Claude
 waiters = {}      # session id -> {"step", "since"} of a run that waits for a place
@@ -2789,7 +2820,7 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("checks", {}), ("suggestions", {}), ("pilot", {}), ("week_use", {}), ("active_at", 0),
                     ("review", {}), ("limit_pause", {}), ("pages", []), ("nostyle", ""), ("cards", {}), ("memory", {}), ("nav", {}),
                     ("kb", 0), ("asks", {}), ("decided", {}), ("menu_files", []), ("first", ""),
-                    ("digests", {})):
+                    ("digests", {}), ("marks", {})):
     state.setdefault(name, empty)
 if state["mode"] not in MODES:
     state["mode"] = "auto"
@@ -2807,7 +2838,7 @@ state["pages"] = [x for x in state["pages"] if type(x) is int][-50:]
 if not isinstance(state["nostyle"], str):
     state["nostyle"] = ""
 for name in ("routes", "moves", "routed", "checks", "suggestions", "pilot", "week_use", "review", "cards", "memory",
-             "nav", "asks", "decided", "digests"):
+             "nav", "asks", "decided", "digests", "marks"):
     if not isinstance(state[name], dict):
         state[name] = {}
 state["decided"] = {k: [x for x in v if isinstance(x, str)] for k, v in state["decided"].items() if isinstance(v, list)}
@@ -2990,7 +3021,8 @@ def log_run(project, **found):
     """One line of numbers about a finished run. Never fails the run."""
     global runs_lines
     try:
-        line = json.dumps({"time": round(time.time()), "project": key(project), **found}) + "\n"
+        # Rounded down: an entry must never lie in the future, run_stats leaves those out.
+        line = json.dumps({"time": int(time.time()), "project": key(project), **found}) + "\n"
         with runs_lock:
             if runs_lines is None:
                 try:
@@ -3051,7 +3083,7 @@ def run_stats(lines, days, now, at_end=True):
             if is_number(entry.get("denials")):
                 denials += entry["denials"]
             # A run cut off by the limit says nothing about how long work takes.
-            took = entry.get("seconds") if outcome != "limit" and is_number(entry.get("seconds")) else None
+            took = entry.get("seconds") if outcome not in ("limit", "hung") and is_number(entry.get("seconds")) else None
             if took is not None:
                 seconds.append(took)
             name = entry.get("model")
@@ -3764,14 +3796,24 @@ def transcript(sid):
     return next(iter(TRANSCRIPTS.glob(f"*/{sid}.jsonl")), None)
 
 
-def history(sid, tail=None):
+def transcript_size(sid):
+    path = transcript(sid)
+    try:
+        return path.stat().st_size if path else 0
+    except OSError:
+        return 0
+
+
+def history(sid, tail=None, start=0):
     """(role, text) pairs from the transcript Claude Code itself keeps.
-    tail: read only so many bytes at its end."""
+    tail: read only so many bytes at its end; start: only what follows this position."""
     path, out = transcript(sid), []
     if not path:
         return out
     with open(path, "rb") as f:
-        if tail and f.seek(0, os.SEEK_END) > tail:
+        if start:
+            f.seek(start if f.seek(0, os.SEEK_END) >= start else 0)
+        elif tail and f.seek(0, os.SEEK_END) > tail:
             f.seek(-tail, os.SEEK_END)
             f.readline()    # most likely the rest of a line
         else:
@@ -3795,9 +3837,18 @@ def history(sid, tail=None):
 
 
 def resume_prompt(sid, prompt):
-    """Do not repeat a prompt that Claude has already received."""
-    seen = any(r == "user" and t == visible(prompt).strip() for r, t in history(sid)[-6:])
-    return CONTINUE if seen else prompt
+    """Do not repeat a prompt that Claude has already received in this run."""
+    with lock:
+        mark = state["marks"].get(sid)
+    try:    # without a mark (state of an older version) only the end counts
+        items = history(sid, start=mark) if type(mark) is int else history(sid)[-6:]
+    except Exception as e:
+        log("cannot read the transcript:", repr(e))
+        return prompt
+    wanted = visible(prompt)
+    for mark_ in (FOLD, QUIET, RAW, CODE):    # history() drops them too
+        wanted = wanted.replace(mark_, "")
+    return CONTINUE if any(r == "user" and t == wanted.strip() for r, t in items) else prompt
 
 
 # ---------------------------------------------------------------- Busy count
@@ -3843,10 +3894,10 @@ def styled(sid, prompt):
     """Attach the chosen style to a new message of the user. Never to commands."""
     s = state["sessions"].get(sid)
     style = effective(s["project"] if s else None, "style")
-    if s and prompt != CONTINUE and [k for k in ("auto", "handed") if s.pop(k, None) is not None]:
+    if s and prompt not in RESUMES and [k for k in ("auto", "handed") if s.pop(k, None) is not None]:
         save()    # the user writes again
     text = STYLES[style][1] if style in STYLES else state["styles"].get(style, {}).get("text", "")
-    if not text or prompt.startswith("/") or prompt == CONTINUE:
+    if not text or prompt.startswith("/") or prompt in RESUMES:
         return prompt
     # Part of the message, not of the system prompt: that would drop the prompt cache.
     name = re.sub(r'["<>\n]', "", style_name(style))
@@ -3919,6 +3970,11 @@ def stored_pause():
 
 
 stored_pause()
+
+
+def reset_time(value, now):
+    """A reset time as Claude reports it, or None if it cannot be one."""
+    return value if is_number(value) and now - 86400 < value < now + 9 * 86400 else None
 
 
 def limit_hit(until):
@@ -4343,6 +4399,7 @@ def open_request(sid, channel, progress, event):
     item = {"rid": rid, "sid": sid, "project": project, "ident": ident, "tool": tool, "input": given,
             "kind": kind, "channel": channel, "progress": progress, "agent": bool(request.get("agent_id")),
             "description": str(request.get("description") or given.get("description") or ""),
+            "where": where_line(sid, project),
             "deadline": answer_deadline(project), "message_id": None, "text": "", "shown": False,
             "read": False, "receipt": None, "line": None,
             "index": 0, "answers": {}, "chosen": [], "patterns": patterns, "rules": rules, "closed": {},
@@ -4354,6 +4411,8 @@ def open_request(sid, channel, progress, event):
             return    # nothing can be answered any more
         if sid in stopped:
             return channel.answer(ident, deny("The task was stopped."))
+        if sid in hung:    # the cut counts, not the question
+            return channel.answer(ident, deny("The task was restarted."))
         progress.wait(1)
         other = next((i for i in requests.values() if i["sid"] == sid), None)
         if other:    # one at a time; the lock is shared, as they can share a message
@@ -4392,6 +4451,32 @@ def refresh_front(sid):
         edit_request(item, item["more"])
 
 
+def where_line(sid, project):
+    """The line of a request that says what it belongs to: the task, else the chat. It takes one line.
+    Reads the disk: never under the lock."""
+    binding = task_binding(sid)
+    lead, name = "\U0001f4ac ", title(sid)
+    if binding:
+        lead = f"\U0001f5fa #{binding['id']} "
+        try:
+            found = None if roadmap_foreign(PROJECTS / project) else roadmap_load(PROJECTS / project)
+        except (RoadmapError, OSError):
+            found = None
+        name = next((t["title"] for t in found["tasks"] if t["id"] == binding["id"]), name) if found else name
+    return one_line_of(lead, name)
+
+
+def one_line_of(lead, name, tail=""):
+    """lead, a name and tail as one line of a phone; only the name is shortened."""
+    name = plain_line(bare(" ".join(visible_text(name).split()))).replace("`", "'")
+    size = max(1, len(name))
+    while True:
+        line = lead + shorten(name, size) + tail
+        if height(line) <= 1 or size <= 1:
+            return line
+        size -= 1
+
+
 def question_rows(item):
     rid, n = item["rid"], item["index"]
     q = item["input"]["questions"][n]
@@ -4415,9 +4500,10 @@ def short_footer(sid, tail, project):
 
 
 def request_footer(item):
-    """The footer of a permission request: one line, so that its height depends on the request only."""
-    return short_footer(item["sid"], "until " + time.strftime("%H:%M", time.localtime(item["deadline"])),
-                        item["project"])
+    """The footer of a request: project and time, one line, so that the height of a permission request
+    depends on the request only."""
+    until = time.strftime("%H:%M", time.localtime(item["deadline"]))
+    return one_line_of(QUIET, item["project"], f" \u00b7 until {until}")
 
 
 def request_head(item, size):
@@ -4440,19 +4526,19 @@ def needs_file(body):
 
 
 def whole_request(item, body, extra):
-    """The lines of a permission request that shows all the user allows within MAX_LINES, or None."""
+    """The lines of a permission request that shows all the user allows within REQUEST_LINES, or None."""
     if needs_file(body):
         return None
-    spare = 1 + bool(item["receipt"])    # the counter and the receipt of the request before
+    spare = 2 + height(item["receipt"] or "")    # counter, where line and the receipt of the request before
     for size in (200, 40, 0):
         out = [request_head(item, size), f"```\n{body}\n```", *([extra] if extra else []), request_footer(item)]
-        if height("\n".join([out[0], *out[2:]])) + code_height(body) + spare <= MAX_LINES:
+        if height("\n".join([out[0], *out[2:]])) + code_height(body) + spare <= REQUEST_LINES:
             return out
     return None
 
 
 def unread(item):
-    """A permission request that is cut and was not opened: nothing may allow it."""
+    """A permission request that is cut and was not opened: never "Always" for it."""
     if item["kind"] != "permission" or item.get("read"):
         return False
     body, extra = request_body(item["tool"], item["input"])
@@ -4464,7 +4550,8 @@ def cut_request(item, body, extra):
     head = request_head(item, 40)
     if height(head) > 2:
         head = request_head(item, 0)
-    room = max(1, MAX_LINES - 3 - bool(item["receipt"]) - height(head))    # counter, warning, footer
+    # Counter, where line, warning and footer take a line each.
+    room = max(1, REQUEST_LINES - 4 - height(item["receipt"] or "") - height(head))
     lines_ = body.rstrip("\n").split("\n")
     seen, used = [], 0
     for line in lines_:
@@ -4496,7 +4583,7 @@ def compose(item, more=None, read=None):
     rid, kind, given = item["rid"], item["kind"], item["input"]
     more = item["more"] if more is None else more
     read = item.get("read") if read is None else read
-    until = footer(item["sid"], "until " + time.strftime("%H:%M", time.localtime(item["deadline"])))
+    until = request_footer(item)
     before = item["receipt"] + "\n" if item["receipt"] else ""
     file = None
     if kind == "question":
@@ -4526,7 +4613,8 @@ def compose(item, more=None, read=None):
         above = "\n".join(item["done"]) + "\n\n" if item["done"] else ""
         text = "\n".join(filter(None, [head, body, hint, until]))
         # One line stays free for the answer of the user.
-        return fit(before + counter(item) + above + text, False, MAX_LINES - 1), question_rows(item), file
+        top = before + counter(item) + item["where"] + "\n"
+        return top + fit(above + text, False, MAX_LINES - 1 - height(top)), question_rows(item), file
     if kind == "plan":
         body = visible_text(given.get("plan") or json.dumps(given, indent=1, ensure_ascii=False))
         if units(body) > 2500:
@@ -4539,14 +4627,17 @@ def compose(item, more=None, read=None):
         rows = [[("\u2705 Approve", f"rq:{rid}:y")],
                 [("\u2705 Approve, ask before commands", f"rq:{rid}:e")],
                 [("\U0001f501 Keep planning", f"rq:{rid}:w")]]
-        text = f"{before}{counter(item)}\U0001f4cb **Claude has a plan**\n{body}\n\n{until}"
-        return fit(text, False, MAX_LINES - 1), rows, file
+        top = before + counter(item) + item["where"] + "\n"
+        text = f"\U0001f4cb **Claude has a plan**\n{body}\n\n{until}"
+        return top + fit(text, False, MAX_LINES - 1 - height(top)), rows, file
     body, extra = request_body(item["tool"], given)
     extra = extra.replace("```", "'''")
     out = whole_request(item, body, extra)
     if out is None and not read:
-        rows = [[("\U0001f440 Read all", f"rq:{rid}:v"), ("\u274c Deny", f"rq:{rid}:n")]]
-        return before + counter(item) + "\n".join(cut_request(item, body, extra)), rows, None
+        rows = [[("\u2705 Allow", f"rq:{rid}:y"), ("\u274c Deny", f"rq:{rid}:n")],
+                [("\U0001f440 Read all", f"rq:{rid}:v")]]
+        top = before + counter(item) + item["where"] + "\n"
+        return top + "\n".join(cut_request(item, body, extra)), rows, None
     if out is None:    # the user opened it
         if needs_file(body):
             file = ("request.txt", body)
@@ -4554,7 +4645,7 @@ def compose(item, more=None, read=None):
         else:
             shown_ = f"```\n{body}\n```"
         out = [request_head(item, 200), shown_, *([extra] if extra else []), request_footer(item)]
-    top = before + counter(item)
+    top = before + counter(item) + item["where"] + "\n"
     if not more:
         rows = [[("\u2705 Allow", f"rq:{rid}:y"), ("\u274c Deny", f"rq:{rid}:n"),
                  ("More \u2026", f"rq:{rid}:m")]]
@@ -4583,11 +4674,6 @@ def show_more(rid, more):
         edit_request(item, more)
 
 
-def opened_by_user(item):
-    """Whether the user asked to see all of this message, so that it is not folded."""
-    return item["kind"] == "permission" and bool(item.get("read") or item["more"])
-
-
 def edit_request(item, more):
     """Write the request anew into the message that shows it. Call with item["sending"] held."""
     with lock:
@@ -4600,7 +4686,7 @@ def edit_request(item, more):
         with lock:
             if index in item["closed"]:
                 return
-        if not replace(message_id, text, rows, full=item["kind"] == "permission" and bool(item["read"] or more)):
+        if not replace(message_id, text, rows, full=item["kind"] == "permission"):    # never folded
             return
     except Exception as e:    # the message stays as it is
         log("request not changed:", type(e).__name__, e)
@@ -4614,7 +4700,7 @@ def edit_request(item, more):
 
 
 def read_all(rid):
-    """"Read all": the whole request in its message. Only after it was shown can it be allowed."""
+    """"Read all": the whole request in its message. Only after it was shown is "Always" offered."""
     with lock:
         item = requests.get(rid)
     if not item or item["kind"] != "permission":
@@ -4667,7 +4753,7 @@ def send_request(rid, item, again):
             if index in item["closed"]:
                 return
             item["text"] = text
-        full = opened_by_user(item)
+        full = item["kind"] == "permission"    # up to REQUEST_LINES, never folded
         if not again and old and not file and units(text) < 3500 and replace(old, text, rows, full=full):
             msg = {"message_id": old}
         else:
@@ -4721,11 +4807,14 @@ def close_message(message_id, text, note, full=False):
         replace(message_id, text + "\n\n" + shorten(note, 300).replace("```", "'''"), full=full)
 
 
-def kept_text(text, line):
+def kept_text(text, line, where=None):
     """A question or plan that is dealt with: its text stays, the line about the answer is the last one."""
     lines_ = [re.sub(r" \u00b7 until \d\d:\d\d$", "", x) if x.startswith(QUIET) else x
               for x in text.split("\n") if x.replace(FOLD, "") not in HINTS]
-    return fit("\n".join(lines_).rstrip("\n"), False, MAX_LINES - height(line)) + "\n" + line
+    at = lines_.index(where) + 1 if where in lines_ else 0
+    top = "".join(x + "\n" for x in lines_[:at])    # up to the where line: never folded away
+    rest = "\n".join(lines_[at:]).rstrip("\n")
+    return top + fit(rest, False, MAX_LINES - height(line) - height(top)) + "\n" + line
 
 
 def put_receipt(item, message_id):
@@ -4755,7 +4844,7 @@ def close_item(item, message_id, note):
     shrinks to one line; in a tidy chat it joins the receipt and its files go."""
     if item["kind"] != "permission":
         if message_id and item["text"]:
-            if not replace(message_id, kept_text(item["text"], note), [], full=True):
+            if not replace(message_id, kept_text(item["text"], note, item["where"]), [], full=True):
                 set_buttons(message_id, [])
         elif message_id:
             set_buttons(message_id, [])
@@ -4765,7 +4854,7 @@ def close_item(item, message_id, note):
             if not replace(message_id, item["line"], [], full=True):
                 set_buttons(message_id, [])
         else:
-            close_message(message_id, item["text"], note, opened_by_user(item))
+            close_message(message_id, item["text"], note, True)
         return
     if item["line"] or item["receipt"]:
         put_receipt(item, message_id)
@@ -4939,7 +5028,7 @@ def answer_question(rid, index, text, skipped=False, typed=False):
             old = (item["message_id"], item["text"])
             item.update(index=index + 1, chosen=[], shown=False, deadline=answer_deadline(item["project"]))
             if state["tidy"]:    # the same message goes on
-                item["text"] = "❓ **Claude asks**\n" + "\n".join(item["done"])
+                item["text"] = item["where"] + "\n❓ **Claude asks**\n" + "\n".join(item["done"])
             else:
                 item.update(message_id=None, text="")
     if prompted:
@@ -5001,10 +5090,11 @@ def decide(rid, code):
     if not item:
         return
     kind, allow = item["kind"], {"behavior": "allow", "updatedInput": item["input"]}
-    if code in ("y", "a") and unread(item):    # whatever button the callback came from
+    if code == "a" and unread(item):    # whatever button the callback came from
         return say_toast("Read it all first.")
     if kind == "permission" and code == "y":
-        if settle(rid, "✅ Allowed.", allow, decided("Allowed", [f"✅ Allowed: {quoted(item)}"],
+        unseen = " (not read in full)" if unread(item) else ""
+        if settle(rid, "✅ Allowed.", allow, decided("Allowed", [f"✅ Allowed: {quoted(item)}{unseen}"],
                                                     receipt_line("\u2705 Allowed", item))):
             toast("Allowed")
     elif kind == "permission" and code == "n":
@@ -5188,8 +5278,9 @@ def end_task(sid):
         stopped.add(sid)
         slot_free.notify_all()
         proc = running.get(sid)
-    if proc:    # even if Claude has exited, its children may still run
-        threading.Thread(target=terminate, args=(proc,), daemon=True).start()
+        if proc:    # even if Claude has exited, its children may still run; follow() waits for this
+            proc.ender = threading.Thread(target=terminate, args=(proc, 8, True), daemon=True)
+            proc.ender.start()
     close_requests(sid, "⛔ Closed, the task was stopped.")
 
 
@@ -5197,7 +5288,7 @@ def expire_tasks():
     for sid, progress in list(progresses.items()):
         with lock:
             s = state["sessions"].get(sid)
-            if not s or sid in stopped or progresses.get(sid) is not progress or not progress.began:
+            if not s or sid in stopped or sid in hung or progresses.get(sid) is not progress or not progress.began:
                 continue
             limit = effective(s["project"], "tasktime")
             longest = None if limit == "off" else SECONDS[limit]
@@ -5211,6 +5302,101 @@ def expire_tasks():
                 stop_notes[sid] = f"⛔ Stopped after {value_label('tasktime', limit)}, your longest task time."
             stopped.add(sid)
         end_task(sid)
+
+
+# ---------------------------------------------------------------- Watcher
+
+def watcher():
+    while True:
+        time.sleep(WATCH_TICK)
+        try:
+            watch()
+        except Exception as e:
+            log("watcher failed:", repr(e))
+
+
+def watch():
+    """One look at all running chats, see pulse()."""
+    with lock:
+        if closing:
+            return
+        found = [(sid, p, running[sid]) for sid, p in list(progresses.items())
+                 if running.get(sid) and p.began and sid not in stopped and sid not in hung]
+    table = None
+    for sid, progress, proc in found:
+        try:
+            now = time.monotonic()
+            if progress.wants_cpu(now):
+                table = table if table is not None else processes()    # once for all
+                progress.note_cpu(now, sum(table[pid][2] for pid in below(table, proc.pid)))
+            judge(sid, progress, now)
+        except Exception as e:
+            log("watcher failed:", repr(e))
+
+
+def judge(sid, progress, now):
+    """Show, tell or act on a chat without a signal."""
+    with lock:
+        s = state["sessions"].get(sid)
+        if not s:
+            return
+        commit = bool(commit_run(sid, state["running"].get(sid)))
+        last = restarts.get(sid, 0) >= HANG_RESTARTS
+    tell = not progress.pilot and effective(s["project"], "silence") == "tell"
+    with progress.lock:
+        kind, still, act = progress.pulse(now)
+        before = progress.late
+        progress.late = None if kind not in ("late", "hung") else \
+            ("" if tell else "stop" if commit or last else "restart", time.time() + act - still)
+        progress.strikes = progress.strikes + 1 if kind == "hung" else 0
+        if bool(before) != bool(progress.late):
+            progress.force = True
+        strikes, alert = progress.strikes, None
+        if not progress.late and progress.alert:    # it is back
+            alert, progress.alert, progress.alerted = progress.alert, None, False
+        ring = tell and strikes >= 2 and not progress.alerted
+        progress.alerted = progress.alerted or ring
+    if alert:
+        menu_dirty.set()
+        retire_progress(alert, "\u2714 It works again.")
+    if ring:
+        threading.Thread(target=tell_silent, args=(sid, progress), daemon=True).start()
+    elif strikes >= 2 and not tell:    # twice in a row: one odd reading never acts
+        pilot_mute(sid) if progress.pilot else cut_hung(sid, progress)
+
+
+def tell_silent(sid, progress):
+    """"Only tell me": one message that rings, the user decides."""
+    since = clock(time.time() - (time.monotonic() - progress.signal))
+    msg = send(f"\u26a0\ufe0f {label(sid)}\nNo signal since {since}. I did not stop it.",
+               [[("\U0001f501 Restart it", f"hung:{sid}"), ("\u26d4 Stop", f"stop:{sid}")]], about=sid, sound=True)
+    if not msg:
+        return
+    with progress.lock:
+        over = progress.over
+        if not over:
+            progress.alert = msg["message_id"]
+    if over:
+        retire_progress(msg["message_id"], "\u2714 Finished.")
+    else:
+        menu_dirty.set()
+
+
+def cut_hung(sid, progress, sure=False):
+    """End a run without a signal; False if it must not be. sure: the user asks, however quiet it is.
+    The only place that sets hung."""
+    with lock:
+        proc = running.get(sid)
+        if closing or not proc or sid in stopped or sid in hung or progresses.get(sid) is not progress \
+                or not progress.began or any(i["sid"] == sid for i in requests.values()):
+            return False
+        with progress.lock:    # a signal may have come since the watcher looked
+            if progress.open or not sure and progress.pulse(time.monotonic())[0] != "hung":
+                return False
+            hung[sid] = time.time() - (time.monotonic() - progress.signal)
+        proc.ender = threading.Thread(target=terminate, args=(proc, 8, True), daemon=True)
+        proc.ender.start()
+    return True
 
 
 # ---------------------------------------------------------------- Progress
@@ -5238,12 +5424,40 @@ def describe(block):
     return shorten(f"{words.get(name, f'Using {name}:')} {detail}")
 
 
+def pulse(quiet, busy, tools, turn, waits, trouble):
+    """(kind, seconds that count as silent, seconds after which it hangs). quiet: since the last signal; busy: since
+    its commands last used the processor, or None; tools: the own time limits of what is open."""
+    if waits:
+        return "waits", 0, 0
+    if not turn:
+        return "background", 0, 0
+    notice, act = HANG_NOTICE, HANG_ACT
+    if tools:
+        own = max(tools)
+        notice, act = max(TOOL_NOTICE, own), max(TOOL_ACT, own + TOOL_EXTRA)
+    still = quiet if busy is None else min(quiet, busy)
+    if still >= act:
+        return "hung", still, act
+    if still >= notice:
+        return "late", still, act
+    if quiet < QUIET_AFTER:
+        return "active", still, act
+    if tools and busy is not None and busy < 2 * CPU_WINDOW:
+        return "busy", still, act
+    return "trouble" if trouble else "quiet", still, act
+
+
+def clock(at):
+    return time.strftime("%H:%M", time.localtime(at))
+
+
 class Progress:
     """What one run is doing, collected from Claude's stream-json events."""
 
     def __init__(self):
         self.term = []    # requests to the term bot, see term_appendix()
         self.pilot, self.cut, self.denied = False, None, []    # an unattended run of the autopilot
+        self.overage = None    # it used paid credits: no new one before this time
         self.quiet = False    # the bot's own run of a check: only its card speaks
         self.stage = None     # where the task of the chat stands, see stage_of()
         self.lock = threading.Lock()
@@ -5268,6 +5482,11 @@ class Progress:
         self.sid, self.last = None, None    # its chat, and the "Details" of its latest message
         # Time spent waiting for the user does not count as work.
         self.open, self.waited, self.since, self.began, self.resumed = 0, 0.0, None, None, 0.0
+        # Signs of life, see pulse(); all times here are monotonic.
+        self.signal, self.turn, self.background = time.monotonic(), True, False
+        self.tools = {}    # tool id -> (its own time limit in seconds or 0, parent id)
+        self.trouble, self.cpu, self.samples = False, None, collections.deque()
+        self.late, self.strikes, self.alert, self.alerted = None, 0, None, False
 
     def wait(self, change):
         with self.lock:
@@ -5278,7 +5497,46 @@ class Progress:
                 self.resumed = time.time()
                 self.waited += self.resumed - self.since
                 self.since = None
+                self.signal = time.monotonic()
             self.force = True
+
+    def note_cpu(self, now, total):
+        """The processor time of its commands, as the watcher sees it."""
+        if self.samples and total < self.samples[-1][1]:    # a command ended and took its time with it
+            self.samples.clear()
+        self.samples.append((now, total))
+        while len(self.samples) > 2 and now - self.samples[1][0] >= CPU_WINDOW:
+            self.samples.popleft()
+        since, before = self.samples[0]
+        if now - since >= CPU_WINDOW and total - before >= max(0.005, CPU_SHARE * (now - since)):
+            self.cpu = now
+
+    def wants_cpu(self, now):
+        """Quiet with something open: only then is it worth looking at the processor."""
+        if now - self.signal >= CPU_WINDOW and (self.tools or self.background):
+            return True
+        self.samples.clear()
+        return False
+
+    def pulse(self, now):
+        """See pulse(); the caller holds self.lock."""
+        waits = bool(self.open or self.waiting or self.note.startswith("Waiting"))
+        return pulse(now - self.signal, None if self.cpu is None else now - self.cpu,
+                     [own for own, _ in self.tools.values()], self.turn, waits, self.trouble)
+
+    def pulse_line(self):
+        """Whether the chat is alive, one line or ""; the caller holds self.lock."""
+        now = time.monotonic()
+        kind, _, _ = self.pulse(now)
+        drawn_ = f" \u00b7 updated {clock(time.time())}"
+        since = clock(time.time() - (now - self.signal))
+        if kind == "waits":
+            return ""
+        if self.late and kind in ("late", "hung"):
+            word, at = self.late
+            return f"No signal since {since}" + (f", {word} at {clock(at)}" if word else drawn_)
+        return {"active": "Active", "busy": "Command still working", "trouble": "Connection trouble",
+                "background": "In the background"}.get(kind, f"Quiet since {since}") + drawn_
 
     def decide(self, lines_):
         with self.lock:
@@ -5322,6 +5580,11 @@ class Progress:
     def tool(self, block, parent):
         name, ident = block.get("name"), block.get("id")
         args = block.get("input") if isinstance(block.get("input"), dict) else {}
+        if name:
+            own, limit = 0, args.get("timeout")    # milliseconds
+            if name == "Bash" and isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:
+                own = min(limit, 21_600_000) / 1000 * HANG_FACTOR
+            self.tools[ident] = (own, parent)
         if name == "Bash":
             self.commands += 1
         elif name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
@@ -5352,6 +5615,8 @@ class Progress:
     def result(self, block):
         ident = block.get("tool_use_id")
         self.agents_now.pop(ident, None)
+        for key in [k for k, (_, parent) in self.tools.items() if k == ident or parent == ident]:
+            del self.tools[key]
         given = self.created.pop(ident, None)
         real = re.search(r"#(\d+)", str(block.get("content")))
         if given and real and given in self.tasks:
@@ -5377,19 +5642,24 @@ class Progress:
         current = next((s for s in reversed(self.steps) if s["ok"] is None), None)
         return current["text"] if current else self.note
 
-    def newest_move(self, sid=None):
-        """The latest routed message of this run, with sid also of those that wait behind it. Holds lock."""
+    def newest_move(self, sid=None, shown=False):
+        """The latest routed message of this run, with sid also of those that wait behind it. Holds lock.
+        shown: only one that gets a button below the message."""
         found = list(self.arrivals)
         if sid:
             found += [a for a in arrivals.get(sid, []) if a["prompt"] in queues.get(sid, [])]
-        return next((a["move"] for a in reversed(found) if a["move"] in state["moves"]), None)
+        return latest_move(found, shown)
 
     def body(self, sid, detail):
         """The work message without its footer. detail: the setting, which decides how much Details shows."""
         with lock:
             waiting = list(queues.get(sid, []))
         with self.lock:
-            out = [f"\u23f3 **{shorten(bare(self.doing()), 2 * LINE - 4)}**"]
+            doing = bare(self.doing())
+            out = [f"\u23f3 **{shorten(doing, 2 * LINE - 4)}**"]
+            alive = self.pulse_line()
+            if alive:
+                out.append(alive)
             if self.stage:    # cached: only who it is up to is live
                 out.append(stage_line((*self.stage[:3], "your turn") if self.open and self.stage[3] else self.stage))
             second = []
@@ -5432,13 +5702,33 @@ class Progress:
         room = MAX_LINES - 1    # the footer follows
         text = tucked("\n".join(out), rest, "\n".join(said), room)
         if height(text) > room:    # what it does, its step and the latest remark stay in sight
-            keep = 2 if self.stage else 1
+            keep = 1 + bool(alive) + bool(self.stage)
             last, more_ = (said or [""])[-1], ""
             if height(last) > 2:
                 last, more_ = cut_line(last, 2)
             rest = "\n".join(x for x in (*out[keep:], more_, *said[:-1], rest) if x)
             text = tucked("\n".join(out[:keep]), rest, last, room)
+            if height(text) > room:    # still too high: the first line gets only one line
+                out[0] = f"\u23f3 **{shorten(doing, LINE - 4)}**"
+                text = tucked("\n".join(out[:keep]), rest, last, room)
         return text
+
+
+def shows_undo(move):
+    """False for a message that stayed in the open chat: its button is only in "Details"."""
+    record = state["moves"].get(move)
+    return bool(record) and not record.get("aside")
+
+
+def latest_move(found, shown=True):
+    """The newest move among these arrivals that still exists (and, if shown, gets a button)."""
+    return next((a["move"] for a in reversed(found)
+                 if (shows_undo(a["move"]) if shown else a["move"] in state["moves"])), None)
+
+
+def rows_below(sid, move):
+    """The button rows below a work message or notice of a routed message."""
+    return [undo_rows(sid, move)] if shows_undo(move) else []
 
 
 def undo_rows(sid, move):
@@ -5454,9 +5744,8 @@ def progress_params(sid, progress):
         else ("\U0001f50e Details", f"progress:{sid}")
     rows = [[("\u26d4 Stop", f"stop:{sid}"), other]]
     with lock:
-        move = progress.newest_move(sid)
-    if move:
-        rows.append(undo_rows(sid, move))
+        move = progress.newest_move(sid, shown=True)
+    rows += rows_below(sid, move)
     return dict(chat_id=ALLOWED, reply_markup=keyboard(rows))
 
 
@@ -5482,7 +5771,8 @@ def move_progress(sid, progress, body):
             old = new
         else:
             old, progress.message_id = progress.message_id, new
-    retire_progress(old, "\u2714 Continued below.")
+    if old:
+        retire_progress(old, "\u2714 Continued below.")
 
 
 def report_progress(sid, progress, done, body):
@@ -5495,8 +5785,11 @@ def report_progress(sid, progress, done, body):
                 continue
             new = progress.body(sid, state["progress"])
             since = now - last
-            move = progress.move and time.monotonic() - moved >= MOVE_EVERY
+            # without a message the first send failed: send it, there is nothing to edit
+            move = (progress.move or not progress.message_id) and time.monotonic() - moved >= MOVE_EVERY
             if not move:
+                if not progress.message_id:
+                    continue
                 if not (progress.force or new != body and since >= gap or since >= PROGRESS_IDLE):
                     continue
                 if progress.note.startswith("Waiting") and not since >= PROGRESS_IDLE:
@@ -5533,6 +5826,11 @@ def end_progress(progress, done, reporter):
     done.set()
     with progress.lock:
         progress.over, message_id = True, progress.message_id
+        alert, progress.alert = progress.alert, None
+    if alert:
+        menu_dirty.set()
+        if not closing:
+            retire_progress(alert, "\u2714 Finished.")
     if reporter:
         reporter.join(1)
     if message_id and not closing:
@@ -5611,7 +5909,8 @@ def take_slot(sid, progress):
             slot_free.notify_all()
 
 
-def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False, origin=None, typed=None):
+def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=False, origin=None, typed=None,
+           job=None):
     """typed: what the user themself wrote or said, only for their own messages; it is noted below an
     open question. The question is over either way, its message changes after the prompt is on its way."""
     with lock:
@@ -5619,42 +5918,56 @@ def submit(sid, prompt, announce=True, line=None, move=None, force=False, due=Fa
         if asked:
             save()
     try:
-        pass_on(sid, prompt, announce, line, move, force, due, origin)
+        pass_on(sid, prompt, announce, line, move, force, due, origin, job)
     finally:
         if asked:
             end_question(asked, choice_line("You wrote", typed) if typed else None)
 
 
-def pass_on(sid, prompt, announce, line, move, force, due, origin):
+def pass_on(sid, prompt, announce, line, move, force, due, origin, job=None):
     """announce: the user wrote it. line: what the work message says about it. move: it was routed.
     force: the user starts it although the pause is not over. due: it is the next of the waiting ones.
-    origin: who asks, see prompt_step(); else "user" if announce."""
+    origin: who asks, see prompt_step(); else "user" if announce.
+    job: the id of the job that starts; it is removed only together with what replaces it."""
     with lock:
         if sid not in state["sessions"]:
             return
-    if not prompt.startswith(("/", TERM_PREFIX)) and prompt != CONTINUE:
+    if not prompt.startswith(("/", TERM_PREFIX)) and prompt not in RESUMES:
         note_context(sid, request=visible(prompt))
     with lock:
         if sid not in state["sessions"]:
             return
-        state["sessions"][sid].pop("closed", None)
-        state["sessions"][sid].pop("touched", None)    # the grace of an opened chat ends with a message
+        entry = next((j for j in state["jobs"] if j["id"] == job), None) if job else None
+        if job and not entry:
+            return    # started, stopped or removed meanwhile
         queued = sid in running
         s, run_ = state["sessions"][sid], state["pilot"]["run"]
         mine = bool(s.get("pilot"))
         if mine and state["pilot"]["paused"] and not queued:    # the user's Pause wins
             if run_:
                 run_["outcome"] = "stopped"
-                save()
+            if entry:    # the pause drops it, as before
+                state["jobs"].remove(entry)
+                note_job_decisions(entry)
+            save()
             return
         # The user works in the same project: nothing more is built on what comes out of this.
         beside = run_ and not mine and s["project"] == run_["project"] and not run_.get("mixed")
-        if beside:
-            run_["mixed"] = True
-        earlier = limit_jobs(sid)
-        step = prompt_step(sid, origin or ("user" if announce else "bot"))
+        earlier = [j for j in limit_jobs(sid) if j is not entry]
         # Nothing overtakes what already waits for the limit.
         wait = not force and bool(earlier and not due or not queued and limit_until())
+        if entry and wait and entry["kind"] == "limit":    # the pause began again: it keeps its place
+            entry["at"] = max(entry["at"], limit_until())
+            save()
+            return
+        if entry:    # in the same save as what replaces it: a crash loses nothing
+            state["jobs"].remove(entry)
+            note_job_decisions(entry)
+        state["sessions"][sid].pop("closed", None)
+        state["sessions"][sid].pop("touched", None)    # the grace of an opened chat ends with a message
+        if beside:
+            run_["mixed"] = True
+        step = prompt_step(sid, origin or ("user" if announce else "bot"))
         if wait and mine:
             if run_:
                 run_["outcome"] = "limit"
@@ -5694,7 +6007,7 @@ def pass_on(sid, prompt, announce, line, move, force, due, origin):
                 progress.move = True    # the user wrote: it comes down and counts the message
             else:
                 notice("Saved for later. First answer the question above." if asking
-                       else "Saved. Claude reads it next.", [undo_rows(sid, move)] if move else None, about=sid)
+                       else "Saved. Claude reads it next.", rows_below(sid, move) or None, about=sid)
         return
     report()    # first report the work, then look whether an update is being installed
     if installing():
@@ -5711,7 +6024,7 @@ def pass_on(sid, prompt, announce, line, move, force, due, origin):
         if mine:
             return
         send("⏳ An update is being installed. Your message runs after the restart.",
-             [undo_rows(sid, move)] if move else None, about=sid)
+             rows_below(sid, move) or None, about=sid)
         return
     threading.Thread(target=worker, args=(sid, prompt, force), daemon=True).start()
 
@@ -5737,7 +6050,7 @@ def next_batch(sid, waiting):
     def style(prompt):
         """None: a prompt that has to run alone."""
         found = BLOCK.search(prompt)
-        if prompt.startswith(("/", TERM_PREFIX)) or prompt == CONTINUE or commit_sent(sid, prompt):
+        if prompt.startswith(("/", TERM_PREFIX)) or prompt in RESUMES or commit_sent(sid, prompt):
             return None
         return found[0].strip() if found else ""
     size = len(batch[0])
@@ -5788,6 +6101,8 @@ def take_arrivals(sid, prompts):
             if a["prompt"] in wanted:
                 wanted.remove(a["prompt"])
                 taken.append(a)
+            elif a.get("also") and a["prompt"] in prompts:    # of a restarted run: all of its lines
+                taken.append(a)
             else:
                 left.append(a)
         if left:
@@ -5801,16 +6116,29 @@ def take_arrivals(sid, prompts):
                 for m in state["moves"][ident]["msgs"]:
                     found.setdefault(m.get("message_id") or id(m), m)
             newest["msgs"] = list(found.values())
+            if any(shows_undo(ident) for ident in moves):
+                newest.pop("aside", None)
             save()
     return taken
 
 
 def worker(sid, prompt, force=False):
+    try:
+        work_through(sid, prompt, force)
+    except BaseException as e:    # a thread dies only like this: at once, nothing has to watch for it
+        log("worker died:", repr(e))
+        worker_lost(sid)
+
+
+def work_through(sid, prompt, force):
+    """Run the prompts of a chat one after the other."""
     batch = []    # the queued messages that make up the prompt
     while prompt is not None and not closing:
-        until = None
+        until = again = None    # again: a restart of a run without a signal
+        size = transcript_size(sid)    # what Claude receives of this prompt comes after it
         with lock:
             state["running"][sid] = prompt
+            state["marks"][sid] = size
             silent = pilot_marked(sid)    # an unattended run sends nothing
             save()
         try:
@@ -5820,6 +6148,8 @@ def worker(sid, prompt, force=False):
                     at = limit_until() or time.time()
                     hold_queue(sid, at, (prompt, [prompt]))
                 say_held(sid, at, "Your message is saved", sound=True)
+            elif until and until[0] == "hung":
+                again = until[1]
             elif until:
                 hold_for_limit(sid, prompt, *until)
         except Exception as e:
@@ -5837,11 +6167,20 @@ def worker(sid, prompt, force=False):
             return
         try:
             with lock:
-                cut = bool(until) or sid in stopped or silent
+                cut = bool(until) or sid in stopped or sid in hung or silent
             drop_offers(sid) if cut else keep_offers(sid)
         except Exception as e:
             log("project offer failed:", repr(e))
         with lock:
+            halted = bool(again) and (sid in stopped or sid not in state["sessions"])    # Stop wins
+            if halted:
+                arrivals[sid] = [a for a in arrivals.get(sid, []) if a["prompt"] != again]
+                if not arrivals[sid]:
+                    del arrivals[sid]
+                again = None
+            hung.pop(sid, None)
+            if not again:
+                restarts.pop(sid, None)    # only restarts in a row count
             stopped.discard(sid)    # a stop never reaches messages sent after it
             if state["first"] == sid and not until:    # it has had its turn
                 state["first"] = ""
@@ -5850,6 +6189,8 @@ def worker(sid, prompt, force=False):
                 state["sessions"][sid]["seen"] = time.time()
             slots.discard(sid)
             slot_free.notify_all()
+            if again:
+                queues.setdefault(sid, []).insert(0, again)
             held = 0
             if queues.get(sid) and limit_until():    # in the same block that would start them
                 at = limit_until()
@@ -5866,12 +6207,21 @@ def worker(sid, prompt, force=False):
                 steps.pop(sid, None)
                 running.pop(sid, None)
                 state["running"].pop(sid, None)
+                state["marks"].pop(sid, None)
+            else:
+                running[sid] = None    # the process of the run before is gone
             save()
         if held:
             try:
-                say_held(sid, at, "Your messages are saved" if held > 1 else "Your message is saved")
+                say_held(sid, at, "The task is kept" if again else
+                         "Your messages are saved" if held > 1 else "Your message is saved")
             except Exception as e:
                 log("limit note not sent:", repr(e))
+        if halted and sid in state["sessions"]:    # follow() had not said it
+            try:
+                notice("\u26d4 Stopped.", about=sid)
+            except Exception as e:
+                log("stop note not sent:", repr(e))
         if prompt is None:    # before the report: a verification counts as work at once
             try:
                 if not cut:    # before task_step: an open check is the card
@@ -5891,6 +6241,123 @@ def worker(sid, prompt, force=False):
             pilot_tick(now=True)
 
 
+def worker_lost(sid):
+    """Free what a dead worker still holds and offer to continue."""
+    if closing:    # the state stays as it is, the next start recovers from it
+        return
+    with lock:
+        prompt = state["running"].get(sid)
+    if prompt is not None:
+        try:
+            prompt = resume_prompt(sid, prompt)
+        except Exception as e:
+            log("cannot tell how to resume:", repr(e))
+    with lock:
+        pilot = pilot_marked(sid)    # before the progress goes
+        proc = running.pop(sid, None)
+        state["running"].pop(sid, None)
+        state["marks"].pop(sid, None)
+        waiting = queues.pop(sid, [])
+        for held in (steps, waiters, restarts, hung, progresses):
+            held.pop(sid, None)
+        slots.discard(sid)
+        stopped.discard(sid)
+        slot_free.notify_all()
+        kept = [] if prompt is None else [prompt]
+        kept += waiting
+        offer = bool(kept) and sid in state["sessions"] and not pilot
+        if offer:
+            state["interrupted"][sid] = kept
+    if proc and proc.poll() is None:
+        threading.Thread(target=terminate, args=(proc, 8, True), daemon=True).start()
+    try:
+        save()
+    except Exception as e:    # a full disk may be why the worker died
+        log("state not saved:", repr(e))
+    try:
+        if pilot:
+            pilot_over(sid, "restart")
+    except Exception as e:
+        log("autopilot not told:", repr(e))
+    try:
+        report()
+        if offer:
+            send(f"\u26a0\ufe0f {label(sid)}\nThe bot lost this chat.",
+                 [[("\u25b6\ufe0f Continue", f"cont:{sid}")]], about=sid, sound=True)
+    except Exception as e:
+        log("send failed:", repr(e))
+
+
+def processes():
+    """{pid: (parent, start, CPU seconds, state)} of everything that runs, from one pass over /proc."""
+    out, tick = {}, os.sysconf("SC_CLK_TCK")
+    for name in os.listdir("/proc"):
+        if name.isdigit():
+            try:
+                with open(f"/proc/{name}/stat", "rb") as f:
+                    raw = f.read()
+                x = raw[raw.rindex(b")") + 2:].split()    # the name before may contain anything
+                # with the children that have ended: a build is many short processes
+                out[int(name)] = int(x[1]), int(x[19]), sum(map(int, x[11:15])) / tick, x[0].decode()
+            except (OSError, ValueError, IndexError):    # it has just ended
+                continue
+    return out
+
+
+def below(table, pid):
+    """The pids of all descendants of a process, without itself."""
+    children = {}
+    for child, entry in table.items():
+        children.setdefault(entry[0], []).append(child)
+    out, seen, todo = [], {pid}, collections.deque([pid])
+    while todo:
+        for child in children.get(todo.popleft(), []):
+            if child not in seen:
+                seen.add(child)
+                out.append(child)
+                todo.append(child)
+    return out
+
+
+def offspring(proc, table, tree):
+    """{pid: start} of what a run started: with tree its descendants, always all that carry its key."""
+    found = set(below(table, proc.pid)) if tree else set()
+    key = getattr(proc, "key", None)
+    if key:    # orphans and sessions of their own still have it in their environment
+        entry = f"BOT_KEY={key}".encode()
+        for pid in table:
+            try:
+                with open(f"/proc/{pid}/environ", "rb") as f:
+                    if entry in f.read().split(b"\0"):
+                        found.add(pid)
+            except OSError:
+                continue
+    return {pid: table[pid][1] for pid in found
+            if pid in table and pid not in (os.getpid(), proc.pid) and table[pid][3] not in ("Z", "X")}
+
+
+def end_family(proc, seen):
+    """End what is left of a stopped run; the start time tells a reused pid from the noted process."""
+    for sig, wait in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0)):
+        table = processes()
+        seen.update(offspring(proc, table, False))    # by key only: the pid of the dead Claude may be reused
+
+        def left():
+            return [pid for pid, start in seen.items()
+                    if pid in table and table[pid][1] == start and table[pid][3] not in ("Z", "X")]
+        if not left():
+            return
+        for pid in left():
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        end = time.monotonic() + wait
+        while time.monotonic() < end and left():
+            time.sleep(0.1)
+            table = processes()
+
+
 def signal_group(proc, sig):
     try:
         os.killpg(proc.pid, sig)
@@ -5898,8 +6365,10 @@ def signal_group(proc, sig):
         pass
 
 
-def terminate(proc, grace=8):
-    """End the whole process group, including children that outlive Claude."""
+def terminate(proc, grace=8, family=False):
+    """End the whole process group, including children that outlive Claude; with family also its commands."""
+    # Before the signal: orphans lose their parent. A reaped pid may be someone else's, then only the key counts.
+    seen = offspring(proc, processes(), proc.returncode is None) if family else {}
     signal_group(proc, signal.SIGTERM)
     try:
         proc.wait(grace)
@@ -5907,6 +6376,8 @@ def terminate(proc, grace=8):
         pass
     signal_group(proc, signal.SIGKILL)
     proc.wait()
+    if family:
+        end_family(proc, seen)
 
 
 def lines(proc, done):
@@ -5948,7 +6419,7 @@ def run(sid, prompt, batch=(), force=False):
     progress.ungated = force
     # What the user writes to such a session is answered as usual.
     progress.quiet = not progress.pilot and (task_binding(sid) or {}).get("phase") == "check" \
-        and (prompt == CONTINUE or prompt.startswith(("Check task #", "Report the verdict of task #")))
+        and (prompt in RESUMES or prompt.startswith(("Check task #", "Report the verdict of task #")))
     # The commit the user tapped shows in its card. With a message of the user it is answered as usual.
     progress.quiet = progress.quiet or not progress.pilot and len(batch) < 2 and bool(commit_sent(sid, prompt))
     progress.arrivals = take_arrivals(sid, batch or [prompt])
@@ -5975,7 +6446,7 @@ def run(sid, prompt, batch=(), force=False):
     progress.message_id = sent and sent["message_id"]
     remember(sid, progress.message_id)
     with lock:
-        move = progress.newest_move()
+        move = progress.newest_move(shown=True)
     if move and not progress.message_id and not progress.pilot:    # the undo must not get lost
         try:
             notice(f"\u2192 {target_name(sid)}", [undo_rows(sid, move)], about=sid)
@@ -5983,13 +6454,20 @@ def run(sid, prompt, batch=(), force=False):
             log("undo not sent:", repr(e))
     done = threading.Event()
     reporter = None
-    if progress.message_id:
+    if not progress.pilot and not progress.quiet:    # also after a failed first send
         reporter = threading.Thread(target=report_progress, args=(sid, progress, done, body), daemon=True)
         reporter.start()
     try:
         until = follow(sid, prompt, s, progress)
         if not until:
             return None
+        if isinstance(until, tuple):    # ("hung", what goes on)
+            with lock:    # the same undo and lines with what goes on; its decisions stay noted in "decided"
+                kept = [{**a, "prompt": until[1], "also": True} for a in progress.arrivals
+                        if a["move"] or a.get("keep")]
+                arrivals[sid] = kept + arrivals.get(sid, [])
+                steps.setdefault(sid, []).insert(0, [until[1], place["step"]])
+            return until
         with lock:    # it runs again later, with the same undo and, if it did not even start, the same lines
             kept = [{**a, "prompt": prompt} for a in progress.arrivals
                     if a["move"] or until == HELD and a.get("keep")]
@@ -6047,6 +6525,8 @@ def follow(sid, prompt, s, progress):
     resume = "--resume" in args
     model, effort = run_profile(project, binding)
     args += ["--model", model, "--effort", effort]
+    if PARTIAL_EVENTS:
+        args.append("--include-partial-messages")
     term = term_active(project) and not progress.pilot
     settings = compile_rules(project, binding, term, progress.pilot)
     if settings:
@@ -6080,6 +6560,7 @@ def follow(sid, prompt, s, progress):
             proc = subprocess.Popen(args, cwd=PROJECTS / s["project"], env=env,
                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, start_new_session=True)
+            proc.key = run_key
             running[sid] = proc
 
     result, compacted, noise, start = None, None, [], time.time()
@@ -6091,13 +6572,14 @@ def follow(sid, prompt, s, progress):
     def finished():
         """Polled while Claude runs; closes stdin once nothing more is expected."""
         quiet_for = time.time() - max(active_at, progress.resumed)
-        if not channel.closed and not progress.open:
-            if turn or not tasks:    # a silent turn must not keep the run open for good
-                limit = BACKGROUND_TIME if turn else IDLE_CLOSE
-            else:
+        if not channel.closed and not progress.open and not turn:    # a silent turn is the watcher's job
+            still, limit = quiet_for, IDLE_CLOSE
+            if tasks:
                 shells = all(kind == "local_bash" for kind, _ in tasks.values())
                 limit = EXIT_GRACE if shells and queues.get(sid) else BACKGROUND_TIME
-            if quiet_for >= limit:
+                if limit == BACKGROUND_TIME and progress.cpu and quiet_for < BACKGROUND_MAX:
+                    still = min(quiet_for, time.monotonic() - progress.cpu)    # it works without a word
+            if still >= limit:
                 ended[:] = [name for _, name in tasks.values()]
                 channel.close()
         return channel.closed and (not turn or quiet_for >= BACKGROUND_TIME)
@@ -6130,6 +6612,12 @@ def follow(sid, prompt, s, progress):
                     continue
                 if kind == "keep_alive":
                     continue
+                if kind != "tool_progress":    # a clock of the CLI, it comes while a command hangs too
+                    progress.signal = time.monotonic()
+                    progress.trouble = kind == "system" and e.get("subtype") == "api_retry"
+                if kind == "stream_event":    # a piece of a message: only a sign of life
+                    active_at = time.time()
+                    continue
                 active_at = time.time()
                 if kind == "control_request":
                     try:
@@ -6146,10 +6634,16 @@ def follow(sid, prompt, s, progress):
                     if kind == "rate_limit_event":
                         info = e.get("rate_limit_info") or {}
                         usage_from_event(info)
-                        if progress.pilot and (info.get("isUsingOverage") is True or pilot_over_limit()):
+                        overage = info.get("isUsingOverage") is True
+                        if progress.pilot and overage:
+                            progress.overage = overage_end(info)
+                        if progress.pilot and (overage or pilot_over_limit()):
                             pilot_cut(sid, "limit")
                 except Exception as error:
                     log("event not understood:", repr(error))
+                if kind == "assistant" and not e.get("error") and not e.get("parent_tool_use_id"):
+                    with lock:    # it got through: the next interrupted chat may start
+                        resumed.pop(sid, None)
                 if kind == "assistant" and (digest or forwarding):    # Claude has received the rules
                     with lock:
                         if digest:
@@ -6162,6 +6656,7 @@ def follow(sid, prompt, s, progress):
                 if kind == "system" and subtype == "init" \
                         or kind == "assistant" and not e.get("parent_tool_use_id"):
                     turn, progress.note = True, "Claude is working …"
+                    progress.turn = True
                 if kind == "system" and subtype == "init":
                     try:
                         note_memory(project, e)
@@ -6173,8 +6668,11 @@ def follow(sid, prompt, s, progress):
                         tasks = {str(t.get("task_id")): (str(t.get("task_type")),
                                                         str(t.get("description") or t.get("task_type")))
                                  for t in found}
+                        progress.background = bool(tasks)
                 if kind == "result":
-                    turn = False
+                    turn = progress.turn = False
+                    with progress.lock:
+                        progress.tools.clear()
                     # After background work an empty result may follow the real one.
                     if result is not None and e.get("num_turns") == 0 \
                             and not (e.get("result") or e.get("errors") or e.get("is_error")):
@@ -6195,7 +6693,7 @@ def follow(sid, prompt, s, progress):
                 elif kind == "rate_limit_event":
                     info = e.get("rate_limit_info") or {}
                     if info.get("status") == "rejected":
-                        limited, reset = True, info.get("resetsAt") or reset
+                        limited, reset = True, reset_time(info.get("resetsAt"), time.time()) or reset
                         credits = info.get("errorCode") == "credits_required"
                 elif kind == "assistant":
                     limited = limited or e.get("error") == "rate_limit"
@@ -6209,6 +6707,9 @@ def follow(sid, prompt, s, progress):
             proc.wait(EXIT_GRACE)
         except subprocess.TimeoutExpired:
             terminate(proc, 2)
+        ender = getattr(proc, "ender", None)
+        if ender:    # a continued chat never runs beside its old command
+            ender.join(15)
     for sender in senders:
         sender.join()
     if closing:
@@ -6216,12 +6717,15 @@ def follow(sid, prompt, s, progress):
 
     with lock:
         was_stopped = sid in stopped
+        cut = hung.get(sid)
         why = stop_notes.get(sid)
     waits = limited and not credits and (result is None or result.get("is_error"))
     until = None
     if waits:
         until = max(reset, time.time() + 60) if reset else time.time() + 1800
         limit_hit(until)
+    whole = result is not None and not turn and not result.get("is_error")    # it had finished just before
+    mute = cut is not None and not was_stopped and not waits and not whole
     if proc:
         numbers = result or {}
         spent = numbers.get("usage") if isinstance(numbers.get("usage"), dict) else {}
@@ -6235,13 +6739,15 @@ def follow(sid, prompt, s, progress):
                 seconds=round(time.time() - start), num_turns=numbers.get("num_turns"),
                 output_tokens=spent.get("output_tokens"), total_cost_usd=numbers.get("total_cost_usd"),
                 outcome="stopped" if was_stopped else "limit" if waits
-                else "error" if result is None or result.get("is_error") else "ok",
+                else "hung" if mute else "error" if result is None or result.get("is_error") else "ok",
                 denials=len(numbers.get("permission_denials") or []), usage_before=before, usage_after=usage_now(),
                 **({"pilot": 1} if progress.pilot else {}))
     if progress.pilot:    # nothing is sent: the outcome is kept for the autopilot
         outcome = progress.cut or ("stopped" if was_stopped else "limit" if waits
                                    else "error" if result is None or result.get("is_error") else "ok")
-        return pilot_over(sid, outcome, progress.denied, until)
+        return pilot_over(sid, outcome, progress.denied, max(until or 0, progress.overage or 0) or None)
+    if mute:
+        return after_hang(sid, prompt, progress, start, cut)
     if progress.quiet:    # the card of the check tells how it went; a usage limit is still told
         if result is not None and not sent:
             deliver(sid, prompt, result, compacted, progress, start)    # only noted
@@ -6271,6 +6777,36 @@ def follow(sid, prompt, s, progress):
                        sound=True)
     else:
         add_late_decisions(progress)
+
+
+def after_hang(sid, prompt, progress, start, since):
+    """A run without a signal was ended: ("hung", what goes on) or None if it stays stopped."""
+    again = UNSTUCK if resume_prompt(sid, prompt) == CONTINUE else prompt    # it may never have arrived
+    with lock:
+        sent = commit_run(sid, prompt)
+        for c in sent:    # its card asks again, nothing is repeated without a tap
+            c["mute"] = clock(since)
+        n = restarts.get(sid, 0)
+        if not sent and n < HANG_RESTARTS:
+            restarts[sid] = n + 1
+        save()
+    if sent:
+        return None
+    if n < HANG_RESTARTS:
+        progress.arrivals.append({"prompt": again, "move": None, "keep": True,
+                                  "line": f"Restarted, no signal since {clock(since)} ({n + 1} of {HANG_RESTARTS})"})
+        return "hung", again
+    with lock:
+        checks = [c for c in state["checks"].values() if c.get("checker") == sid and c["phase"] == "verify"]
+        for c in checks:
+            c.update(tries=1, mute=clock(since))
+        if not checks:    # "Needs you", the chat page and a restart of the bot keep it
+            kept = [p for p in state["interrupted"].get(sid, []) if p != again]
+            state["interrupted"][sid] = [again, *kept]
+        save()
+    if not progress.quiet:
+        finish_message(sid, f"\u26a0\ufe0f No signal, even after {HANG_RESTARTS} restarts. I stopped it.",
+                       [[("\u25b6\ufe0f Continue", f"cont:{sid}")]], progress, start, sound=True)
 
 
 def add_late_decisions(progress):
@@ -7506,12 +8042,12 @@ def hold_queue(sid, at, first=None):
 def say_held(sid, at, what, move=None, sound=False):
     """Tell that something waits for the limit; the message goes when the first job of the session starts."""
     with lock:
-        move = move or next((a["move"] for a in reversed(arrivals.get(sid, [])) if a["move"] in state["moves"]), None)
+        move = move if shows_undo(move) else latest_move(arrivals.get(sid, []))
     left = at - time.time()
     goes = f"goes {when(at)} (in {duration(left + 30)})" if left > 0 else "goes after the ones that wait"
     head = f"\u23f8 {label(sid)}\nUsage limit almost reached. " if sound else "\u23f8 Usage limit almost reached. "
     note_job(sid, send(f"{head}{what} and {goes}.", [[("⏰ Later", "jobs")]]
-                       + ([undo_rows(sid, move)] if move else []), about=sid, sound=sound))
+                       + rows_below(sid, move), about=sid, sound=sound))
 
 
 def note_job(sid, msg):
@@ -7528,14 +8064,14 @@ def hold_for_limit(sid, prompt, until, progress, decisions, carried_):
     with lock:
         at = max(until + LIMIT_DELAY, limit_until())
         hold_queue(sid, at, (first, [prompt]))
-        move = next((a["move"] for a in reversed(arrivals.get(sid, [])) if a["move"] in state["moves"]), None)
+        move = latest_move(arrivals.get(sid, []))
         # The run that goes on lists them in its answer too.
         job = next((j for j in limit_jobs(sid) if j["prompt"] == first), None)
         if job and carried_:
             job["decided"] = carried_
             save()
     said = f"The usage limit is reached. I go on by myself {when(at)} (in {duration(at - time.time() + 30)})."
-    rows = [[("⏰ Later", "jobs")]] + ([undo_rows(sid, move)] if move else [])
+    rows = [[("⏰ Later", "jobs")]] + rows_below(sid, move)
     if decisions:    # their requests are gone from the chat
         msg = message_with_details(sid, f"⏸ {said}", rows, progress, progress.start, decisions, True)[0]
     else:
@@ -7573,39 +8109,48 @@ def start_due_jobs():
         due = due_jobs(state["jobs"], state["first"], time.time())
     if not due:
         return
-    updating = any(j["kind"] in ("update", "termbot") for j in due) and installing()
+    # A limit job too: as an update job it would be overtaken by the next one of its chat.
+    held = ("limit", "update", "termbot")
+    updating = any(j["kind"] in held for j in due) and installing()
     with lock:
-        resumed.intersection_update(running)
+        for sid, since in list(resumed.items()):
+            if sid not in running or time.monotonic() - since > RESUME_WAIT:
+                del resumed[sid]
         start = []
         for j in due:
-            if j not in state["jobs"] or (j["kind"] in ("update", "termbot") and updating):
+            if j not in state["jobs"] or (j["kind"] in held and updating):
                 continue
             if j["kind"] == "termbot" and any(o["kind"] == "limit" and o["sid"] == j["sid"] for o in state["jobs"]):
                 continue    # what the limit interrupted goes first
             if j["kind"] == "limit":
                 if j["sid"] in running or resumed and j["sid"] != state["first"]:
                     continue
-                resumed.add(j["sid"])
-            state["jobs"].remove(j)
-            note_job_decisions(j)
-            touch(j["sid"])    # without its job the session must not look unused
+                resumed[j["sid"]] = time.monotonic()
+            touch(j["sid"])    # once its job is gone the session must not look unused
             start.append(j)
             if j["kind"] == "limit":
                 break
-        if start:
-            save()
-    for j in start:
-        if state["tidy"] and j.get("note"):
-            remove_message(j["note"])
-        if j["sid"] in state["sessions"]:
-            if j["kind"] == "termbot":    # the prompt for Claude does not change
-                outcome = re.search(r'": (\w+), exit codes ', j["prompt"])
-                line = f"Term bot: {outcome[1] if outcome else 'done'}"
-            else:
-                word = "Scheduled" if j["kind"] == "user" else "Going on"
-                line = f"{word}: {shorten(' '.join(hide_secrets(visible(j['prompt'])).split()), 80)}"
-            submit(j["sid"], j["prompt"], announce=False, line=line, due=j["kind"] == "limit",
-                   origin="later")
+    for j in start:    # submit() removes the job
+        if j["sid"] not in state["sessions"]:
+            drop_jobs(lambda x: x["id"] == j["id"])
+            continue
+        if j["kind"] == "termbot":    # the prompt for Claude does not change
+            outcome = re.search(r'": (\w+), exit codes ', j["prompt"])
+            line = f"Term bot: {outcome[1] if outcome else 'done'}"
+        else:
+            word = "Scheduled" if j["kind"] == "user" else "Going on"
+            line = f"{word}: {shorten(' '.join(hide_secrets(visible(j['prompt'])).split()), 80)}"
+        submit(j["sid"], j["prompt"], announce=False, line=line, due=j["kind"] == "limit",
+               origin="later", job=j["id"])
+        remove_job_note(j)
+
+
+def remove_job_note(job):
+    """The note about a waiting job goes once the job is gone."""
+    with lock:
+        gone = all(j["id"] != job["id"] for j in state["jobs"])
+    if gone and state["tidy"] and job.get("note"):
+        remove_message(job["note"])
 
 
 def start_waiting(ident):
@@ -7617,20 +8162,16 @@ def start_waiting(ident):
         reached = [reset for reset in state["limit_pause"].values() if reset > time.time()]
         busy_ = job and job["sid"] in running
         if job and not reached and not busy_:
-            state["jobs"].remove(job)
-            note_job_decisions(job)
             touch(job["sid"])
-            save()
     if not job:
         return show_jobs(0, "Already started or removed.")
     if reached:
         return notice(f"The usage limit is still reached. It goes {when(job['at'])}.", about=job["sid"])
     if busy_:
         return notice("This chat is still working.", about=job["sid"])
-    if state["tidy"] and job.get("note"):
-        remove_message(job["note"])
     line = f"Going on: {shorten(' '.join(hide_secrets(visible(job['prompt'])).split()), 80)}"
-    submit(job["sid"], job["prompt"], announce=False, line=line, force=True, origin="user")
+    submit(job["sid"], job["prompt"], announce=False, line=line, force=True, origin="user", job=job["id"])
+    remove_job_note(job)
     show_jobs(0, "\u25b6\ufe0f Started.")
 
 
@@ -7966,7 +8507,7 @@ def report_saved(sid, name):
     text = f"📎 Saved: {', '.join(names)}\nNow write what Claude should do with it."
     with lock:
         move = held_moves.get(sid)
-    rows = [undo_rows(sid, move)] if move else None
+    rows = rows_below(sid, move) or None
     if len(names) > 1 and replace(saved_note["id"], text, rows):
         saved_note["names"] = names
         return
@@ -8058,6 +8599,11 @@ def receive_voice(msg, sid, waiting=None):
         send("⚠️ I could not understand the recording. It is saved as a file.", about=sid)
         remove_message(waiting)
         return receive_file(msg, sid)
+    with lock:    # "Wrong chat" finds the prompt by these words
+        for m in state["moves"].get(msg.get("_move"), {}).get("msgs", []):
+            if text and m.get("message_id") == msg.get("message_id"):
+                m["_spoken"] = text
+                save()
     if not text:
         return finish_note(waiting, "🎙 I heard no words.")
     if units(text) < 3500:
@@ -8155,28 +8701,21 @@ def send_keyboard(text):
 
 def menu_view():
     """(text, rows, key) of the menu. The key leaves the limits out: their text changes by the minute."""
-    cur = state["current"]
     with lock:
         busy_ = [sid for sid in running if sid in state["sessions"]]
         held = sum(is_waiting(sid) for sid in busy_)
     limits = usage_line()
-    chat_ = bare(label(cur)) if cur in state["sessions"] else "none"
     active = len(busy_) - held
     working = f"{active} chat{'' if active == 1 else 's'}" + (f", {held} waiting" if held else "") if busy_ else None
-    text = [tile("☰ **Menu**", fact("Chat", chat_), fact("Working", working) if working else None,
+    text = [tile("☰ **Menu**", fact("Working", working) if working else None,
                  fact("Limits", limits) if limits else None, pause_line() or level_line() or None)]
     must, later = needs_items()
     found = len(must)
     if found:
         text.append(f"\U0001f514 {found} thing{'' if found == 1 else 's'} need{'s' if found == 1 else ''} you")
-    last = [("ℹ️ Help", "help")]
-    if len(busy_) == 1:
-        last.append((f"⛔ Stop: {shorten(title(busy_[0]), 40)}", f"stop:{busy_[0]}"))
-    elif busy_:
-        last.append(("⛔ Stop a chat", "stops"))
     rows = [[("🗺 Tasks", "lv:tasks"), ("📁 Projects", "lv:projects")],
             [("\U0001f319 Autopilot", "ap"), ("⏰ Later", "jobs")],
-            [("📊 Usage", "usage"), ("⚙️ Settings", "lv:settings")], last, back()]
+            [("📊 Usage", "usage"), ("⚙️ Settings", "lv:settings")], [("ℹ️ Help", "help")], back()]
     return "\n".join(text), rows, ("menu", tuple(must), tuple(later), active, held)
 
 
@@ -8481,6 +9020,8 @@ def show_group(project, group, note=""):
                       f"wv:{scope}")])
     if group == "perm":
         rows.append([(f"📜 Command rules ({len(effective_rules(project))})", f"ru:{scope}")])
+    if group == "sess":
+        rows.append([("Long tasks \u2026", f"sg:{scope}:long")])
     if group == "sess" and not project:
         rows.append([(f"Tidy chat: {'on' if state['tidy'] else 'off'}", "tidy")])
         rows.append([(f"Progress detail: {DETAILS[state['progress']]}", "detail")])
@@ -8488,11 +9029,13 @@ def show_group(project, group, note=""):
         rows.append(back(f"sg:{scope}:{parent}"))
     else:
         rows.append(back(f"sg:{scope}" if project else "settings"))
-    heading = GROUPS[parent] + " · more" if parent else GROUPS[group]
+    heading = f"{GROUPS[parent]} · {SUBNAMES[group]}" if parent else GROUPS[group]
     head = f"**{project}** · {heading}" if project else f"**{heading}**"
     text = []
     if project:
         text.append("📌 = only this project")
+    if group == "long":
+        text.append("What happens when a task takes long.")
     if group in ("work", "more", "habits"):
         text.append("Claude gets this with a chat's first message, and after changes.")
     if group == "git":
@@ -9151,6 +9694,9 @@ def session_status(sid, last):
             out = [f"⏳ Working for {elapsed(time.time() - progress.start)}"]
             with progress.lock:
                 out.append(progress.doing().replace("```", "'''"))
+                alive = progress.pulse_line()
+                if alive:
+                    out.append(alive)
         else:
             out = ["⏳ Working"]
     elif held:
@@ -9268,6 +9814,9 @@ def chat_button(sid, s, state_, status):
             order = wait_order(waiters, state["first"], time.time())
         if sid in order:
             task = f"place {order.index(sid) + 1} \u00b7 {task}"
+    progress = progresses.get(sid)
+    if state_ == "working" and progress and progress.late:
+        task = f"no signal {max(1, int((time.monotonic() - progress.signal) // 60))} min \u00b7 {task}"
     text = shorten(" ".join(title(sid).split()), max(8, 55 - len(name) - len(task)))
     return (f"{icon} {task}{text} · {name}", f"use:{sid}")
 
@@ -12356,12 +12905,13 @@ def commit_over(c):
         leads = {x["lead"] for _, x in found if x.get("lead")}
         for k, x in found:
             passed, how, open_ = looked[k]
+            mute = x.pop("mute", None)    # the run that was asked gave no signal
             for name in ("sent", "by", "tapped"):
                 x.pop(name, None)
             x["card"] = None
             if passed:
                 continue
-            if blocked and blocked != "never":
+            if blocked and blocked != "never" and not mute:    # after a hang it needs a new tap
                 x.update(granted=True, held=True)
                 continue
             # All that was tapped is committed, and what is open now was never on the card.
@@ -12372,6 +12922,8 @@ def commit_over(c):
             said = f" Claude: {x['said']}" if x.get("said") else ""
             why = "files are not committed" if how.startswith("not committed:") else shown(how, 80)
             note = f"New since your tap: {some_names(open_)}." if new else f"It did not work ({why})."
+            if mute:
+                note, said = f"No signal since {mute}, so I stopped it.", ""
             x.update(alert=True, note=note + said)
         save()
     step_shared(found, leads)
@@ -12465,6 +13017,17 @@ def commit_sent(sid, prompt):
     with lock:
         return [c for c in state["checks"].values()
                 if c["phase"] == "commit" and c.get("by") == sid and c.get("sent") == prompt]
+
+
+def commit_run(sid, prompt):
+    """Like commit_sent(), also for what goes on with such a run, e.g. after a usage limit."""
+    with lock:
+        found = commit_sent(sid, prompt)
+        if found or prompt not in RESUMES:
+            return found
+        return [c for c in state["checks"].values() if c["phase"] == "commit" and c.get("by") == sid
+                and c.get("sent") not in queues.get(sid, [])
+                and not any(j["sid"] == sid and j["prompt"] == c.get("sent") for j in state["jobs"])]
 
 
 def draw_lead(project):
@@ -13166,6 +13729,8 @@ def log_verdict(c, points, wrong=0):
 def verified(cid, c):
     """The checking session has ended: act on what it reported."""
     checker, points = c["checker"], c["points"]
+    with lock:
+        mute = c.pop("mute", None)
     if points is not None:
         withdraw(checker)    # its answer asks nothing
         log_verdict(c, points)
@@ -13178,7 +13743,7 @@ def verified(cid, c):
                 save()
         if again:
             return submit(checker, f"Report the verdict of task #{c['id']} now, as described.", announce=False)
-        ask_user(cid, c, "stuck", "the check gave no verdict")
+        ask_user(cid, c, "stuck", "the check gave no signal" if mute else "the check gave no verdict")
     elif any(p["ok"] is False for p in points):
         if c["round"] < CHECK_ROUNDS:
             send_back(cid, c)
@@ -13710,6 +14275,8 @@ def needs_items():
                  if o["shown"] and any(not i["sid"] for i in o["items"])]
         # "use:" only opens the chat: a shifted row can never start Claude.
         must += [(f"▶️ Continue {label(sid)}", f"use:{sid}") for sid in state["interrupted"]]
+        must += [(f"\u26a0\ufe0f No signal: {label(sid)}", f"use:{sid}") for sid, p in list(progresses.items())
+                 if p.alert]
         later = [(f"\U0001f4a1 {v['title']}", f"nd:s:{k}") for k, v in state["suggestions"].items()
                  if v["status"] == "open"]
     if update_waiting():
@@ -14166,6 +14733,12 @@ def action(name, arg=""):
                 show_stops("Nothing is running in this chat. Stop another one?")
             else:
                 notice("Nothing is running.")
+    elif name == "hung":
+        progress = progresses.get(arg)
+        if progress and cut_hung(arg, progress, sure=True):
+            restarts.pop(arg, None)    # the user's own restart does not count
+        else:
+            notice("Nothing to restart.", about=arg if arg in state["sessions"] else None)
     elif name == "first":
         run_first(arg)
     elif name == "cont":
@@ -14281,7 +14854,7 @@ def deliver_message(msg, sid):
     if held_files and not command and (not is_media(msg) or msg.get("voice") or msg.get("caption")):
         deliver_files(sid)
     with lock:
-        state["routed"] = {"sid": sid, "date": msg.get("date", 0), "at": time.time()}
+        state["routed"] = {"sid": sid, "date": msg.get("date", 0), "at": time.time(), "move": msg.get("_move")}
     if is_media(msg):
         if msg.get("voice"):
             if "_waiting" in msg:    # the router already said so
@@ -14462,27 +15035,30 @@ def words_of(msg):
 
 
 def quick_target(msg, cur):
-    """The session a message belongs to by simple rules, or None."""
+    """(session, why) by simple rules, else (None, None).
+    why: "follow" the message before, "new" the first chat, "rule" any other."""
     words = words_of(msg)
     with lock:
         group = msg.get("media_group_id")
         if group and albums.get(group) in state["sessions"]:
-            return albums[group]
+            return albums[group], "follow"
         sessions, names = routable_sessions(), projects()
         if not sessions and len(names) == 1:
-            return open_session()
+            sid = open_session()
+            return sid, "new" if sid else None
         if len(sessions) == 1 and len(names) == 1:
-            return next(iter(sessions)) if next(iter(sessions.values()))["project"] == names[0] else None
+            sid, s = next(iter(sessions.items()))
+            return (sid, "rule") if s["project"] == names[0] else (None, None)
         routed = state["routed"]
         if cur in sessions and time.time() - 1800 <= state["opened"] and state["opened"] > routed.get("at", 0):
-            return cur
+            return cur, "rule"
         named = set(named_projects([{"text": words}]))
 
         def only(sid):
             return not named - {sessions[sid]["project"]}
         sid = routed.get("sid")
         if sid in sessions and 0 <= msg.get("date", 0) - routed.get("date", 0) <= 5 and only(sid):
-            return sid
+            return sid, "follow"
         used = [(e.get("time", 0), sid) for sid, e in context["sessions"].items() if sid in sessions]
         if used and words:
             at, sid = max(used)
@@ -14490,8 +15066,8 @@ def quick_target(msg, cur):
             short = count <= 3 and len(words) <= 30
             if time.time() - at <= 600 and only(sid) \
                     and (short or sid in state["replies"] and count <= 12 and len(words) <= 80):
-                return sid
-    return None
+                return sid, "rule"
+    return None, None
 
 
 def route_view(msg):
@@ -14622,9 +15198,40 @@ def route_line(sid, new=False):
     return f"\u2192 {target_name(sid)}"
 
 
+def keep_move(sid, msg, by, cur):
+    """Note a routed message, so that "Wrong chat" can move it. by: "model" or "rule".
+    cur: the open chat; a message that stayed there has the button in "Details" only."""
+    move = uuid.uuid4().hex[:8]
+    with lock:
+        state["moves"][move] = {"sid": sid, "msgs": [msg], "by": by, **({"aside": True} if sid == cur else {})}
+        for old in list(state["moves"])[:-MOVES_KEPT]:
+            del state["moves"][old]
+        save()
+    return move
+
+
+def rule_move(sid, msg, why, cur):
+    """The move of a message a rule sent to sid, or None. An album or a split text is one move."""
+    if why == "new":
+        return None
+    if why == "follow":
+        group = msg.get("media_group_id")
+        with lock:
+            before = state["routed"].get("move")
+            ident = next((i for i, m in reversed(list(state["moves"].items())) if m["sid"] == sid and group
+                          and any(x.get("media_group_id") == group for x in m["msgs"])), before)
+            record = state["moves"].get(ident)
+            if record and record["sid"] == sid:
+                record["msgs"] = [*record["msgs"], msg]
+                save()
+                return ident
+        if before:
+            return None
+    return keep_move(sid, msg, "rule", cur)
+
+
 def route_send(msg, targets, parts, cur, entry):
-    """Deliver to the sessions the model chose. A message that went elsewhere gets an undo,
-    which its work message shows."""
+    """Deliver to the sessions the model chose, each with an undo."""
     pieces_ = []
     for target in targets:
         kind, value = target["to"]
@@ -14632,15 +15239,8 @@ def route_send(msg, targets, parts, cur, entry):
         piece = msg
         if len(targets) > 1:
             piece = {**msg, "text": "\n\n".join(parts[n - 1] for n in sorted(target["parts"]))}
-        move = None
-        if kind == "n" or sid != cur or len(targets) > 1:
-            move = uuid.uuid4().hex[:8]
-            with lock:
-                state["moves"][move] = {"sid": sid, "msgs": [piece], "by": "model"}
-                for old in list(state["moves"])[:-MOVES_KEPT]:
-                    del state["moves"][old]
-                save()
-        pieces_.append((sid, {**piece, "_move": move} if move else piece))
+        move = keep_move(sid, piece, "model", cur if len(targets) == 1 else None)
+        pieces_.append((sid, {**piece, "_move": move}))
     if len(pieces_) > 1:
         view.entry = None    # a piece that has to wait gets an entry of its own
     for sid, piece in pieces_:
@@ -14670,6 +15270,8 @@ def route_options(targets, cur, wrong=None, words=""):
         new = [v for k, v in found if k == "n"]
         if not new:
             new = named_projects([{"text": words}]) or [sessions[s]["project"] for s in chosen[:1]]
+        if wrong in sessions and not chosen and not new:    # there is always a place to move to
+            new = [sessions[wrong]["project"]]
     return [["s", s] for s in chosen] + [["n", p] for p in list(dict.fromkeys(new))[:2]]
 
 
@@ -14746,7 +15348,7 @@ def route_one(entry):
         settled()
         sid = open_session()
         return deliver_message(msg, sid) if sid else hold_message(msg)
-    sid = quick_target(msg, cur)
+    sid, why = quick_target(msg, cur)
     if not sid and is_media(msg) and not msg.get("voice") and not msg.get("caption"):
         with lock:    # begun stays False: a restart brings the file back
             first = not held_files
@@ -14773,11 +15375,12 @@ def route_one(entry):
             settled()
             log_run("", role="route", outcome="failed", model="none")
             return route_fallback(msg, cur)
-        sid = quick_target(msg, cur)
+        sid, why = quick_target(msg, cur)
     if sid:
         settled()
         log_run("", role="route", outcome="sent", model="rule")
-        return route_into(msg, sid)
+        move = rule_move(sid, msg, why, cur)
+        return route_into({**msg, "_move": move} if move else msg, sid)
     text, aliases, parts = route_view(msg)
     used = {"model": "none"}
     found = ask_router(text, used)
@@ -14954,8 +15557,10 @@ def take_from_jobs(sid, same):
 def undo_route(sid, msgs):
     """Take a wrongly routed message back from its session, as far as that is still possible."""
     late = False
-    for msg in msgs:
+    for msg in reversed(msgs):    # what waits goes first, so that stopping the run does not start it
         words = words_of(msg)
+        if not words and is_media(msg):    # a file without words was only saved
+            continue
 
         def same(prompt):
             found = visible(prompt).strip()
@@ -15249,6 +15854,12 @@ def pilot_over_limit():
     return used[0] >= 0.85 or used[1] >= 0.95
 
 
+def overage_end(info, now=None):
+    """Until when a run cut for using paid credits keeps the autopilot waiting."""
+    now, reset = now or time.time(), info.get("resetsAt")
+    return reset if is_number(reset) and now < reset < now + 9 * 86400 else now + 1800
+
+
 def updating():
     return (updates.read_status("claudebot") or {}).get("state") in ("waiting", "installing")
 
@@ -15416,6 +16027,23 @@ def pilot_cut(sid, outcome):
     if progress:
         progress.cut = progress.cut or outcome
     end_task(sid)
+
+
+def pilot_mute(sid):
+    """An unattended run without a signal: at most 2 new starts, then the task waits for the user."""
+    with lock:
+        run_, outcome = state["pilot"]["run"], "error"
+        if run_ and run_["sid"] == sid:
+            run_["mutes"] = run_.get("mutes", 0) + 1
+            if run_["mutes"] <= HANG_RESTARTS:
+                outcome = "restart"
+            else:
+                run_["tries"] = 2
+        for c in state["checks"].values():
+            if c.get("checker") == sid and c["phase"] == "verify":
+                c.update(tries=1, mute=clock(time.time()))
+        save()
+    pilot_cut(sid, outcome)
 
 
 def pilot_pause(why):
@@ -15609,7 +16237,8 @@ def pilot_follow():
             run_["tries"] = 2
         prompt = f"Task #{run_['id']} is not reported done. Finish it, or say in one line what is missing."
     else:
-        return pilot_stuck(run_, "not reported done after 2 attempts")
+        return pilot_stuck(run_, "no signal, even after 2 restarts" if run_.get("mutes", 0) > HANG_RESTARTS
+                           else "not reported done after 2 attempts")
     with lock:
         if state["pilot"]["run"] is not run_:
             return
@@ -15917,6 +16546,7 @@ def recover():
             send(f"⚠️ {label(sid)}\n{said}", rows, about=sid, sound=True)
     with lock:
         state["running"].clear()
+        state["marks"].clear()
         queues.clear()
         save()
 
@@ -16010,8 +16640,28 @@ def shutdown(*_):
     os._exit(0)
 
 
+def check_lock():
+    """End the process when the lock is never released; systemd starts it again."""
+    if lock.acquire(timeout=LOCK_WAIT):
+        lock.release()
+        return
+    log("the bot is stuck, starting again")
+    faulthandler.dump_traceback(all_threads=True)    # only files and lines, no values
+    try:
+        (STATE_DIR / "stuck").touch()    # the state itself cannot be saved without the lock
+    finally:
+        os._exit(1)
+
+
+def guard():
+    while True:
+        time.sleep(30)
+        check_lock()
+
+
 def main():
     global polled
+    threading.Thread(target=guard, daemon=True).start()
     signal.signal(signal.SIGTERM, shutdown)
     updates.notify(ready=True)
     log("bot started", __version__)
@@ -16038,6 +16688,12 @@ def main():
             report()
             quiet("deleteMyCommands")
             try:
+                if (STATE_DIR / "stuck").exists():
+                    (STATE_DIR / "stuck").unlink()
+                    send("\u26a0\ufe0f The bot was stuck and restarted itself.", sound=True)
+            except Exception as e:
+                log("stuck note not sent:", repr(e))
+            try:
                 if load_warning:
                     send(load_warning, sound=True)
                 recover()
@@ -16053,6 +16709,7 @@ def main():
             except Exception as e:
                 log("term bot start failed:", repr(e))
             threading.Thread(target=scheduler, daemon=True).start()
+            threading.Thread(target=watcher, daemon=True).start()
             threading.Thread(target=refresher, daemon=True).start()
             threading.Thread(target=router, daemon=True).start()
             try:

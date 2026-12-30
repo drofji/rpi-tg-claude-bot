@@ -140,7 +140,7 @@ def faults(method, params, quoted=()):
         yield 6, "another reply keyboard"
 
 
-# Rule 7: no message is higher than 10 lines of a phone. Counted here on what Telegram gets, apart from the bot.
+# Rule 7: no message is higher than 10 lines of a phone, a permission request than 20. Counted here on what Telegram gets, apart from the bot.
 CHOICES = ("qa:", "rq:", "tk:", "su:", "pj:", "rt:", "rmu:", "rmy:")
 OUTCOMES = "\u2705\u274c\u23ed\u23f3\u26d4\U0001f501\u25b6"
 
@@ -184,7 +184,8 @@ def too_high(history, tapped, full):
         data = buttons_in(params)
         if n in answers or any(d.startswith("rq:") and d.split(":")[1] in opened for d in data):
             continue
-        if shown_height(params) > 10 or params.get("text", "").count("<blockquote expandable>") > 1:
+        most = 20 if "\U0001f510 <b>" in params.get("text", "") else 10
+        if shown_height(params) > most or params.get("text", "").count("<blockquote expandable>") > 1:
             yield f"rule 7: {shown_height(params)} lines\n    {params.get('text', '')[:600]!r}"
 
 
@@ -844,6 +845,87 @@ class LimitPauseTests(FeatureCase):
         self.said("answer to go")
 
 
+class ResumeTests(FeatureCase):
+    """Interrupted chats go on once the usage limit is over."""
+    prompts = LimitPauseTests.prompts
+    idle = LimitPauseTests.idle
+    DELAY = LimitPauseTests.DELAY
+
+    def due(self, *prompts, **extra):
+        """One due limit job each for as many chats, the first chat first."""
+        now = time.time()
+        jobs = [{"id": f"j{n}", "sid": f"{n:08d}-0000-0000-0000-000000000000", "at": now - 5 + n / 1000,
+                 "prompt": p, "kind": "limit"} for n, p in enumerate(prompts, 1)]
+        self.start(old_state(jobs=jobs, **extra))
+
+    def transcript(self, *texts):
+        folder = self.tmp / "home" / ".claude" / "projects" / "fake"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{SID}.jsonl").write_text("".join(
+            json.dumps({"type": "user", "message": {"content": t}}) + "\n" for t in texts))
+
+    def held_job(self):
+        self.said("The usage limit is reached")
+        self.idle()
+        [job] = self.state()["jobs"]
+        return job
+
+    def test_all_chats_go_on_while_the_first_still_works(self):
+        self.due("slow a", "slow b", "slow c")
+        self.wait(lambda: len(self.claude_calls()) == 3, "three calls")
+        (self.tmp / "release").touch()
+        for word in "abc":
+            self.said(f"answer to slow {word}")
+
+    def test_the_first_that_is_refused_again_holds_the_others(self):
+        self.due("limitnow", "b", "c")
+        self.wait(lambda: self.state()["limit_pause"], "pause")
+        time.sleep(0.5)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.said("The usage limit is reached")
+        state = self.state()
+        self.assertEqual(len(state["jobs"]), 3)
+        first = next(j for j in state["jobs"] if j["sid"].startswith("00000001"))
+        self.assertEqual(first["prompt"], "Continue the last task exactly where you left off.")
+        for job in state["jobs"]:
+            self.assertGreaterEqual(job["at"], state["limit_pause"]["hit"] + self.DELAY - 0.01)
+
+    def test_a_limit_without_a_time_waits_50_minutes(self):
+        self.start(old_state())
+        self.message("limitopen")
+        self.assertAlmostEqual(self.held_job()["at"], time.time() + 1800 + self.DELAY, delta=30)
+
+    def test_a_long_run_goes_on_and_is_not_sent_again(self):
+        self.transcript("earlier")
+        self.start(old_state())
+        self.message("chatty limit")
+        self.assertEqual(self.held_job()["prompt"], "Continue the last task exactly where you left off.")
+
+    def test_an_equal_older_message_does_not_count_as_received(self):
+        self.transcript("limitearly")
+        self.start(old_state())
+        self.message("limitearly")
+        self.assertEqual(self.held_job()["prompt"].split("\n")[0], "limitearly")
+
+    def test_message_during_the_pause_goes_after_the_interrupted_work(self):
+        go_on = "Continue the last task exactly where you left off."
+        now = time.time()
+        self.start(old_state(limit_pause={"five_hour": now + 3600}, jobs=[
+            {"id": "w", "sid": SID, "at": now + 4800, "prompt": go_on, "kind": "limit"}]))
+        self.message("new")
+        self.wait(lambda: len(self.state()["jobs"]) == 2, "two jobs")
+        self.kill()
+        (self.tmp / "release").unlink()
+        state = self.state()
+        state["limit_pause"] = {"five_hour": time.time() - self.DELAY - 1}
+        for n, job in enumerate(sorted(state["jobs"], key=lambda j: j["at"])):
+            job["at"] = time.time() - 5 + n / 1000
+        self.write_state(state)
+        self.start()
+        self.said("answer to new")
+        self.assertEqual(self.prompts(), [go_on, "new"])
+
+
 class UsageTests(FeatureCase):
     def test_answer_line_warning_and_missing_windows(self):
         self.start(old_state())
@@ -1385,6 +1467,10 @@ class InProcess:
         env = {"HOME": str(tmp), "STATE_DIRECTORY": str(tmp / "state"),
                "TERMBOT_SOCKET": str(tmp / "approval.sock"),
                "CREDENTIALS_DIRECTORY": str(tmp), "ALLOWED_USER": str(USER)}
+        # For the whole test: the real updater of this machine must not show up in "Needs you".
+        updater = mock.patch.dict(os.environ, {"UPDATE_STATE_ROOT": str(tmp / "no-updater")})
+        updater.start()
+        self.addCleanup(updater.stop)
         with mock.patch.dict(os.environ, env), mock.patch.object(sys, "path", list(sys.path)):
             spec = importlib.util.spec_from_file_location("bot_under_test", BOT)
             self.bot = importlib.util.module_from_spec(spec)
@@ -1427,6 +1513,39 @@ class LimitGateTests(InProcess, unittest.TestCase):
             with mock.patch.object(bot.time, "time", return_value=reset + 1200):
                 bot.start_due_jobs()
             submit.assert_called_once()
+
+    def due_job(self):
+        bot = self.bot
+        bot.state.update(sessions={SID: session("demo", 1)}, jobs=[
+            {"id": "j", "sid": SID, "at": time.time() - 1, "prompt": "older", "kind": "limit"}])
+        return bot
+
+    def test_a_new_message_cannot_overtake_a_due_job(self):
+        bot = self.due_job()
+        real, calls = bot.submit, []
+
+        def submit(*args, **kwargs):
+            if not calls:
+                calls.append(1)
+                real(SID, "newer")
+            real(*args, **kwargs)
+        with mock.patch.object(bot, "submit", submit), mock.patch.object(bot.threading, "Thread"), \
+                mock.patch.object(bot, "say_held"):
+            bot.start_due_jobs()
+        self.assertEqual(bot.state["running"][SID], "older")
+        self.assertEqual([j["prompt"] for j in bot.state["jobs"]], ["newer"])
+
+    def test_a_crash_while_starting_keeps_the_job(self):
+        bot = self.due_job()
+        with mock.patch.object(bot, "submit", side_effect=RuntimeError), self.assertRaises(RuntimeError):
+            bot.start_due_jobs()
+        self.assertEqual([j["id"] for j in bot.state["jobs"]], ["j"])
+
+    def test_reset_time(self):
+        bot, now = self.bot, time.time()
+        self.assertEqual(bot.reset_time(now + 3600, now), now + 3600)
+        for value in (None, "soon", True, 1e15, now - 2 * 86400):
+            self.assertIsNone(bot.reset_time(value, now), value)
 
     def test_high_numbers_are_refreshed_only_with_work(self):
         bot = self.bot
@@ -1928,6 +2047,71 @@ class ReviewFixTests(InProcess, unittest.TestCase):
         bot.need_action("r:old")
         self.assertEqual(len(stored[0]), 1)
         self.assertNotIn("old", stored[0])
+
+
+class SelfCheckTests(InProcess, unittest.TestCase):
+    """The bot notices a dead worker and a lock that is never released."""
+
+    def dead(self, save_fails=False):
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True)
+        sid = b.new_session("demo")
+        b.running[sid] = None
+        b.state["running"][sid] = "first"
+        b.state["marks"][sid] = 0
+        b.queues[sid] = ["second"]
+        b.slots.add(sid)
+        b.restarts[sid] = 1
+        broken = OSError("disk full") if save_fails else None
+        with mock.patch.object(b, "work_through", side_effect=SystemExit), mock.patch.object(b, "send") as send, \
+                mock.patch.object(b, "report"), mock.patch.object(b, "log"), \
+                mock.patch.object(b, "save", side_effect=broken):
+            b.worker(sid, "first")
+        for held in (b.running, b.slots, b.queues, b.restarts, b.state["running"], b.state["marks"]):
+            self.assertNotIn(sid, held)
+        self.assertEqual(b.state["interrupted"][sid], ["first", "second"])
+        send.assert_called_once()
+        self.assertIn("The bot lost this chat.", send.call_args.args[0])
+        self.assertEqual(send.call_args.args[1][0][0][1], f"cont:{sid}")
+
+    def test_a_dead_worker_frees_the_chat(self):
+        self.dead()
+
+    def test_also_when_the_state_cannot_be_saved(self):
+        self.dead(save_fails=True)
+
+    def checked(self):
+        with mock.patch.object(self.bot, "LOCK_WAIT", 0.1), mock.patch.object(self.bot.os, "_exit") as leave, \
+                mock.patch.object(self.bot.faulthandler, "dump_traceback"), mock.patch.object(self.bot, "log"):
+            self.bot.check_lock()
+        return leave
+
+    def test_a_lock_that_is_never_released(self):
+        taken, release = threading.Event(), threading.Event()
+
+        def hold():
+            with self.bot.lock:
+                taken.set()
+                release.wait(5)
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.addCleanup(holder.join)
+        self.addCleanup(release.set)
+        taken.wait(5)
+        self.checked().assert_called_once_with(1)
+        self.assertTrue((self.bot.STATE_DIR / "stuck").exists())
+
+    def test_a_free_lock(self):
+        self.checked().assert_not_called()
+        self.assertFalse((self.bot.STATE_DIR / "stuck").exists())
+
+
+class StuckStartTests(BotCase):
+    def test_the_start_after_being_stuck_says_so(self):
+        (self.tmp / "state" / "stuck").touch()
+        self.start()
+        self.said("The bot was stuck and restarted itself.")
+        self.wait(lambda: not (self.tmp / "state" / "stuck").exists(), "file gone")
 
 
 class UpdateTests(BotCase):
@@ -2672,7 +2856,7 @@ class ApprovalTests(RequestCase):
         view = self.ask_for("asklong", "more characters")
         self.assertEqual(self.tg.of("sendDocument"), [])
         self.answer(view, "\U0001f440 Read all")
-        self.wait(lambda: any(d.endswith(":y") for d in self.buttons_of(view)), "opened")
+        self.wait(lambda: any(d.endswith(":m") for d in self.buttons_of(view)), "opened")
         self.assertIn("x" * 5000, self.tg.of("sendDocument")[0]["body"])
         self.assertIn("complete in the file", self.tg.chat[self.ident(view)]["text"])
         self.assertNotIn("xxxx", self.tg.chat[self.ident(view)]["text"])
@@ -3016,6 +3200,313 @@ class BaseApiTests(InProcess, unittest.TestCase):
         with self.assertRaises(self.bot.TelegramError):
             self.send()
         self.assertEqual(len(found), 1)
+
+
+class PulseTests(InProcess, unittest.TestCase):
+    """Signs of life: what counts as silent and when it hangs."""
+
+    def test_borders(self):
+        pulse = self.bot.pulse
+        cases = [
+            # quiet, busy, tools, turn, waits, trouble -> kind
+            ((0, None, [], True, False, False), "active"), ((119, None, [], True, False, False), "active"),
+            ((120, None, [], True, False, False), "quiet"), ((599, None, [], True, False, False), "quiet"),
+            ((600, None, [], True, False, False), "late"), ((1199, None, [], True, False, False), "late"),
+            ((1200, None, [], True, False, False), "hung"),
+            ((899, None, [0], True, False, False), "quiet"), ((900, None, [0], True, False, False), "late"),
+            ((1799, None, [0], True, False, False), "late"), ((1800, None, [0], True, False, False), "hung"),
+            ((3599, None, [0, 3600], True, False, False), "quiet"), ((3600, None, [3600], True, False, False), "late"),
+            ((4199, None, [3600], True, False, False), "late"), ((4200, None, [3600], True, False, False), "hung"),
+            ((5000, 10, [0], True, False, False), "busy"), ((5000, 120, [0], True, False, False), "quiet"),
+            ((99999, None, [], False, False, False), "background"),
+            ((99999, None, [0], True, True, False), "waits"),
+            ((200, None, [], True, False, True), "trouble"), ((10, None, [], True, False, True), "active"),
+        ]
+        for given, kind in cases:
+            self.assertEqual(pulse(*given)[0], kind, given)
+        self.assertEqual(pulse(700, None, [], True, False, False), ("late", 700, 1200))
+        self.assertEqual(pulse(5000, 10, [3600], True, False, False), ("busy", 10, 4200))
+
+    def test_progress_pulse(self):
+        progress = self.bot.Progress()
+        progress.signal = 100
+        self.assertEqual(progress.pulse(1300)[0], "hung")
+        for name, value, kind in (("open", 1, "waits"), ("waiting", True, "waits"),
+                                  ("note", "Waiting for a place", "waits"), ("turn", False, "background")):
+            before = getattr(progress, name)
+            setattr(progress, name, value)
+            self.assertEqual(progress.pulse(1300)[0], kind, name)
+            setattr(progress, name, before)
+        progress.open, progress.since, progress.signal = 1, time.time(), 0
+        progress.wait(-1)
+        self.assertGreater(progress.signal, 0)
+
+    def test_open_tools(self):
+        progress = self.bot.Progress()
+
+        def use(ident, name, parent=None, **given):
+            progress.feed({"type": "assistant", "parent_tool_use_id": parent, "message": {"content": [
+                {"type": "tool_use", "id": ident, "name": name, "input": given}]}})
+
+        def done(ident):
+            progress.feed({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": ident}]}})
+        use("a", "Bash", timeout=3_600_000)
+        use("b", "Bash", timeout="x")
+        use("c", "Bash", timeout=True)
+        use("d", "Bash", timeout=1e15)
+        use("e", "Bash", timeout=10 ** 400)
+        use("f", "Read", timeout=5000)
+        self.assertEqual([own for own, _ in progress.tools.values()], [3600, 0, 0, 21600, 21600, 0])
+        for ident in "abcdef":
+            done(ident)
+        self.assertEqual(progress.tools, {})
+        use("h", "Agent")
+        use("s1", "Bash", parent="h")
+        use("s2", "Read", parent="h")
+        use("x", "Read")
+        done("s2")
+        self.assertEqual(set(progress.tools), {"h", "s1", "x"})
+        done("h")
+        self.assertEqual(set(progress.tools), {"x"})
+
+    def test_processor_use(self):
+        def used(*found):
+            progress = self.bot.Progress()
+            for now, total in found:
+                progress.note_cpu(now, total)
+            return progress
+        self.assertEqual(used((0, 0), (60, 1.2)).cpu, 60)    # 2 %
+        self.assertIsNone(used((0, 0), (60, 0.6)).cpu)    # 1 %
+        self.assertIsNone(used((0, 0), (59, 30)).cpu)
+        fallen = used((0, 50), (60, 1), (90, 5))
+        self.assertEqual((fallen.cpu, list(fallen.samples)), (None, [(60, 1), (90, 5)]))
+        progress = used((0, 0))
+        progress.signal = 0
+        self.assertFalse(progress.wants_cpu(100))    # nothing open
+        self.assertEqual(len(progress.samples), 0)
+        progress.background = True
+        self.assertTrue(progress.wants_cpu(100))
+        self.assertFalse(progress.wants_cpu(10))
+
+    def test_processes_and_below(self):
+        child = subprocess.Popen(["sleep", "30"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        table = self.bot.processes()
+        self.assertEqual(table[child.pid][0], os.getpid())
+        self.assertIn(child.pid, self.bot.below(table, os.getpid()))
+        self.assertNotIn(os.getpid(), self.bot.below(table, os.getpid()))
+        loop = {1: (2, 0, 0, "S"), 2: (1, 0, 0, "S"), 3: (2, 0, 0, "S")}
+        self.assertEqual(sorted(self.bot.below(loop, 1)), [2, 3])
+
+
+def alive(pid):
+    """Runs and is not only waiting to be reaped."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in ("Z", "X")
+    except OSError:
+        return False
+
+
+def kill_pid(pid):
+    if alive(pid):
+        os.kill(pid, signal.SIGKILL)
+
+
+# Starts (a) a child in a session of its own, (b) an orphan, (c) a child that ignores SIGTERM; then waits.
+FAMILY = r"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+box = Path(sys.argv[1])
+def note(name, pid):
+    (box / (name + ".tmp")).write_text(str(pid))
+    (box / (name + ".tmp")).rename(box / name)
+a = subprocess.Popen(["sleep", "60"], start_new_session=True)
+note("a", a.pid)
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() == 0:
+        note("b", os.getpid())
+        os.execvp("sleep", ["sleep", "60"])
+    os._exit(0)
+os.wait()
+c = subprocess.Popen([sys.executable, "-c",
+                      "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                      "open(sys.argv[1], 'w').close(); time.sleep(60)", str(box / "deaf")])
+while not (box / "deaf").exists():
+    time.sleep(0.02)
+note("c", c.pid)
+time.sleep(60)
+"""
+
+
+class FamilyTests(InProcess, unittest.TestCase):
+    """Stopping ends everything a run started."""
+
+    def family(self):
+        box = Path(tempfile.mkdtemp(prefix="claudebot-family-"))
+        self.addCleanup(shutil.rmtree, box, True)
+        proc = subprocess.Popen([sys.executable, "-c", FAMILY, str(box)], start_new_session=True,
+                                env={**os.environ, "BOT_KEY": "abc"})
+        proc.key = "abc"
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        end = time.time() + 8
+        while not all((box / n).exists() for n in "abc") and time.time() < end:
+            time.sleep(0.02)
+        pids = {n: int((box / n).read_text()) for n in "abc"}
+        for pid in pids.values():
+            self.addCleanup(kill_pid, pid)
+        return proc, pids
+
+    def gone(self, *pids):
+        end = time.time() + 5
+        while any(map(alive, pids)) and time.time() < end:
+            time.sleep(0.05)
+        return not any(map(alive, pids))
+
+    def test_family_ends_all_others_live(self):
+        other = subprocess.Popen(["sleep", "60"], env={**os.environ, "BOT_KEY": "abcd"}, start_new_session=True)
+        self.addCleanup(other.wait)
+        self.addCleanup(other.kill)
+        proc, pids = self.family()
+        self.bot.terminate(proc, 1, True)
+        self.assertTrue(self.gone(*pids.values()), {n: alive(p) for n, p in pids.items()})
+        self.assertIsNone(other.poll())
+
+    def test_without_family_a_session_of_its_own_lives(self):
+        proc, pids = self.family()
+        self.bot.terminate(proc, 1)
+        self.assertTrue(alive(pids["a"]))
+
+    def test_a_reused_pid_is_left_alone(self):
+        child = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        proc = mock.Mock(pid=child.pid + 1, key=None)
+        self.bot.end_family(proc, {child.pid: self.bot.processes()[child.pid][1] - 1})
+        self.assertIsNone(child.poll())
+
+
+class StopFamilyTests(FeatureCase):
+    def test_stop_ends_a_command_in_its_own_session(self):
+        self.start(old_state())
+        self.message("muteopen")
+        path = self.tmp / "child.pid"
+        self.wait(path.exists, "child")
+        pid = int(path.read_text())
+        self.addCleanup(kill_pid, pid)
+        self.assertTrue(alive(pid))
+        self.message("/stop")
+        self.said("Stopped.")
+        self.wait(lambda: not alive(pid), "child gone")
+
+
+class PulseLineTests(InProcess, unittest.TestCase):
+    """The status line: its texts and the height of the work message."""
+
+    def line(self, quiet, **fields):
+        progress = self.bot.Progress()
+        progress.__dict__.update(fields)
+        progress.signal = 10_000 - quiet
+        with mock.patch.object(self.bot.time, "monotonic", return_value=10_000), \
+                mock.patch.object(self.bot.time, "time", return_value=50_000), progress.lock:
+            found = progress.pulse_line()
+        self.assertLessEqual(self.bot.height(found), 1, found)
+        return found
+
+    def test_texts(self):
+        clock = self.bot.clock
+        now, dot = clock(50_000), " \u00b7 "
+        drawn = f"{dot}updated {now}"
+        self.assertEqual(self.line(0), "Active" + drawn)
+        self.assertEqual(self.line(200), f"Quiet since {clock(49_800)}" + drawn)
+        self.assertEqual(self.line(700), f"Quiet since {clock(49_300)}" + drawn)
+        self.assertEqual(self.line(200, trouble=True), "Connection trouble" + drawn)
+        self.assertEqual(self.line(200, turn=False), "In the background" + drawn)
+        self.assertEqual(self.line(5000, tools={"a": (0, None)}, cpu=9990), "Command still working" + drawn)
+        self.assertEqual(self.line(200, open=1), "")
+        self.assertEqual(self.line(200, note="Waiting for a free place"), "")
+        self.assertEqual(self.line(700, late=("restart", 50_500)),
+                         f"No signal since {clock(49_300)}, restart at {clock(50_500)}")
+        self.assertEqual(self.line(1300, late=("", 0)), f"No signal since {clock(48_700)}" + drawn)
+        self.assertEqual(self.line(0, late=("restart", 50_500)), "Active" + drawn)
+
+    def test_full_body_keeps_the_height(self):
+        bot, long_ = self.bot, "a very long name of something " * 6
+        progress = bot.progresses["s"] = bot.Progress()
+        progress.note, progress.details = long_, True
+        progress.stage = (2, 4, "working on it", "Claude")
+        progress.late, progress.signal = ("restart", time.time()), time.monotonic() - 700
+        progress.arrivals = [{"prompt": str(n), "line": f"{n} {long_}", "move": None} for n in range(3)]
+        progress.tasks = {str(n): [long_, "in_progress"] for n in range(5)}
+        progress.steps = [{"id": str(n), "text": long_, "ok": True} for n in range(12)]
+        progress.batch, progress.text = [long_] * 3, long_ * 9
+        bot.queues["s"] = [long_, long_]
+        for detail in ("compact", "normal", "detailed"):
+            text = progress.body("s", detail)
+            self.assertLessEqual(bot.height(text), bot.MAX_LINES - 1, text)
+            self.assertIn("No signal since", text)
+            self.assertIn("Step 2 of 4", text)
+
+
+class StatusLineTests(FeatureCase):
+    env = {"HANG_FACTOR": "0.002", "WATCH_TICK": "0.1"}
+
+    def shows(self, word, part):
+        """The work message and the page of the chat show this line."""
+        self.start(old_state())
+        self.message(word)
+        self.wait(lambda: any(t.startswith("\u23f3 ") and part in t for t in self.tg.texts()), f"work message {part!r}")
+
+    def finish(self, word, name="speak"):
+        (self.tmp / name).touch()
+        if name == "speak":
+            self.said(f"answer to {word}")
+
+    def test_pieces_of_a_message_count_as_active(self):
+        self.shows("partial", "Active \u00b7 updated")
+        self.press(f"use:{SID}")
+        self.page("Active \u00b7 updated")
+        self.finish("partial")
+
+    def test_beats_alone_are_quiet(self):
+        self.shows("beats", "Quiet since")
+        self.finish("beats")
+
+    def test_retry_shows_trouble(self):
+        self.shows("retrying", "Connection trouble")
+        self.finish("retrying")
+
+    def test_background_work(self):
+        self.start(old_state())
+        self.message("background")
+        self.wait(lambda: any(t.startswith("\u23f3 ") and "In the background" in t for t in self.tg.texts()),
+                  "background line")
+        (self.tmp / "task-done").touch()
+        self.said("background finished")
+
+    def test_open_question_shows_none(self):
+        self.start(old_state())
+        self.message("lateask")
+        self.said("Still running in the background")
+        (self.tmp / "release").touch()
+        self.said("make late")
+        waiting = "\u23f3 <b>Waiting for your answer</b>"
+        self.wait(lambda: any(t.startswith(waiting) for t in self.tg.texts()), "waits")
+        for text in self.tg.texts():
+            if text.startswith(waiting):
+                self.assertNotRegex(text, "Active|Quiet since|In the background")
+
+    def test_work_message_comes_after_a_failed_send(self):
+        self.start(old_state(whatsnew=VERSION))    # no notice takes one of the failures
+        self.tg.faults["sendMessage"] = ["502", "502"]
+        self.message("slow")
+        self.wait(lambda: any(t.startswith("\u23f3 ") for _, t in
+                              [(i, m["text"]) for i, m in self.tg.visible("bot")]), "work message")
+        self.assertEqual(self.tg.faults["sendMessage"], [])
+        (self.tmp / "release").touch()
+        self.said("answer to slow")
 
 
 class BackgroundTests(RequestCase):
@@ -4034,7 +4525,7 @@ class SeriesTests(SeriesCase):
         self.series(asked("echo " + "x" * 5000), asked("echo " + "y" * 5000), asked("last"))
         for number in (1, 2):
             view = self.step(f"Request {number} of 3", "\U0001f440 Read all")
-            self.wait(lambda: any(d.endswith(":y") for d in self.buttons_of(view)), "opened")
+            self.wait(lambda: any(d.endswith(":m") for d in self.buttons_of(view)), "opened")
             time.sleep(0.2)
             self.press(self.buttons_of(view)[0], text="x", message_id=self.ident(view))
         self.until(lambda: len(self.having("(file)")) <= 1, "first file gone")
@@ -4105,11 +4596,12 @@ class SeriesTests(SeriesCase):
 
 
 LONG = "\n".join(f"echo {n}" for n in range(40))
+WHOLE = "\n".join(f"echo {n}" for n in range(15))
 ALLOWING = ("y", "a", "e", "m")
 
 
 class CutRequestTests(SeriesCase):
-    """What is higher than 10 lines cannot be allowed before it was opened."""
+    """What is higher than 20 lines is cut: it can be allowed at once, "Always" only after "Read all"."""
     env = {"TAP_GUARD": "1"}
 
     def rid(self, view):
@@ -4131,20 +4623,21 @@ class CutRequestTests(SeriesCase):
 
     def open(self, view):
         self.answer(view, "\U0001f440 Read all")
-        self.wait(lambda: "y" in self.codes(view), "opened")
+        self.wait(lambda: "m" in self.codes(view), "opened")
 
     def test_cut_then_read_then_allowed(self):
         self.begin()
         self.series(asked(LONG, "echo *"))
         view = self.shown("more lines")
-        self.assertEqual(self.codes(view), ["v", "n"])
+        self.assertEqual(self.codes(view), ["y", "n", "v"])
         self.assertNotIn("echo 39", view["text"])
-        self.assertLessEqual(len(view["text"].split("\n")), 10)
+        self.assertLessEqual(len(view["text"].split("\n")), 20)
+        self.assertGreater(len(view["text"].split("\n")), 10)
         self.assertIn("\u26a0\ufe0f", view["text"])
         time.sleep(1.1)
-        self.forge(view)
+        self.forge(view, ("a", "e", "m"))
         self.toasted("Read it all first.")
-        self.assertEqual(self.codes(view), ["v", "n"])
+        self.assertEqual(self.codes(view), ["y", "n", "v"])
         self.nothing_allowed()
         self.assertEqual(self.state()["config"]["projects"].get("demo", {}).get("rules", []), [])
         self.open(view)
@@ -4155,6 +4648,40 @@ class CutRequestTests(SeriesCase):
         time.sleep(1.1)
         self.forge(view, ("y",))
         self.assertEqual(self.results(1), [("r1", "allow")])
+        self.until(lambda: self.having("answer to series"), "answer")
+        self.assertNotIn("not read in full", self.opened())
+
+    def test_a_cut_one_is_allowed_at_once(self):
+        self.begin()
+        self.series(asked(LONG, "echo *"))
+        view = self.shown("more lines")
+        self.answer(view, "\u2705 Allow")
+        self.assertEqual(self.results(1), [("r1", "allow")])
+        self.until(lambda: self.having("answer to series"), "answer")
+        self.assertIn("(not read in full)", self.opened())
+        self.assertEqual(self.state()["config"]["projects"].get("demo", {}).get("rules", []), [])
+
+    def test_fifteen_lines_are_shown_whole(self):
+        self.begin()
+        self.series(asked(WHOLE))
+        view = self.shown("echo 14")
+        self.assertEqual(self.codes(view), ["y", "n", "m"])
+        self.assertNotIn("blockquote", view["text"])
+        self.assertIn("echo 0\n", view["text"])
+        self.answer(view, "\u274c Deny")
+        self.assertEqual(self.results(1), [("r1", "deny")])
+
+    def test_allow_right_after_a_hand_over_is_ignored(self):
+        self.begin()
+        self.series(asked("one"), asked(LONG))
+        self.step("Request 1 of 2", "\u2705 Allow")
+        second = self.shown("Request 2 of 2")
+        self.answer(second, "\u2705 Allow")
+        self.sync()
+        self.assertEqual(len(self.replies(1)), 1)
+        time.sleep(1.1)
+        self.answer(second, "\u2705 Allow")
+        self.assertEqual(self.results(2), [("r1", "allow"), ("r2", "allow")])
 
     def test_shown_again_it_is_still_cut(self):
         self.begin()
@@ -4164,7 +4691,7 @@ class CutRequestTests(SeriesCase):
         self.gone(view)
         again = [p for p in self.tg.of("sendMessage") if "more lines" in p["text"]]
         self.assertEqual(len(again), 2)
-        self.assertEqual([d.split(":")[2] for d in self.buttons(again[-1])], ["v", "n"])
+        self.assertEqual([d.split(":")[2] for d in self.buttons(again[-1])], ["y", "n", "v"])
         self.press(f"rq:{self.rid(view)}:n", text="x", message_id=again[-1]["message_id_sent"])
         self.assertEqual(self.results(1), [("r1", "deny")])
 
@@ -4176,8 +4703,9 @@ class CutRequestTests(SeriesCase):
         self.answer(view, "\U0001f440 Read all")
         self.toasted("That did not work. Try again.")
         time.sleep(1.1)
-        self.forge(view)
-        self.assertEqual(self.codes(view), ["v", "n"])
+        self.forge(view, ("a", "e", "m"))
+        self.toasted("Read it all first.")
+        self.assertEqual(self.codes(view), ["y", "n", "v"])
         self.nothing_allowed()
 
     def test_a_file_that_cannot_be_sent_keeps_it_unread(self):
@@ -4188,8 +4716,9 @@ class CutRequestTests(SeriesCase):
         self.answer(view, "\U0001f440 Read all")
         self.toasted("That did not work. Try again.")
         time.sleep(1.1)
-        self.forge(view)
-        self.assertEqual(self.codes(view), ["v", "n"])
+        self.forge(view, ("a", "e", "m"))
+        self.toasted("Read it all first.")
+        self.assertEqual(self.codes(view), ["y", "n", "v"])
         self.nothing_allowed()
 
     def test_always_does_not_allow_an_unread_one(self):
@@ -4202,9 +4731,9 @@ class CutRequestTests(SeriesCase):
         second = self.shown("Request 2 of 2")
         self.assertEqual(self.ident(second), self.ident(first))
         self.assertTrue(second["text"].startswith("\u2705 Always allowed: mkdir a\n"), second["text"])
-        self.assertEqual(self.codes(second), ["v", "n"])
+        self.assertEqual(self.codes(second), ["y", "n", "v"])
         time.sleep(1.1)
-        self.forge(second)
+        self.forge(second, ("a", "e", "m"))
         self.assertEqual(self.results(1), [("r1", "allow")])
         self.assertEqual(len(self.replies(1)), 1)
 
@@ -4241,6 +4770,54 @@ class CutRequestTests(SeriesCase):
         self.assertTrue(self.tg.chat[self.ident(view)]["text"].startswith("\u2705 Allowed: echo 0"))
         self.assertEqual(self.tg.chat[self.ident(view)]["buttons"], [])
         self.assertEqual(self.tg.of("deleteMessage"), [])
+
+
+class WhereLineTests(SeriesCase):
+    """Every request names its task or its chat in one line."""
+    CHAT = "00000010-0000-0000-0000-000000000000"
+
+    def bound(self, *asked_):
+        folder = self.tmp / "home/projects/demo/.claude"
+        folder.mkdir()
+        task = {"id": 14, "title": "Make the request cards say where they belong to", "text": "", "version": "1",
+                "result": "", "status": "in_progress", "created": 1, "updated": 1, "history": [],
+                "plan": {"goal": "", **{k: [] for k in ("acceptance", "steps", "out_of_scope",
+                                                          "assumptions", "open_questions")}}}
+        (folder / "ROADMAP.json").write_text(json.dumps(
+            {"format": 1, "uid": "u", "next_id": 15, "tasks": [task],
+             "versions": [{"name": "1", "status": "open"}]}))
+        state = old_state(whatsnew=VERSION)
+        state["sessions"][self.CHAT]["task"] = {"id": 14, "phase": "work"}
+        self.start(state)
+        self.series(*asked_)
+
+    def lines(self, view):
+        return html.unescape(re.sub(r"<[^>]*>", "", view["text"])).split("\n")
+
+    def check(self, view, above, start):
+        lines = self.lines(view)
+        self.assertTrue(lines[above].startswith(start), lines)
+        self.assertLessEqual(phone_lines(lines[above]), 1)
+        self.assertRegex(view["text"], r"demo \u00b7 until \d\d:\d\d")
+
+    def test_task_on_a_permission_and_a_question(self):
+        self.bound(asked("one"), ASK)
+        view = self.shown("Request 1 of 2")
+        self.check(view, 1, "\U0001f5fa #14 Make the request")
+        self.step("Request 1 of 2", "\u2705 Allow")
+        second = self.shown("Which colour?")
+        self.assertIn("\U0001f5fa #14 Make the request", second["text"])
+        time.sleep(0.2)
+        self.answer(second, "Blue", "\u2753")
+        self.said("answer to series")
+
+    def test_chat_without_a_task(self):
+        self.begin()
+        self.series(ASK)
+        view = self.shown("Which colour?")
+        self.check(view, 0, "\U0001f4ac series")
+        self.answer(view, "Blue", "\u2753")
+        self.said("answer to series")
 
 
 class KeptQuestionTests(RequestCase):
@@ -4708,14 +5285,15 @@ class KeyboardTests(MenuCase):
         self.page("\U0001f4ac <b>other")
         self.assertEqual(self.state()["menu"], second)
 
-    def test_stop_in_the_menu_only_while_something_runs(self):
+    def test_the_menu_has_no_stop_and_names_no_chat(self):
         self.begin()
         self.assertFalse([d for d in sum(self.data(), []) if d.startswith("stop")])
         self.message("slow one")
         self.wait(lambda: self.state()["running"], "running")
         sid = next(iter(self.state()["running"]))
-        self.say("\u2630 Menu", "Working:</b> 1 chat")
-        self.assertIn(("\u26d4 Stop: T100", f"stop:{sid}"), sum(self.menu()[1], []))
+        text = self.say("\u2630 Menu", "Working:</b> 1 chat")
+        self.assertNotIn("Chat:</b>", text)
+        self.assertFalse([d for d in sum(self.data(), []) if d.startswith("stop")])
         self.press(f"use:{sid_of(2)}")
         self.message("\u26d4 Stop")    # the old button: the active chat is idle
         self.until(lambda: self.having("Stop another one?"), "choice")
@@ -4729,8 +5307,10 @@ class KeyboardTests(MenuCase):
         self.press(f"use:{sid_of(2)}")
         self.message("slow two")
         self.wait(lambda: len(self.state()["running"]) == 2, "both")
-        self.say("\u2630 Menu", "Working:</b> 2 chats")
-        self.tap_menu("Stop a chat")
+        text = self.say("\u2630 Menu", "Working:</b> 2 chats")
+        self.assertNotIn("Chat:</b>", text)
+        self.assertFalse([d for d in sum(self.data(), []) if d.startswith("stop")])
+        self.press("stops", message_id=self.state()["menu"])    # an old button
         self.page("Which chat should stop?")
         self.assertEqual(sorted(d for d in sum(self.data(), []) if d.startswith("stop")),
                          sorted(f"stop:{s}" for s in self.state()["running"]))
@@ -5337,24 +5917,25 @@ class AnswerTests(SettingsCase):
         self.assertNotIn("<blockquote", found)
 
     def test_refused_quotes_then_plain_text(self):
-        self.start(old_state(whatsnew=VERSION, kb=2, carrier=1))
+        usage = {"five_hour": {"utilization": 0.1, "resetsAt": None}, "at": time.time()}    # a quote in the menu
+        self.start(old_state(whatsnew=VERSION, kb=2, carrier=1, usage=usage))
         self.tg.faults["sendMessage"] = ["400"]
         self.message("/status")
-        found = self.last("Chat:")
+        found = self.last("Limits:")
         self.assertEqual(found["parse_mode"], "HTML")
         self.assertNotIn("<blockquote", found["text"])
         self.sync()    # later messages of the first command must not use up the faults
         self.tg.faults["sendMessage"] = ["400", "400"]
         self.tg.calls.clear()
         self.message("/status")
-        found = self.last("Chat:")
+        found = self.last("Limits:")
         self.assertNotIn("parse_mode", found)
-        self.assertIn("> **Chat:**", found["text"])
+        self.assertIn("> **Limits:**", found["text"])
 
     def test_screens_keep_their_facts(self):
         self.start(old_state())
-        for command, parts in (("/menu", ("☰ <b>Menu</b>", "<b>Chat:</b> demo")),
-                               ("/status", ("☰ <b>Menu</b>", "<b>Chat:</b> demo")),
+        for command, parts in (("/menu", ("☰ <b>Menu</b>",)),
+                               ("/status", ("☰ <b>Menu</b>",)),
                                ("/usage", ("Usage</b>",)),
                                ("/settings", ("Git:</b> commit and push: when I ask",))):
             self.tg.calls.clear()
@@ -7651,6 +8232,29 @@ class RouterCase(FeatureCase):
                      for d in self.buttons(p) if d.startswith(prefix)]
         return found[-1] if found else None    # tests wait for it
 
+    def rows(self, message):
+        return [b["callback_data"] for row in message["buttons"] for b in row]
+
+    def button_in_chat(self, data):
+        return lambda: next((i for i, m in self.tg.visible("bot") if data in self.rows(m)), None)
+
+    def details(self, part):
+        """Open "Details" of the answer with this part; its buttons."""
+        ident, data = self.wait(lambda: next(((i, d) for i, m in self.tg.visible("bot") if part in m["text"]
+                                              for d in self.rows(m) if d.startswith("dt:")), None), "answer")
+        self.press(data, text="x", message_id=ident)
+        return self.wait(lambda: "Time:</b>" in self.tg.chat[ident]["text"] and self.rows(self.tg.chat[ident]), "open")
+
+    def wrong_lines(self):
+        lines = (self.tmp / "state" / "runs.jsonl").read_text().splitlines()
+        return [x["by"] for x in map(json.loads, lines) if x["role"] == "wrong"], lines
+
+    def bot_stats(self, lines):
+        loaded = InProcess()
+        loaded.addCleanup = self.addCleanup
+        loaded.setUp()
+        return loaded.bot.run_stats(lines, 7, time.time())
+
 
 class RouterTests(RouterCase):
     def test_rules_need_no_model_and_order_is_kept(self):
@@ -7865,6 +8469,102 @@ class RouterTests(RouterCase):
         self.assertEqual(self.got(1)[0][0], self.OTHER_SID)
         self.assertEqual(self.state()["sessions"][self.DEMO_SID]["title"], "T100")
 
+    def test_the_open_chat_has_the_button_only_in_details(self):
+        self.begin({"about demo": [to("s2")]})
+        self.say("slow tell me about demo in a longer way")
+        self.wait(self.claude_calls, "running")
+        self.say("and then?")
+        self.wait(lambda: self.state()["queues"], "queued")
+        moves = self.state()["moves"].values()
+        self.assertEqual([(m["by"], m.get("aside")) for m in moves], [("model", True), ("rule", True)])
+        (self.tmp / "release").touch()
+        self.got(2)
+        self.assertIsNone(self.button("rw:"))
+        data = next(d for d in self.details("answer to and then") if d.startswith("rw:"))
+        self.press(data, text="x")
+        self.pick("T200")
+        self.assertEqual(self.got(3)[2], (self.OTHER_SID, "and then?"))
+        by, lines = self.wrong_lines()
+        self.assertEqual(by, ["rule"])
+        self.assertEqual(self.bot_stats(lines)["router"]["wrong_rule"], 1)
+
+    def test_a_split_text_after_a_rule_moves_as_a_whole(self):
+        self.begin({"about other": [to("s1")]})
+        self.say("slow something about other things entirely")
+        self.say("and the rest of it", after=1)    # the model's choice goes on
+        self.wait(self.claude_calls, "running")
+        self.say("and tests?")
+        self.say("and docs", after=1)
+        self.wait(lambda: len(self.state()["queues"].get(self.OTHER_SID, [])) == 3, "queued")
+        first, second = self.state()["moves"].items()
+        self.assertEqual([(m["by"], len(m["msgs"]), m.get("aside")) for _, m in (first, second)],
+                         [("model", 2, None), ("rule", 2, None)])
+        self.wait(self.button_in_chat(f"rw:{second[0]}"), "below the work message")
+        self.press(f"rw:{second[0]}", text="x")
+        self.pick("T100")
+        self.wait(lambda: len(self.claude_calls()) == 2, "the other chat")
+        (self.tmp / "release").touch()
+        runs = self.got(4)
+        self.assertEqual(sorted(sid for sid, _ in runs), [self.DEMO_SID] * 2 + [self.OTHER_SID] * 2)
+        self.assertEqual([words for sid, words in runs if sid == self.DEMO_SID], ["and tests?", "and docs"])
+        self.assertEqual(self.wrong_lines()[0], ["rule"])
+
+    def test_a_rule_to_another_chat_while_running_and_when_finished(self):
+        self.begin({"about other": [to("s1")]})
+        self.say("something about other things entirely")
+        self.got(1)
+        self.say("and now?")
+        self.got(2)
+        data = next(d for d in self.details("answer to and now") if d.startswith("rw:"))
+        self.assertIn(data, [d for _, p in self.tg.calls if isinstance(p, dict)
+                             and str(p.get("text", "")).startswith("\u23f3")
+                             for d in self.buttons(p)])
+        self.say("slow and tests?")
+        move = self.wait(lambda: [i for i, m in self.state()["moves"].items()
+                                  if m["msgs"][0]["text"] == "slow and tests?"], "move")[0]
+        self.wait(self.button_in_chat(f"rw:{move}"), "below the work message")
+        self.wait(lambda: len(self.claude_calls()) == 3, "running")
+        self.press(f"rw:{move}", text="x")
+        self.pick("T100")
+        self.wait(lambda: len(self.claude_calls()) == 4, "second run")
+        (self.tmp / "release").touch()
+        self.assertEqual([sid for sid, _ in self.got(4)][2:], [self.OTHER_SID, self.DEMO_SID])
+        self.assertEqual(self.wrong_lines()[0], ["rule"])
+
+    def test_an_album_moves_as_a_whole(self):
+        self.tg.files = {"files/a": b"a", "files/b": b"b"}
+        self.begin({"these two": [to("s1")]})
+        self.say(photo=[{"file_id": "a"}], media_group_id="g", caption="slow look at these two pictures")
+        self.say(photo=[{"file_id": "b"}], media_group_id="g", after=0)
+        self.wait(lambda: [len(m["msgs"]) for m in self.state()["moves"].values()] == [2], "one move")
+        self.wait(self.claude_calls, "running")
+        move = next(iter(self.state()["moves"]))
+        self.wait(self.button_in_chat(f"rw:{move}"), "undo")
+        self.press(f"rw:{move}", text="x")
+        self.pick("T100")
+        self.wait(lambda: len(self.claude_calls()) == 2, "second run")
+        uploads = self.tmp / "home/projects/demo/uploads"
+        self.wait(lambda: len(list(uploads.iterdir())) == 2, "both files")
+        (self.tmp / "release").touch()
+        self.got(2)
+        self.assertEqual(self.wrong_lines()[0], ["model"])
+        self.assertEqual([t for t in self.tg.texts() if "already worked" in t], [])
+
+    def test_the_only_chat_can_move_to_a_new_one(self):
+        shutil.rmtree(self.tmp / "home/projects/other")
+        self.begin(sessions={}, current=None)
+        self.say("the very first one")
+        first = self.got(1)[0][0]
+        self.assertEqual(self.state()["moves"], {})
+        self.say("and a second one")
+        self.got(2)
+        data = next(d for d in self.details("answer to and a second") if d.startswith("rw:"))
+        self.press(data, text="x")
+        self.pick("New in demo")
+        sid, words = self.got(3)[2]
+        self.assertEqual(words, "and a second one")
+        self.assertNotEqual(sid, first)
+
     def test_tasks_level(self):
         self.begin()
         self.message("\U0001f5fa Tasks")
@@ -7882,7 +8582,7 @@ class WorkMessageTests(TidyCase):
         self.begin()
         self.message("slow tools")
         ident, shown = self.until(self.shows("1 of 2 steps done"), "work message")
-        self.assertLessEqual(len(shown["text"].split("\n")), 3)
+        self.assertLessEqual(len(shown["text"].split("\n")), 4)
         self.assertTrue(shown["silent"])
         self.press(f"progress:{SID}", message_id=ident)
         self.until(self.shows("Running: curl"), "open")
@@ -7919,19 +8619,6 @@ class WorkUndoTests(RouterCase):
         before = set(self.state()["moves"]) if self.proc else set()
         self.say(text)
         return self.wait(lambda: set(self.state()["moves"]) - before, "move").pop()
-
-    def rows(self, message):
-        return [b["callback_data"] for row in message["buttons"] for b in row]
-
-    def button_in_chat(self, data):
-        return lambda: next((i for i, m in self.tg.visible("bot") if data in self.rows(m)), None)
-
-    def details(self, part):
-        """Open "Details" of the answer with this part; its buttons."""
-        ident, data = self.wait(lambda: next(((i, d) for i, m in self.tg.visible("bot") if part in m["text"]
-                                              for d in self.rows(m) if d.startswith("dt:")), None), "answer")
-        self.press(data, text="x", message_id=ident)
-        return self.wait(lambda: "Time:</b>" in self.tg.chat[ident]["text"] and self.rows(self.tg.chat[ident]), "open")
 
     def test_every_batch_keeps_its_undo_also_after_the_answer(self):
         self.begin({"first": [to("s1")], "second": [to("s1")]})
@@ -8531,6 +9218,85 @@ class PilotPureTests(InProcess, unittest.TestCase):
                 self.assertEqual(text.count(word), 1, text)
             self.assertEqual(b.state["digests"]["9"]["text"], text)
 
+    def used(self, name, value):
+        self.bot.state["usage"] = {name: {"utilization": value, "resetsAt": None, "at": time.time()}}
+
+    def test_an_unattended_run_is_over_the_limit_at_95_week_and_85_five_hours(self):
+        for name, below, at in (("seven_day", 0.94, 0.95), ("five_hour", 0.84, 0.85)):
+            self.used(name, below)
+            self.assertFalse(self.bot.pilot_over_limit(), name)
+            self.used(name, at)
+            self.assertTrue(self.bot.pilot_over_limit(), name)
+
+    def test_the_watch_cuts_a_run_at_95_percent_of_the_week(self):
+        b = self.bot
+        sid = b.new_session("demo", activate=False)
+        b.state["sessions"][sid]["pilot"] = True
+        with mock.patch.dict(b.running, {sid: None}), mock.patch.object(b, "updating", return_value=False), \
+                mock.patch.object(b, "pilot_cut") as cut:
+            self.used("seven_day", 0.94)
+            b.pilot_watch()
+            cut.assert_not_called()
+            self.used("seven_day", 0.95)
+            b.pilot_watch()
+        cut.assert_called_once_with(sid, "limit")
+
+    def test_paid_credits_wait_for_the_reset_or_half_an_hour(self):
+        b, now = self.bot, 1_000_000
+        self.assertEqual(b.overage_end({"resetsAt": now + 3600}, now), now + 3600)
+        for reset in (None, "soon", True, now - 1, now + 10 * 86400):
+            self.assertEqual(b.overage_end({"resetsAt": reset}, now), now + 1800, reset)
+
+    def stopped_after(self, seconds, pilot, setting):
+        """(was it stopped, why it was cut) for a run that has worked this long."""
+        b = self.bot
+        (b.PROJECTS / "demo").mkdir(parents=True, exist_ok=True)
+        b.set_value("demo", "tasktime", setting)
+        sid = b.new_session("demo", activate=False)
+        progress = mock.Mock(began=1, pilot=pilot, cut=None, working=mock.Mock(return_value=seconds))
+        with mock.patch.dict(b.progresses, {sid: progress}, clear=True), \
+                mock.patch.object(b, "end_task") as end:
+            b.expire_tasks()
+        return end.called, progress.cut
+
+    def test_an_unattended_run_ends_after_two_hours(self):
+        self.assertEqual(self.bot.TIME_FACTOR, 1)
+        self.assertEqual(self.stopped_after(7199, True, "off"), (False, None))
+        self.assertEqual(self.stopped_after(7201, True, "off"), (True, "time"))
+        self.assertEqual(self.stopped_after(10 ** 9, False, "off"), (False, None))
+        self.assertEqual(self.stopped_after(3599, True, "1h"), (False, None))
+        self.assertEqual(self.stopped_after(3601, True, "1h"), (True, "time"))
+        self.assertEqual(self.stopped_after(7201, True, "3h"), (True, "time"))
+
+    def test_the_summary_comes_every_three_hours_at_most(self):
+        b = self.bot
+        entry = {"project": "demo", "id": 1, "title": "First", "kind": "done"}
+        with mock.patch.object(b, "send", return_value={"message_id": 9}) as send, \
+                mock.patch.object(b, "next_card"), mock.patch.object(b, "PILOT_NIGHT", False):
+            b.state["pilot"].update(digest=time.time() - 3 * 3600 + 60, report=[entry])
+            b.pilot_digest(False)
+            send.assert_not_called()
+            self.assertEqual(b.state["pilot"]["report"], [entry])
+            b.state["pilot"]["digest"] = time.time() - 3 * 3600 - 1
+            b.pilot_digest(False)
+            b.pilot_digest(False)
+        send.assert_called_once()
+        self.assertEqual(b.state["pilot"]["report"], [])
+        self.assertLess(time.time() - b.state["pilot"]["digest"], 60)
+
+    def test_the_weekly_use_leaves_out_what_the_autopilot_used_alone(self):
+        b = self.bot
+        pilot, mine = b.new_session("demo", activate=False), b.new_session("demo", activate=False)
+        b.state["sessions"][pilot]["pilot"] = True
+        today = "2026-05-20"
+        for sids, median in (((pilot,), 0), ((pilot, mine), 10), ((mine,), 10)):
+            b.state["week_use"] = {}
+            with mock.patch.dict(b.running, dict.fromkeys(sids), clear=True):
+                for day in range(13, 20):
+                    with mock.patch.object(b.time, "strftime", return_value=f"2026-05-{day}"), b.lock:
+                        b.note_week(0.1, 0.2)
+            self.assertAlmostEqual(b.week_median(b.state["week_use"], today), median, msg=str(sids))
+
     def test_three_failures_pause(self):
         b = self.bot
         for n in range(3):
@@ -8671,11 +9437,33 @@ class PilotCase(TaskFlowCase):
         time.sleep(0.8)
         self.assertEqual(len(self.runs()), 1)
 
+    def test_a_run_ends_at_95_percent_of_the_week_and_waits(self):
+        self.prepare("Long week96 slow")
+        self.turn_on()
+        self.wait(lambda: self.pilot()["run"] and self.pilot()["run"]["outcome"] == "limit", "cut")
+        time.sleep(0.8)
+        self.assertEqual(len(self.runs()), 1)
+
+    def test_a_run_on_paid_credits_ends_and_waits_for_the_reset(self):
+        self.prepare("Long overage slow")
+        self.turn_on()
+        self.wait(lambda: self.pilot()["run"] and self.pilot()["run"]["outcome"] == "limit", "cut")
+        self.assertGreater(self.pilot()["run"]["not_before"], time.time() + 2 * 3600)
+        time.sleep(0.8)
+        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual((self.pilot()["run"].get("tries", 0) < 2, self.pilot()["fails"]), (True, 0))
+
+    def test_your_own_chat_goes_on_with_paid_credits(self):
+        self.prepare()
+        self.message("hello overage")
+        self.said("answer to hello overage")
+
     def test_a_failed_check_goes_back_and_passes(self):
         (self.tmp / "verdicts.txt").write_text("ok bad")    # the first one is the work run's
         self.prepare("Fix writefile:a.txt taskdone:1 verdict:1:ok", acceptance="works taskdone:1")
         self.turn_on()
-        self.said("1 task done, not committed")
+        self.wait(lambda: any("1 task done, not committed" in t for t in self.tg.texts()), "digest",
+                  timeout=30)    # four runs of Claude
         self.assertEqual(len(self.runs()), 4)
         self.assertIn("The check of task #1 failed", self.runs()[2])
         lines = [json.loads(x) for x in (self.tmp / "state" / "runs.jsonl").read_text().splitlines()]
@@ -8733,8 +9521,12 @@ class ReviewNowTests(FeatureCase):
         answer.write_text(json.dumps({"ideas": [{"title": "Show the median", "text": "Short."}]}))
         self.press("stats:review", message_id=self.state()["nav"]["id"])
         self.said("Show the median")
-        self.press("stats:review", message_id=self.state()["nav"]["id"])
-        self.said("decide the last review idea")
+
+        def refused():    # the review before may still be ending: then it says so, and the user taps again
+            self.press("stats:review", message_id=self.state()["nav"]["id"])
+            self.sync()
+            return any("decide the last review idea" in t for t in self.tg.texts())
+        self.wait(refused, "refused")
 
 
 class RunCostTests(FeatureCase):
@@ -8788,6 +9580,28 @@ class LearningTests(InProcess, unittest.TestCase):
                 + [line("wrong", by="rule"), line("wrong", by="model"), line("wrong", by="model")]
                 + [line("check", pilot=1, outcome="ok", **usage), line("pilot", outcome="done"),
                    line("pilot", outcome="stuck")])
+
+    def test_an_entry_counts_at_once(self):
+        now = 1_800_000_000.7
+        with mock.patch.object(self.bot.time, "time", return_value=now):
+            self.bot.log_run("", role="wrong", by="rule")
+        self.assertEqual(self.bot.run_stats(self.bot.run_lines(), 7, now)["router"]["wrong_rule"], 1)
+
+    def test_a_rejected_idea_stays_blocked_90_days_from_the_decision(self):
+        bot, day = self.bot, 86400
+        for name in ("finish_card", "say_toast"):
+            mock.patch.object(bot, name).start()
+        ident = bot.add_suggestion(self.demo.name, "Export the report as PDF", "text")
+        bot.suggestion_action(ident + ":n")
+        idea = bot.state["suggestions"][ident]
+        self.assertEqual(idea["status"], "rejected")
+        self.assertLess(time.time() - idea["decided"], 60)
+        idea.update(at=time.time() - 100 * day, decided=time.time() - 89 * day)
+        with self.assertRaisesRegex(bot.RoadmapError, "already known"):
+            bot.add_suggestion(self.demo.name, "Export the report as a PDF", "text")
+        idea["decided"] = time.time() - 91 * day
+        new = bot.add_suggestion(self.demo.name, "Export the report as a PDF", "text")
+        self.assertEqual(list(bot.state["suggestions"]), [new])
 
     def test_statistics_from_a_file_with_broken_lines(self):
         bot = self.bot
@@ -9595,7 +10409,7 @@ class CheckCardTests(CardCase):
         self.assertFalse(message["silent"])
         self.assertIn("1 file not committed", plain_of(message["text"]))
         self.assertIn("Files: app.txt", plain_of(message["text"]))
-        self.assertTrue(self.tg.chat[card]["deleted"])
+        self.wait(lambda: self.tg.chat[card]["deleted"], "old card gone")    # only after the new one is sent
 
     def test_a_tap_stays_as_the_last_line(self):
         self.approved("roadmapplan:1 verdict:1:see")
@@ -10783,7 +11597,7 @@ class PageTests(RoadmapCase):
         style, rule_ = "u00000001", "r0000001"
         version = next(d for _, d in (b for row in self.open(f"rm:{DEMO}")[1] for b in row) if d[:4] == "rml:")
         ref = version.split(":")[2]
-        groups = ("claude", "work", "more", "habits", "git", "perm", "sess")
+        groups = ("claude", "work", "more", "habits", "git", "perm", "sess", "long")
         pages = [
             (f"use:{sid_of(1)}", "demo"), (f"hist:{sid_of(1)}", "\U0001f4dc"), ("sess:0", "Chats"),
             ("new", "New chat"), ("newproj", "New project"), ("projects", "Projects"), (f"p:{DEMO}", "demo"),
@@ -11144,6 +11958,304 @@ class TermWordTests(TermbotCase):
         self.press("jobs")
         self.said("Term bot: All commands worked. Request: later")
         self.assertTrue(list(faults("sendMessage", {"text": "<pre>exit codes 0</pre>", "disable_notification": 1})))
+
+
+
+HANG_ENV = {"HANG_FACTOR": "0.002", "WATCH_TICK": "0.1"}    # nothing open: 1.2/2.4 s, open: 1.8/3.6 s
+NOTICED = "No signal since"
+
+
+class HangCase(TidyCase):
+    env = HANG_ENV
+
+    def prompts(self):
+        return [c["prompt"] for c in self.claude_calls()]
+
+    def answered(self, part, timeout=30):
+        self.wait(lambda: any(part in t for t in self.tg.texts()), f"message {part!r}", timeout=timeout)
+
+    def calls(self, count):
+        self.wait(lambda: len(self.claude_calls()) >= count, f"{count} calls", timeout=30)
+
+    def ringing(self):
+        return [p["text"] for p in self.tg.of("sendMessage") if not p.get("disable_notification")]
+
+    def speak(self):
+        (self.tmp / "speak").touch()
+
+
+class HangTests(HangCase):
+    def test_a_mute_chat_is_restarted_and_goes_on(self):
+        self.begin()
+        self.message("mute")
+        self.wait(lambda: any(NOTICED in t and "restart at" in t for t in self.tg.texts()), "noticed", timeout=30)
+        self.answered("answer to Continue the last task.")
+        self.done()
+        calls = self.claude_calls()
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[1]["prompt"].startswith("Continue the last task. The bot restarted"))
+        self.assertIn("--resume", calls[1]["args"])
+        self.assertEqual(len(self.ringing()), 1, self.ringing())    # only the answer
+        self.assertIn("Restarted, no signal since", self.opened("answer to Continue"))
+
+    def test_the_queue_follows(self):
+        self.begin()
+        self.message("mute")
+        self.calls(1)
+        self.message("next")
+        self.answered("answer to next")
+        first, second, third = self.prompts()
+        self.assertEqual((first, third), ("mute", "next"))
+        self.assertTrue(second.startswith("Continue the last task. The bot restarted"))
+
+    def test_at_most_two_restarts(self):
+        (self.tmp / "mutealways").touch()
+        self.begin()
+        self.message("hello")
+        self.answered("even after 2 restarts")
+        self.done()
+        time.sleep(4)
+        self.assertEqual(len(self.claude_calls()), 3)
+        [stop] = [p for p in self.tg.of("sendMessage") if "even after 2 restarts" in p["text"]]
+        self.assertFalse(stop.get("disable_notification"))
+        self.assertIn(f"cont:{SID}", self.buttons(stop))
+        self.press("needs")
+        self.wait(lambda: any(f"use:{SID}" in self.buttons(p) for m in ("sendMessage", "editMessageText")
+                              for p in self.tg.of(m) if "Needs you" in p["text"]), "needs you")
+        (self.tmp / "mutealways").unlink()
+        self.press(f"cont:{SID}", text="x")
+        self.answered("answer to Continue the last task.")
+
+    def test_an_open_command_gets_more_time(self):
+        self.begin()
+        self.message("muteopen")
+        path = self.tmp / "child.pid"
+        self.wait(path.exists, "child")
+        since, pid = time.time(), int(path.read_text())
+        self.addCleanup(kill_pid, pid)
+        self.calls(2)
+        self.assertGreater(time.time() - since, 3.2)
+        self.answered("answer to Continue the last task.")
+        self.wait(lambda: not alive(pid), "child gone")
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_a_busy_command_is_left_alone(self):
+        self.begin()
+        self.message("busychild")
+        path = self.tmp / "child.pid"
+        self.wait(path.exists, "child")
+        self.addCleanup(kill_pid, int(path.read_text()))
+        self.answered("Command still working")
+        time.sleep(8)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.speak()
+        self.answered("answer to busychild")
+
+    def test_only_signals_count(self):
+        self.begin()
+        self.message("beats")
+        self.answered("answer to Continue the last task.")
+        self.done()
+        self.message("partial")
+        self.calls(3)
+        time.sleep(5)
+        self.assertEqual(len(self.claude_calls()), 3)
+        self.speak()
+
+    def test_a_question_is_not_a_hang(self):
+        self.begin()
+        view = self.ask_for("askperm", "mkdir abc")
+        time.sleep(4)
+        self.assertFalse(self.tg.chat[self.ident(view)]["deleted"])
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.press(next(d for d in self.buttons_of(view) if d.endswith(":y")), text="x", message_id=self.ident(view))
+        self.answered("answer to askperm")
+
+    def test_waiting_for_a_place_is_not_a_hang(self):
+        self.env = {**HANG_ENV, "MAX_PARALLEL": "1"}
+        self.begin()
+        self.message("partial")
+        self.calls(1)
+        self.press(f"use:{sid_of(9)}")
+        self.message("hello")
+        time.sleep(4)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.speak()
+        self.answered("answer to partial")
+        self.answered("answer to hello")
+
+    def test_decisions_survive(self):
+        self.begin()
+        view = self.ask_for("askperm mutelate", "mkdir abc")
+        self.press(next(d for d in self.buttons_of(view) if d.endswith(":y")), text="x", message_id=self.ident(view))
+        self.answered("answer to Continue the last task.")
+        self.done()
+        self.assertIn("mkdir abc", self.opened("answer to Continue"))
+
+    def test_stop_wins(self):
+        self.begin()
+        self.message("mute")
+        self.answered(NOTICED)
+        self.message("/stop")
+        self.answered("Stopped.")
+        time.sleep(4)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def silent_message(self):
+        self.begin()
+        self.press("sv:-:silence:tell")
+        self.message("mute")
+        self.answered("I did not stop it.")
+        return self.wait(lambda: next(((i, m) for i, m in self.tg.visible("bot")
+                                       if "I did not stop it." in m["text"]), None), "message")
+
+    def test_only_tell(self):
+        ident, message = self.silent_message()
+        self.assertEqual([b["callback_data"] for row in message["buttons"] for b in row],
+                         [f"hung:{SID}", f"stop:{SID}"])
+        time.sleep(3)
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertEqual(len([t for t in self.ringing() if "I did not stop it." in t]), 1)
+        self.speak()
+        self.answered("answer to mute")
+        self.wait(lambda: self.tg.chat[ident]["deleted"], "message gone")
+
+    def test_only_tell_and_restart_it(self):
+        ident, _ = self.silent_message()
+        self.press(f"hung:{SID}", text="x", message_id=ident)
+        self.answered("answer to Continue the last task.")
+        self.assertTrue(self.prompts()[1].startswith("Continue the last task. The bot restarted"))
+        self.wait(lambda: self.tg.chat[ident]["deleted"], "message gone")
+
+    def test_the_pause_holds_it(self):
+        self.begin()
+        self.message("mute usage99")
+        self.answered("The task is kept")
+        self.done()
+        self.assertEqual(len(self.claude_calls()), 1)
+        [job] = self.state()["jobs"]
+        self.assertEqual(job["kind"], "limit")
+        self.assertTrue(job["prompt"].startswith("Continue the last task. The bot restarted"))
+
+
+class HangRaceTests(InProcess, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        bot.state["sessions"][SID] = {"project": "demo", "title": "t", "created": 1, "updated": 1}
+        self.proc = mock.Mock()
+        self.progress = bot.progresses[SID] = bot.Progress()
+        self.progress.began, self.progress.signal = time.time(), time.monotonic() - 10_000
+        bot.running[SID] = self.proc
+
+    def test_cut_hung_refuses(self):
+        bot = self.bot
+        with mock.patch.object(bot, "terminate") as ended:
+            bot.requests["r"] = {"sid": SID}
+            self.assertFalse(bot.cut_hung(SID, self.progress))
+            bot.requests.clear()
+            bot.stopped.add(SID)
+            self.assertFalse(bot.cut_hung(SID, self.progress, sure=True))
+            bot.stopped.clear()
+            self.assertFalse(bot.cut_hung(SID, bot.Progress(), sure=True))
+            self.progress.signal = time.monotonic()
+            self.assertFalse(bot.cut_hung(SID, self.progress))
+            self.assertEqual((bot.hung, ended.call_count), ({}, 0))
+            self.progress.signal -= 10_000
+            self.assertTrue(bot.cut_hung(SID, self.progress))
+            self.proc.ender.join(5)
+            self.assertEqual(ended.call_count, 1)
+            self.assertFalse(bot.cut_hung(SID, self.progress))
+
+    def test_a_question_after_the_cut_is_refused(self):
+        bot, channel = self.bot, mock.Mock(closed=False)
+        bot.hung[SID] = time.time()
+        bot.open_request(SID, channel, self.progress, {"request_id": "r1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}}})
+        self.assertIn("The task was restarted.", json.dumps(channel.answer.call_args.args[1]))
+        self.assertEqual(bot.requests, {})
+
+    def test_chat_button_names_the_silence(self):
+        self.progress.late = ("restart", time.time())
+        self.progress.signal = time.monotonic() - 720
+        found = self.bot.chat_button(SID, self.bot.state["sessions"][SID], "working", None)[0]
+        self.assertIn("no signal 12 min", found)
+
+    def work(self, stop):
+        bot, ran = self.bot, []
+
+        def run(sid, prompt, batch=(), force=False):
+            ran.append(prompt)
+            if len(ran) > 1:
+                return None
+            bot.restarts[sid] = 1
+            if stop:
+                bot.stopped.add(sid)
+            return "hung", bot.UNSTUCK
+        names = ("drop_offers", "keep_offers", "next_card", "task_step", "sweep_sessions", "report", "notice")
+        with mock.patch.multiple(bot, run=run, **{n: mock.DEFAULT for n in names}):
+            bot.worker(SID, "first")
+        self.assertEqual((bot.restarts, bot.running, bot.queues), ({}, {}, {}))
+        return ran
+
+    def test_worker_goes_on(self):
+        self.assertEqual(self.work(False), ["first", self.bot.UNSTUCK])
+
+    def test_stop_ends_a_pending_restart(self):
+        self.assertEqual(self.work(True), ["first"])
+
+
+class HangCommitTests(CardCase):
+    env = {**CardCase.env, **HANG_ENV}
+
+    def committing(self):
+        return [c["prompt"] for c in self.claude_calls() if c["prompt"].startswith("The user tapped")]
+
+    def test_a_mute_commit_run_asks_again_and_is_not_repeated(self):
+        self.repo()
+        self.begin()
+        self.work(lambda: (self.demo / "app.txt").write_text("two\n"))
+        self.phase("commit")
+        self.idle()
+        (self.tmp / "mutecommit").touch()
+        self.tap_check("c")
+        self.wait(lambda: any(NOTICED in m["text"] and "so I stopped it" in m["text"]
+                              for _, m in self.tg.visible("bot")), "asked again", timeout=30)
+        time.sleep(4)
+        self.assertEqual(len(self.committing()), 1)
+        self.assertFalse(self.check()[1]["granted"])
+
+
+class HangCheckTests(TaskFlowCase):
+    env = {**TaskFlowCase.env, **HANG_ENV}
+
+    def test_a_mute_check_ends_with_the_user(self):
+        VerifyTests.approved(self, "none")    # no verdict: the checker stays mute
+        (self.tmp / "mutecheck").touch()
+        self.message("taskdone:1")
+        self.wait(lambda: self.check()[1].get("why") == "the check gave no signal", "stuck", timeout=30)
+        self.phase("stuck")
+        time.sleep(3)
+        runs = [c["prompt"] for c in self.claude_calls()]
+        self.assertEqual(len([p for p in runs if p.startswith("Check task #1")]), 1)
+        self.assertEqual(len([p for p in runs if p.startswith("Continue the last task. The bot")]), 2)
+        self.assertEqual(len(runs), 5)    # the start, the report and 3 runs of the checker
+        self.assertFalse([t for t in self.tg.texts() if "No signal, even after" in t])
+
+    typed_task, plan_buttons, task_status = VerifyTests.typed_task, VerifyTests.plan_buttons, VerifyTests.task_status
+
+
+class HangPilotTests(TaskFlowCase):
+    env = {**PilotCase.env, **HANG_ENV}
+    prepare, turn_on, pilot = PilotCase.prepare, PilotCase.turn_on, PilotCase.pilot
+
+    def test_given_up_after_two_new_starts(self):
+        (self.tmp / "mutealways").touch()
+        self.prepare("Do it")
+        self.turn_on()
+        self.wait(lambda: "no signal, even after 2 restarts" in self.pilot()["skip"].values(), "given up", timeout=30)
+        time.sleep(3)
+        self.assertEqual(len(self.claude_calls()), 3)
 
 
 if __name__ == "__main__":
