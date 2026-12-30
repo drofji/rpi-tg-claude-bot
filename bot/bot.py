@@ -237,10 +237,12 @@ def hook_main(argument):
 if __name__ == "__main__" and sys.argv[1:2] == ["--hook"]:
     sys.exit(hook_main(sys.argv[2] if len(sys.argv) > 2 else ""))
 
+import array  # noqa: E402
 import collections  # noqa: E402
 import datetime  # noqa: E402
 import fnmatch  # noqa: E402
 import difflib  # noqa: E402
+import errno  # noqa: E402
 import faulthandler  # noqa: E402
 import functools  # noqa: E402
 import hashlib  # noqa: E402
@@ -250,9 +252,11 @@ import itertools  # noqa: E402
 import os  # noqa: E402
 import queue  # noqa: E402
 import select  # noqa: E402
+import selectors  # noqa: E402
 import shutil  # noqa: E402
 import signal  # noqa: E402
 import stat  # noqa: E402
+import struct  # noqa: E402
 import subprocess  # noqa: E402
 import tempfile  # noqa: E402
 import threading  # noqa: E402
@@ -307,6 +311,7 @@ class RoadmapError(Exception):
     def __init__(self, message, code=ROADMAP_REFUSED):
         super().__init__(message)
         self.code = code
+        self.unread = False    # the list could not be looked at: nothing is known about it
 
 
 def blank_secrets(text):
@@ -316,22 +321,147 @@ def blank_secrets(text):
     return text
 
 
+Entry = collections.namedtuple("Entry", "kind size mtime mode at data errno", defaults=(0, 0, 0, 0, b"", 0))
+ROADMAP_FILE, ROADMAP_LIMIT, ROADMAP_TRIES = ".claude/ROADMAP.json", 16 * 1024 * 1024, 20
+TRACKER_FILES = (".claude/issues.json", ".claude/issues.py")    # a project's own tracker
+
+
+class LocalFiles:
+    """Direct access to files below a root, for the tool in Claude's shell. No link below the root is
+    followed."""
+
+    def look(self, root, wanted):
+        """One Entry each. wanted: path or (path, start, limit); limit 0 = no content, start < 0 = that many
+        bytes at the end. An OSError means nothing is known, never that something is missing."""
+        return [self.entry(root, *((x,) if isinstance(x, str) else x)) for x in wanted]
+
+    def blocked(self, root, path):
+        """Is a folder above path, below the root, a link or no folder? A missing one is not."""
+        here = Path(root)
+        for part in path.split("/")[:-1]:
+            here /= part
+            try:
+                if not stat.S_ISDIR(os.lstat(here).st_mode):
+                    return True
+            except FileNotFoundError:
+                return False
+            except NotADirectoryError:
+                return True
+        return False
+
+    def entry(self, root, path, start=0, limit=0):
+        if self.blocked(root, path):
+            return Entry("blocked")
+        target = Path(root) / path
+        try:
+            found = os.lstat(target)
+        except FileNotFoundError:
+            return Entry("")
+        except NotADirectoryError:
+            return Entry("blocked")
+        kind = ("file" if stat.S_ISREG(found.st_mode) else "dir" if stat.S_ISDIR(found.st_mode)
+                else "link" if stat.S_ISLNK(found.st_mode) else "other")
+        entry = Entry(kind, found.st_size, found.st_mtime_ns, stat.S_IMODE(found.st_mode))
+        if kind != "file" or not limit:
+            return entry
+        try:
+            with self.open(target) as f:
+                size = os.fstat(f.fileno()).st_size
+                at = start if 0 <= start <= size else max(0, size + start) if start < 0 else 0
+                f.seek(at)
+                return entry._replace(size=size, at=at, data=f.read(limit))
+        except FileNotFoundError:
+            return Entry("")
+        except OSError as e:
+            return entry._replace(errno=e.errno or errno.EIO)
+
+    def open(self, target):
+        """A regular file for reading; anything else is an OSError."""
+        f = open(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            f.close()
+            raise OSError(errno.EINVAL, "not a file")
+        return f
+
+    def present(self, target):
+        """The sha256 of the content, "" without a file."""
+        try:
+            with self.open(target) as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        except FileNotFoundError:
+            return ""
+
+    def write(self, root, path, data, expect, mode=None, lock=None):
+        """Replaces the file if its content still has the digest expect ("" = there is none). lock: name of a
+        lock file in the same folder. Returns "ok", "changed" or "locked"."""
+        target = Path(root) / path
+
+        def refuse_link():
+            if self.blocked(root, path):
+                raise OSError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+
+        def run():
+            refuse_link()
+            if self.present(target) != expect:
+                return "changed"
+            roadmap_store(target, data, stat.S_IMODE(os.lstat(target).st_mode) if expect else mode or 0o644)
+            return "ok"
+
+        refuse_link()
+        target.parent.mkdir(exist_ok=True)
+        refuse_link()
+        if not lock:
+            return run()
+        try:
+            return roadmap_locked(target.with_name(lock), run)
+        except RoadmapError as e:
+            if e.code != ROADMAP_LOCKED:
+                raise
+            return "locked"
+
+
+files = LocalFiles()
+
+
 def roadmap_path(project):
     return Path(project) / ".claude" / "ROADMAP.json"
 
 
+def roadmap_looks(project, wanted, name="ROADMAP.json"):
+    """files.look for the task lists: what cannot be looked at is unusable."""
+    try:
+        return files.look(project, wanted)
+    except OSError as e:
+        error = RoadmapError(f"{name} cannot be read: {e.strerror or e}", ROADMAP_UNUSABLE)
+        error.unread = True
+        raise error
+
+
+def roadmap_safe(folder, entry, name):
+    """Refuses a symlinked file or folder; folder and entry as looked at."""
+    if folder.kind not in ("", "dir"):
+        raise RoadmapError(".claude is a link or not a folder", ROADMAP_UNUSABLE)
+    if entry.kind == "link":
+        raise RoadmapError(f"{name} is a symbolic link", ROADMAP_UNUSABLE)
+
+
+def roadmap_json(entry, name):
+    """The content of a looked at file as JSON."""
+    if entry.kind != "file":
+        raise RoadmapError(f"{name} is not a file", ROADMAP_UNUSABLE)
+    if entry.errno:
+        raise RoadmapError(f"{name} cannot be read: {os.strerror(entry.errno)}", ROADMAP_UNUSABLE)
+    if entry.size > ROADMAP_LIMIT:
+        raise RoadmapError(f"{name} is too large", ROADMAP_UNUSABLE)
+    try:
+        return json.loads(entry.data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise RoadmapError(f"{name} is damaged (no valid JSON)", ROADMAP_UNUSABLE)
+
+
 def roadmap_foreign(project):
     """Does the project have its own tracker? It wins over ROADMAP.json, even if incomplete."""
-    return any(os.path.lexists(Path(project) / ".claude" / name) for name in ("issues.json", "issues.py"))
-
-
-def roadmap_safe(path):
-    """Refuses a symlinked file or folder."""
-    folder = path.parent
-    if folder.is_symlink() or os.path.lexists(folder) and not folder.is_dir():
-        raise RoadmapError(".claude is a link or not a folder", ROADMAP_UNUSABLE)
-    if path.is_symlink():
-        raise RoadmapError(f"{path.name} is a symbolic link", ROADMAP_UNUSABLE)
+    return any(entry.kind not in ("", "blocked") for entry in files.look(project, TRACKER_FILES))
 
 
 def roadmap_read_json(path):
@@ -395,19 +525,24 @@ def roadmap_problem(data):
     return None
 
 
-def roadmap_load(project):
-    """The roadmap of a project, or None if it has none yet."""
-    if roadmap_foreign(project):
+def roadmap_fetch(project):
+    """(roadmap or None, sha256 of the bytes read or "" without a file), all from one look."""
+    folder, *trackers, found = roadmap_looks(project, [".claude", *TRACKER_FILES, (ROADMAP_FILE, 0, ROADMAP_LIMIT)])
+    if any(entry.kind not in ("", "blocked") for entry in trackers):
         raise RoadmapError("this project has its own tracker, use .claude/issues.py", ROADMAP_FOREIGN)
-    path = roadmap_path(project)
-    roadmap_safe(path)
-    if not os.path.lexists(path):
-        return None
-    data = roadmap_read_json(path)
+    roadmap_safe(folder, found, "ROADMAP.json")
+    if not found.kind:
+        return None, ""
+    data = roadmap_json(found, "ROADMAP.json")
     problem = roadmap_problem(data)
     if problem:
         raise RoadmapError(f"ROADMAP.json: {problem}", ROADMAP_UNUSABLE)
-    return data
+    return data, hashlib.sha256(found.data).hexdigest()
+
+
+def roadmap_load(project):
+    """The roadmap of a project, or None if it has none yet."""
+    return roadmap_fetch(project)[0]
 
 
 def roadmap_locked(lock_path, action):
@@ -432,13 +567,12 @@ def roadmap_locked(lock_path, action):
 
 
 def roadmap_store(path, data, mode):
-    """Durable atomic write through a temporary file of its own."""
+    """Durable atomic write of bytes through a temporary file of its own."""
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.stem + ".", suffix=".tmp")
     try:
-        with open(fd, "w", encoding="utf-8") as f:
+        with open(fd, "wb") as f:
             os.fchmod(f.fileno(), mode)
-            json.dump(data, f, indent=1, ensure_ascii=False)
-            f.write("\n")
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -452,29 +586,34 @@ def roadmap_store(path, data, mode):
         os.close(folder)
 
 
-def roadmap_update(project, change, create=False):
-    """Read, change(data) and write under the lock. Returns what change returned."""
-    path = roadmap_path(project)
-    if roadmap_load(project) is None and not create:    # also refuses before anything is created
-        raise RoadmapError("this project has no roadmap yet", ROADMAP_NOT_FOUND)
+def roadmap_bytes(data):
+    return (json.dumps(data, indent=1, ensure_ascii=False) + "\n").encode("utf-8")
 
-    def run():
-        data = roadmap_load(project)
+
+def roadmap_update(project, change, create=False):
+    """Read, change(data) and write if the file is still the one read, else again: change may run more than
+    once. Returns what change returned."""
+    for _ in range(ROADMAP_TRIES):
+        data, digest = roadmap_fetch(project)
         if data is None:
+            if not create:    # also refuses before anything is created
+                raise RoadmapError("this project has no roadmap yet", ROADMAP_NOT_FOUND)
             data = {"format": ROADMAP_FORMAT, "uid": uuid.uuid4().hex, "next_id": 1,
                     "versions": [], "tasks": []}
         before = json.dumps(data, sort_keys=True)
         result = change(data)
-        if json.dumps(data, sort_keys=True) != before:
-            mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
-            roadmap_store(path, data, mode)
-        return result
-
-    try:
-        path.parent.mkdir(exist_ok=True)
-        return roadmap_locked(path.with_name("ROADMAP.lock"), run)
-    except OSError as e:
-        raise RoadmapError(f"cannot write the roadmap: {e.strerror}", ROADMAP_UNUSABLE)
+        if json.dumps(data, sort_keys=True) == before:
+            return result
+        try:
+            done = files.write(project, ROADMAP_FILE, roadmap_bytes(data), digest, None if digest else 0o644,
+                               "ROADMAP.lock")
+        except OSError as e:
+            raise RoadmapError(f"cannot write the roadmap: {e.strerror or e}", ROADMAP_UNUSABLE)
+        if done == "ok":
+            return result
+        if done == "locked":
+            break
+    raise RoadmapError("the roadmap is locked by someone else, try again", ROADMAP_LOCKED)
 
 
 def roadmap_text(value, what, limit, empty=True, lines=False):
@@ -899,7 +1038,7 @@ def approvals_set(approvals, uid, task_id, digest):
             tasks.pop(str(task_id), None)
         else:
             tasks[str(task_id)] = digest
-        roadmap_store(path, found, 0o600)
+        roadmap_store(path, roadmap_bytes(found), 0o600)
 
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1037,12 +1176,13 @@ def roadmap_delete(project, task_id, approvals, digest=None):
 
 def foreign_load(project):
     """A project's own tracker, read only, in the terms of the roadmap."""
-    folder = Path(project) / ".claude"
-    for name in ("issues.json", "issues.py"):
-        roadmap_safe(folder / name)
-        if not (folder / name).is_file():
+    folder, tracker, script = roadmap_looks(
+        project, [".claude", (TRACKER_FILES[0], 0, ROADMAP_LIMIT), TRACKER_FILES[1]], "issues.json")
+    for name, entry in (("issues.json", tracker), ("issues.py", script)):
+        roadmap_safe(folder, entry, name)
+        if entry.kind != "file":
             raise RoadmapError(f"its tracker is incomplete: {name} is missing", ROADMAP_UNUSABLE)
-    data = roadmap_read_json(folder / "issues.json")
+    data = roadmap_json(tracker, "issues.json")
     if not isinstance(data, dict) or not isinstance(data.get("issues"), list):
         raise RoadmapError("issues.json has no list of issues", ROADMAP_UNUSABLE)
     states = {"open": "idea", "in_progress": "in_progress", "done": "done", "wontfix": "dropped"}
@@ -1067,19 +1207,18 @@ def foreign_load(project):
     return {"versions": versions, "tasks": tasks, "checklist": checklist}
 
 
-def foreign_release_check(project, version, env):
-    """(exit code, output unchanged) of the tracker's release check. Exit 0 does not mean ready."""
-    script = Path(project) / ".claude" / "issues.py"
-    roadmap_safe(script)
-    if not script.is_file() or str(version).startswith("-"):
+def foreign_release_check(project, version, run):
+    """(exit code, output unchanged) of the tracker's release check. Exit 0 does not mean ready.
+    run(args, project) starts it and returns (exit code, output as bytes)."""
+    folder, script = roadmap_looks(project, [".claude", TRACKER_FILES[1]], "issues.py")
+    roadmap_safe(folder, script, "issues.py")
+    if script.kind != "file" or str(version).startswith("-"):
         raise RoadmapError("no release check possible", ROADMAP_UNUSABLE)
     try:
-        done = subprocess.run([sys.executable, "-I", "-B", ".claude/issues.py", "release-check", str(version)],
-                              cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, timeout=10)
+        code, out = run([sys.executable, "-I", "-B", ".claude/issues.py", "release-check", str(version)], project)
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RoadmapError(f"the release check failed: {type(e).__name__}", ROADMAP_UNUSABLE)
-    return done.returncode, done.stdout.decode("utf-8", "replace")
+    return code, out.decode("utf-8", "replace")
 
 
 def roadmap_command():
@@ -1360,7 +1499,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.31.0"
+__version__ = "0.33.0"
 REQUIRES_SYSTEM = 2
 
 
@@ -1386,7 +1525,10 @@ BOT_SOCKET = str(STATE_DIR / "bot.sock")    # our own, for the tools in Claude's
 KB_FILE = Path(os.path.realpath(__file__)).parent / "kb.py"    # the knowledge service, a program of its own
 KB_DIR = STATE_DIR / "kb"
 KB_ADMIN, KB_RUN = str(KB_DIR / "admin.sock"), str(KB_DIR / "run.sock")    # for the bot, for Claude's tools
+BOX_FILE = Path(os.path.realpath(__file__)).parent / "box.py"    # starts all programs, a program of its own
+BOX_SOCKET = str(STATE_DIR / "box.sock")
 TRANSCRIPTS = HOME / ".claude" / "projects"
+TRANSCRIPT_FOLDERS = 5000    # more are not searched
 CLAUDE = os.environ.get("CLAUDE_BIN") or "claude"
 API = os.environ.get("TELEGRAM_API") or "https://api.telegram.org"
 VOICE = Path(os.environ.get("VOICE_DIR") or HOME / ".local/share/claudebot-voice")
@@ -1420,6 +1562,17 @@ KB_DELAYS = tuple(x * KB_FACTOR for x in (1, 5, 30, 300))    # before a crashed 
 KB_SETTLED = 600 * KB_FACTOR              # alive this long: the next crash counts as the first
 KB_LIMIT = 64 * 1024                      # bytes of one request or answer
 KB_LOST = "the knowledge service is not reachable"
+BOX_MESSAGE = 256 * 1024                  # bytes of one message to or from box.py
+BOX_LIMIT = 60.0                          # no answer for this long: it hangs and is replaced
+BOX_WAIT = number("BOX_WAIT", 20.0)       # a start waits this long for box.py
+BOX_DELAYS = (0.2, 1, 5, 30)              # before a lost one starts again
+BOX_SETTLED = 60.0                        # alive this long: the next loss counts as the first
+BOX_HELLO = 5.0                           # main() waits this long for the first answer
+FILE_MAX = 64 * 1024 * 1024               # all contents of one file request
+FILE_LIMIT = 15.0                         # look, list, make: longer and the caller gives up
+FILE_LONG = 60.0                          # write, remove, digests
+FILE_PAUSE = 30.0                         # after that, file requests fail at once for this long
+FILE_SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
 PARTIAL_EVENTS = True     # every piece of a message is a sign of life; measured: 0.8 s instead of 66 s of silence
 LIMIT_STOP = 0.99          # from this share of a usage window no request goes to Claude
 LIMIT_DELAY = 20 * 60      # and after its reset the bot waits this long
@@ -1452,7 +1605,8 @@ PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_
                "PILOT_EVERY", "PILOT_NIGHT", "TAP_GUARD", "MENU_GRACE",
                "REFRESH_SETTLE", "REFRESH_GAP", "REFRESH_QUIET", "REFRESH_TICK", "COMMIT_DELAY",
                "HANG_FACTOR", "WATCH_TICK", "LOCK_WAIT", "AUDIT_EVERY",
-               "KEYS_SETTLE", "KEYS_CHATS", "KEYS_GAP", "KEYS_COUNT", "KB_TICK", "KB_FACTOR")
+               "KEYS_SETTLE", "KEYS_CHATS", "KEYS_GAP", "KEYS_COUNT", "KB_TICK", "KB_FACTOR",
+               "BOX_WAIT")
 
 MODES = {
     "auto": ("🤖 Auto", "Claude works on its own. Risky actions are checked."),
@@ -1716,14 +1870,11 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.31.0**
-Claude sees matching knowledge when
-a task starts.
-The history of tasks is noted.
-New pages: Knowledge and Audit,
-from a project page.
-Switch on first: Settings,
-Working habits, Knowledge."""
+WHATS_NEW = """**What's new in 0.33.0**
+Programs, also Claude, are started by a
+helper process of the bot, and it reads
+and writes the project files.
+You use the bot as before."""
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1859,7 +2010,6 @@ resend = []      # inbox entries to handle again
 route_ready = threading.Condition()
 route_queue = collections.deque()    # inbox entries of messages whose session is not chosen yet
 routing = False    # the router works on one of them
-route_procs = set()    # running model calls of the router
 route_failed = {}    # model (None: all) -> time.monotonic() until which it is not asked
 held_files = []    # (message, inbox entry) of files without a caption that wait for their text
 runs_lines = None    # lines in the run log, counted once
@@ -1875,6 +2025,589 @@ def log(*parts):
 
 def child_env():
     return {k: v for k, v in os.environ.items() if k not in PRIVATE_ENV}
+
+
+# ---------------------------------------------------------------- Programs
+# Claude and every short program are started by box.py, a child of the bot (direct: only box.py itself and the
+# knowledge service). One connection carries JSON messages, the pipes of a program are real ones that box.py
+# makes and hands over. What comes from box.py is not trusted.
+# start(), end(), wait(), signal(), box_ask(), box_used() and box_run(): never while holding lock.
+
+
+class BoxDown(OSError):
+    def __init__(self, text="The part of the bot that starts programs does not answer."):
+        super().__init__(text)
+
+
+class RunLost(BaseException):
+    """box.py was lost under a run. Not an Exception: it ends the worker of the chat, see worker_lost()."""
+
+
+box_guard = threading.Lock()    # the tables below only, never held during I/O; after lock, never before
+box_up = threading.Event()      # a box.py is there and what the one before left is gone
+box_link = box_child = box_thread = None
+box_seen = False                # box.py has answered once
+box_broken = False              # it repeatedly could not be started; file requests do not wait
+box_doubt = 0.0                 # until then (monotonic) file requests fail at once, one got no answer
+box_procs = {}                  # id -> BoxProcess that runs or starts
+box_asked = {}                  # id -> [answered, answer, descriptors, is a file request]
+box_left = []                   # [pid, start, key] of what a lost box.py ran
+box_ids = itertools.count(1)
+
+
+def box_begin():
+    """Start box.py, once."""
+    global box_thread
+    with box_guard:
+        if box_thread is None:
+            box_thread = threading.Thread(target=box_watch, daemon=True)
+            box_thread.start()
+
+
+def box_ask(op, wait=BOX_LIMIT, link=None, proc=None, *, body=None, file=False, **fields):
+    """One request: (answer, descriptors). BoxDown if box.py does not answer. body: a descriptor that goes
+    along. file: a file request; one without an answer does not end box.py and every program with it."""
+    global box_doubt
+    if lock._is_owned():
+        log("box asked under the lock:", op)
+    if file and (box_broken or time.monotonic() < box_doubt):
+        raise BoxDown()
+    if link is None:
+        box_begin()
+        end = time.monotonic() + BOX_WAIT
+        while not box_up.wait(0.05):
+            if file and box_broken or time.monotonic() >= end:
+                raise BoxDown()
+    ident = proc.id if proc else next(box_ids)
+    slot = [threading.Event(), None, [], file]
+    data = json.dumps({"op": op, "re": ident, **fields}).encode()
+    if len(data) > BOX_MESSAGE:
+        raise OSError(errno.E2BIG, os.strerror(errno.E2BIG))
+    with box_guard:
+        link = link or box_link
+        if link is None:
+            raise BoxDown()
+        box_asked[ident] = slot
+        if proc:
+            box_procs[ident] = proc    # not before: a loss while it waits for a new box is not its loss
+    answered = True
+    try:
+        try:
+            if body is None:
+                link.send(data)
+            else:
+                socket.send_fds(link, [data], [body])
+        except OSError as e:
+            if file and isinstance(e, ConnectionError):    # gone, the watcher has not noticed yet
+                with box_guard:
+                    if link is box_link:
+                        box_up.clear()
+            raise BoxDown() from e
+        answered = slot[0].wait(wait)
+        if not answered:
+            log("box.py does not answer")
+            if not file:
+                box_drop(link)
+    finally:
+        with box_guard:
+            box_asked.pop(ident, None)
+    if slot[1] is None:
+        if file and not answered:    # a slow disk, or box.py hangs: the question below finds out
+            box_doubt = time.monotonic() + FILE_PAUSE
+            threading.Thread(target=box_probe, daemon=True).start()
+        raise BoxDown()
+    return slot[1], slot[2]
+
+
+def box_probe():
+    """A request that no disk can delay: without an answer box.py is replaced."""
+    try:
+        box_ask("used", BOX_LIMIT, ids=[])
+    except OSError as e:
+        log("box.py not asked:", repr(e))
+
+
+def box_drop(link):
+    box_up.clear()    # nobody uses it while the watcher has not noticed yet
+    try:
+        link.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def box_used(procs):
+    """{id: CPU seconds of everything below it}"""
+    answer = box_ask("used", ids=[proc.id for proc in procs])[0]
+    used = answer.get("used")
+    found = {}
+    for proc in procs:
+        value = used.get(str(proc.id)) if isinstance(used, dict) else None
+        if type(value) in (int, float) and 0 <= value < float("inf"):
+            found[proc.id] = value
+    return found
+
+
+class BoxProcess:
+    """A program that box.py runs, used like a Popen. Making one does no I/O."""
+
+    def __init__(self, args, cwd=None, temp=False, extra=None, feed=False, err="out", key=None, put=None,
+                 body=None):
+        """put: a file name, the content of the descriptor body is written there in the temporary folder."""
+        self.args, self.key, self.body = args, key, body
+        self.id = next(box_ids)
+        self.fields = {"id": self.id, "args": args, "cwd": cwd and str(cwd), "temp": temp, "env": extra or {},
+                       "in": feed, "err": err, "key": key}
+        if put is not None:
+            self.fields["put"] = put
+        self.pid = self.born = self.returncode = self.stdin = self.stdout = self.stderr = None
+        self.lost = self.cancelled = False
+        self.over = threading.Event()
+        self.guard = threading.Lock()    # start() and end() exclude each other
+
+    def start(self):
+        """False: it was ended before, nothing was started. Errors as those of Popen."""
+        with self.guard:
+            if self.cancelled:
+                self.finish(-signal.SIGTERM)
+                return False
+            started = False
+            try:
+                answer, fds = box_ask("start", proc=self, body=self.body, **self.fields)
+                started = answer["op"] == "started"
+            finally:
+                if not started:
+                    with box_guard:
+                        box_procs.pop(self.id, None)
+            if not started:
+                if answer.get("errno") is None:
+                    raise ValueError(answer.get("text"))
+                raise OSError(answer["errno"], answer.get("text"), answer.get("file"))
+            files = [os.fdopen(fd, "wb" if n == 0 and self.fields["in"] else "rb") for n, fd in enumerate(fds)]
+            if self.fields["in"]:
+                self.stdin = files.pop(0)
+            self.stdout = files.pop(0)
+            self.stderr = files.pop(0) if files else None
+            return True
+
+    def finish(self, code, lost=False):
+        if self.returncode is None:
+            self.lost, self.returncode = lost, code
+        self.over.set()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if not self.over.wait(timeout):
+            raise subprocess.TimeoutExpired(self.args, timeout)
+        return self.returncode
+
+    def signal(self, sig):
+        """To its process group."""
+        link = box_link
+        try:
+            if link:
+                link.send(json.dumps({"op": "signal", "id": self.id, "sig": int(sig)}).encode())
+        except OSError:
+            pass
+
+    def end(self, grace=8, family=False):
+        """terminate() in box.py. Before start() it cancels the start."""
+        with self.guard:
+            if self.pid is None and not self.over.is_set():
+                self.cancelled = True
+                return
+        if self.lost:
+            return
+        try:
+            box_ask("end", grace + BOX_LIMIT, id=self.id, grace=grace, family=family)
+        except OSError as e:
+            log("not ended:", repr(e))
+
+
+def box_run(args, cwd=None, temp=False, extra=None, data=None, err="pipe", timeout=20, clean=False, put=None,
+            body=None):
+    """(exit code, stdout, stderr) as bytes. After timeout seconds the group is killed and TimeoutExpired
+    raised with what was read. clean: the group is killed at the end in any case, else leftovers live on."""
+    proc = BoxProcess(args, cwd, temp, extra, data is not None, err, put=put, body=body)
+    proc.start()
+    found = {proc.stdout: bytearray()}
+    if proc.stderr:
+        found[proc.stderr] = bytearray()
+
+    def feed():
+        try:
+            with proc.stdin:
+                proc.stdin.write(data)
+        except OSError:    # it does not read all of it
+            pass
+
+    late = False
+    try:
+        if proc.stdin:
+            threading.Thread(target=feed, daemon=True).start()
+        end = time.monotonic() + timeout
+        with selectors.DefaultSelector() as wait:
+            for pipe in found:
+                wait.register(pipe, selectors.EVENT_READ)
+            while wait.get_map() or not proc.over.is_set():
+                left = end - time.monotonic()
+                if left <= 0:
+                    if late:
+                        break
+                    late, end = True, time.monotonic() + 2    # for the rest of the output
+                    proc.signal(signal.SIGKILL)
+                elif not wait.get_map():
+                    proc.over.wait(left)
+                else:
+                    for ready, _ in wait.select(left):
+                        part = os.read(ready.fd, 65536)
+                        if part:
+                            found[ready.fileobj] += part
+                        else:
+                            wait.unregister(ready.fileobj)
+    finally:
+        if clean:
+            proc.signal(signal.SIGKILL)
+        for pipe in found:
+            pipe.close()
+    out, errors = (bytes(found[pipe]) if pipe else b"" for pipe in (proc.stdout, proc.stderr))
+    if late:
+        raise subprocess.TimeoutExpired(args, timeout, out, errors)
+    if proc.lost:
+        raise BoxDown()
+    return proc.returncode, out, errors
+
+
+def box_read(link):
+    """Take what box.py sends. Ends at the end of the connection or at the first wrong packet."""
+    while True:
+        try:    # not socket.recv_fds: it drops the flags, the descriptors would be inheritable
+            data, extra, flags, _ = link.recvmsg(BOX_MESSAGE + 1, socket.CMSG_SPACE(12), socket.MSG_CMSG_CLOEXEC)
+        except TimeoutError:
+            continue
+        except OSError:
+            return
+        fds = array.array("i")
+        for level, kind, raw in extra:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                fds.frombytes(raw[:len(raw) // fds.itemsize * fds.itemsize])
+        fds, used = list(fds), False
+        try:
+            if not data or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                return
+            message = json.loads(data)
+            if message["op"] == "exit":
+                if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds):
+                    return
+                code = int(message["code"])
+                with box_guard:
+                    proc = box_procs.pop(message["id"], None)
+                if proc:
+                    proc.finish(code)
+            else:
+                with box_guard:
+                    slot = box_asked.get(message.get("re"))
+                    if slot and slot[3]:    # of a file request: one sealed memory file at most
+                        if len(fds) > 1 or any(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & FILE_SEALS != FILE_SEALS
+                                               for fd in fds):
+                            return
+                        slot[1], slot[2], used = message, fds, True
+                        slot[0].set()
+                    elif slot:    # without one the answer came too late, its descriptors are closed below
+                        if not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds):
+                            return
+                        proc = box_procs.get(message["re"]) if message["op"] == "started" else None
+                        if proc:
+                            if len(fds) != 1 + proc.fields["in"] + (proc.fields["err"] == "pipe"):
+                                return
+                            proc.pid, proc.born = int(message["pid"]), int(message["start"])
+                        elif fds:
+                            return
+                        slot[1], slot[2], used = message, fds, True
+                        slot[0].set()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
+            return
+        finally:
+            if not used:
+                for fd in fds:
+                    os.close(fd)
+
+
+def box_open():
+    """Start box.py and wait for its call: the connection, after its hello."""
+    global box_child
+    if not BOX_FILE.is_file():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(BOX_FILE))
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        os.unlink(BOX_SOCKET)
+    except FileNotFoundError:
+        pass
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as door:    # open for this moment only
+        door.bind(BOX_SOCKET)
+        os.chmod(BOX_SOCKET, 0o600)
+        door.listen(4)
+        box_child = subprocess.Popen([sys.executable, "-I", str(BOX_FILE), BOX_SOCKET], env=child_env(),
+                                     stdin=subprocess.DEVNULL, start_new_session=True)
+        end = time.monotonic() + BOX_WAIT
+        while True:
+            door.settimeout(max(0.01, min(0.1, end - time.monotonic())))
+            try:
+                link = door.accept()[0]
+            except TimeoutError:
+                if box_child.poll() is not None:    # it will not call any more
+                    raise OSError("box.py ended before it called")
+                if time.monotonic() >= end:
+                    raise
+                continue
+            peer = link.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            if struct.unpack("3i", peer)[0] == box_child.pid:
+                break
+            link.close()
+            if time.monotonic() > end:
+                raise TimeoutError("box.py did not call")
+    try:
+        link.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * BOX_MESSAGE)
+        link.settimeout(10)
+        hello = json.loads(link.recv(4096))
+        if not isinstance(hello, dict) or hello.get("op") != "hello" or hello.get("version") != 2:
+            raise ValueError("box.py speaks another protocol")
+    except BaseException:
+        link.close()
+        raise
+    return link
+
+
+def box_watch():
+    """Runs box.py for as long as the bot runs. A lost one takes its programs with it."""
+    global box_link, box_seen, box_broken, box_doubt
+    failures = 0
+    while not closing:
+        began, link = time.monotonic(), None
+        try:
+            link = box_open()
+            reader = threading.Thread(target=box_read, args=(link,), daemon=True)
+            reader.start()
+            if box_left:    # nothing new starts before the old programs are gone
+                box_ask("sweep", link=link, left=box_left[:])
+                box_left.clear()
+            with box_guard:
+                box_link = link
+            box_seen = True
+            box_broken, box_doubt = False, 0.0
+            box_up.set()
+            report()
+            reader.join()
+        except Exception as e:    # never the end of the watching
+            box_broken = failures >= 2    # one failed restart is not "missing": requests still wait
+            log("box.py failed:", repr(e))
+        if closing:
+            if link:
+                link.close()
+            return
+        box_up.clear()
+        with box_guard:
+            box_link = None
+            gone, asked = list(box_procs.values()), list(box_asked.values())
+            box_procs.clear()
+            box_asked.clear()
+            box_left.extend([p.pid, p.born, p.key] for p in gone if p.pid or p.key)
+        for slot in asked:
+            slot[0].set()
+        for proc in gone:
+            proc.finish(-signal.SIGKILL, lost=True)
+        if link:
+            box_drop(link)
+            link.close()
+        if box_child:
+            box_child.kill()
+            box_child.wait()
+        if time.monotonic() - began >= BOX_SETTLED:
+            failures = 0
+        delay = BOX_DELAYS[min(failures, len(BOX_DELAYS) - 1)]
+        log(f"box.py lost, programs: {len(gone)}, next start in {delay:g} s")
+        failures += 1
+        time.sleep(delay)
+
+
+# Files that Claude can write are read and written by box.py (protocol 2), below a root and past no link.
+# Contents go as sealed memory files. A failure is an OSError, never "not there". Never while holding lock.
+
+
+def file_bad():
+    return OSError(errno.EBADMSG, "box.py sent a wrong answer")
+
+
+def file_ask(op, wait=None, body=None, **fields):
+    """One file request: (answer, descriptor or None). "failed" is an OSError, a loss BoxDown; look and list
+    are then asked once more."""
+    for again in (op in ("look", "list"), False):
+        try:
+            answer, fds = box_ask(op, FILE_LIMIT if wait is None else wait, body=body, file=True, **fields)
+            break
+        except BoxDown:
+            if not again:
+                raise
+    kept = False
+    try:
+        kind = answer.get("op")
+        if kind == "failed":
+            code, text = answer.get("errno"), answer.get("text")
+            if type(code) is int and 0 < code < 4096 and isinstance(text, str):
+                raise OSError(code, text)
+        if kind != "done":
+            raise file_bad()
+        kept = True
+        return answer, fds[0] if fds else None
+    finally:
+        for fd in fds if not kept else fds[1:]:
+            os.close(fd)
+
+
+def memory(data):
+    """A sealed memory file with these bytes; the caller closes it."""
+    fd = os.memfd_create("bot", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        rest = memoryview(data)
+        while rest:
+            rest = rest[os.write(fd, rest):]
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, FILE_SEALS)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def entries(answer, fd, wanted):
+    """[Entry] of a "look" answer; wanted: the (path, start, limit) asked for. Pure and strict: nothing in
+    the answer is trusted. fd stays open."""
+    found = answer.get("found")
+    if not isinstance(found, list) or len(found) != len(wanted):
+        raise file_bad()
+    checked, total = [], 0
+    for one, (_, _, limit) in zip(found, wanted):
+        if not isinstance(one, dict) or one.get("kind") not in ("", "file", "dir", "link", "other", "blocked"):
+            raise file_bad()
+        numbers = [one.get(name) for name in ("size", "mtime", "mode", "at", "length", "errno")]
+        if not all(type(n) is int and 0 <= n < 2 ** 63 for n in numbers) or numbers[4] > limit:
+            raise file_bad()
+        digest = one.get("digest")
+        if not isinstance(digest, str) or len(digest) > 80:
+            raise file_bad()
+        total += numbers[4]
+        checked.append((one["kind"], numbers))
+    if total > FILE_MAX or total != (0 if fd is None else os.fstat(fd).st_size):
+        raise file_bad()
+    out, offset = [], 0
+    for kind, (size, mtime, mode, at, length, error) in checked:
+        data = bytearray()
+        while len(data) < length:
+            piece = os.pread(fd, length - len(data), offset + len(data))
+            if not piece:
+                raise file_bad()
+            data += piece
+        offset += length
+        out.append(Entry(kind, size, mtime, mode, at, bytes(data), error))
+    return out
+
+
+def file_path(path, root=False):
+    """A path below a root, as box.py takes it; "" is the root itself and only allowed with root."""
+    parts = path.split("/") if path else []
+    if not (parts or root) or any(part in ("", ".", "..") or "\0" in part for part in parts):
+        raise ValueError("not a path below the root")
+    return path
+
+
+class BoxFiles:
+    """LocalFiles through box.py. This is the one place that says which roots are allowed."""
+
+    def root(self, root):
+        path = Path(root)
+        if not (path in (PROJECTS, TRANSCRIPTS) or path.parent == PROJECTS and path.name != "..") \
+                or "\0" in str(path):
+            raise ValueError("not an allowed root")
+        return str(path)
+
+    def looked(self, root, wanted, digest):
+        """[(Entry, digest)], cut into requests that box.py takes."""
+        root, out, most = self.root(root), [], 20 if digest else 100
+        wanted = [(x, 0, 0) if isinstance(x, str) else tuple(x) for x in wanted]
+        for path, start, limit in wanted:
+            file_path(path, True)
+            if type(start) is not int or type(limit) is not int or limit < 0:
+                raise ValueError("start and limit are whole numbers")
+        for n in range(0, len(wanted), most):
+            part = wanted[n:n + most]
+            answer, fd = file_ask("look", FILE_LONG if digest else None, root=root, paths=part, digest=digest)
+            try:
+                found = entries(answer, fd, part)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+            out += [(entry, one["digest"]) for entry, one in zip(found, answer["found"])]
+        return out
+
+    def look(self, root, wanted):
+        """As LocalFiles.look."""
+        return [entry for entry, _ in self.looked(root, wanted, False)]
+
+    def digests(self, root, paths):
+        return [digest for _, digest in self.looked(root, paths, True)]
+
+    def done(self, op, wait=None, body=None, **fields):
+        """A request whose answer has no contents."""
+        answer, fd = file_ask(op, wait, body, **fields)
+        if fd is not None:
+            os.close(fd)
+            raise file_bad()
+        return answer
+
+    def list(self, root, path="", make=False, deep=False, skip=(), limit=2000):
+        """[(name, kind, level)] of a folder, with deep also of its folders (level 1)."""
+        names = self.done("list", root=self.root(root), path=file_path(path, True), make=make, deep=deep,
+                          skip=sorted(skip), limit=limit).get("names")
+        if not isinstance(names, list) or len(names) > limit:
+            raise file_bad()
+        out = []
+        for row in names:
+            if not isinstance(row, list) or len(row) != 3:
+                raise file_bad()
+            name, kind, level = row
+            if not isinstance(name, str) or not 0 < len(name) <= 255 or "/" in name or "\0" in name \
+                    or name in (".", "..") or kind not in ("file", "dir", "link", "linked", "other") \
+                    or type(level) is not int or level not in ((0, 1) if deep else (0,)):
+                raise file_bad()
+            out.append((name, kind, level))
+        return out
+
+    def write(self, root, path, data, expect, mode=None, lock=None):
+        """As LocalFiles.write; data: bytes or an open file."""
+        fields = {"root": self.root(root), "path": file_path(path), "expect": expect, "mode": mode, "lock": lock}
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            body = memory(data)
+            try:
+                answer = self.done("write", FILE_LONG, body, **fields)
+            finally:
+                os.close(body)
+        else:
+            data.flush()
+            answer = self.done("write", FILE_LONG, data.fileno(), **fields)
+        if answer.get("state") not in ("ok", "changed", "locked"):
+            raise file_bad()
+        return answer["state"]
+
+    def make(self, root, path):
+        """One new folder, which must not exist."""
+        self.done("make", root=self.root(root), path=file_path(path))
+
+    def remove(self, root, path):
+        """A file, a link itself or a whole folder; missing is fine."""
+        self.done("remove", FILE_LONG, root=self.root(root), path=file_path(path))
+
+
+files = BoxFiles()    # the running bot; the --roadmap tool has left above, with LocalFiles
 
 
 # ---------------------------------------------------------------- Knowledge service
@@ -1940,7 +2673,7 @@ def kb_fields(key, sid, project, pilot):
 def kb_task(project, binding):
     """(areas, files) the bound task names; both empty if the list cannot be read."""
     try:
-        if binding and not roadmap_foreign(PROJECTS / project):
+        if binding and not shows_tracker(PROJECTS / project):
             task = roadmap_find(roadmap_load(PROJECTS / project), binding["id"])
             return task_labels(task)[1], task_words(task)[0]
     except (RoadmapError, OSError):
@@ -3247,9 +3980,31 @@ if "cleanup_since" not in state:
     save()    # at once, so that restarts do not extend it
 
 
-def projects():
-    PROJECTS.mkdir(parents=True, exist_ok=True)
-    return sorted(p.name for p in PROJECTS.iterdir() if p.is_dir() and not p.name.startswith("."))
+seen_projects = None    # the last list that could be read
+
+
+def projects(sure=False):
+    """The project folders. If they cannot be read: the known ones, which is no proof that another one is
+    gone; sure=True raises instead, for callers that delete what is not in the list."""
+    global seen_projects
+    try:
+        found = files.list(PROJECTS, make=True)
+        seen_projects = sorted(name for name, kind, _ in found
+                               if kind in ("dir", "linked") and not name.startswith("."))
+    except OSError as e:
+        if sure:
+            raise
+        log("cannot list the projects:", repr(e))
+        return known_projects()
+    return list(seen_projects)
+
+
+def known_projects():
+    """The projects as last seen, before that those of the chats. Reads no disk."""
+    if seen_projects is not None:
+        return list(seen_projects)
+    with lock:
+        return sorted({s["project"] for s in state["sessions"].values()})
 
 
 def key(name):
@@ -3318,11 +4073,9 @@ def brief(text, size):
     return " ".join(hide_secrets(str(text)).split())[:size]
 
 
-def purpose(path):
+def purpose(text):
     """The first real paragraph of a README, or "". Never fails."""
     try:
-        with open(path, "rb") as f:
-            text = f.read(65536).decode("utf-8", "replace")
         text = re.sub(r"<!--.*?(?:-->|\Z)|```.*?(?:```|\Z)", "\n\n", text, flags=re.S)
         for paragraph in re.split(r"\n\s*\n", text):
             lines_ = paragraph.strip().split("\n")
@@ -3341,17 +4094,18 @@ def purpose(path):
 
 
 def refresh_purpose(project):
-    path = PROJECTS / project / "README.md"
     try:
-        if path.is_symlink() or not path.is_file():
-            return
-        mtime = path.stat().st_mtime
-    except OSError:
+        entry = files.look(PROJECTS / project, [("README.md", 0, 65536)])[0]
+    except OSError as e:
+        log("README not read:", repr(e))
         return
+    if entry.kind != "file" or entry.errno:
+        return
+    mtime = entry.mtime / 1e9
     with lock:
         if context["projects"].get(project, {}).get("mtime") == mtime:
             return
-    found = purpose(path)
+    found = purpose(entry.data.decode("utf-8", "replace"))
     with lock:
         context["projects"][project] = {"purpose": found, "mtime": mtime}
         save_context()
@@ -3586,7 +4340,7 @@ def show_stats(days=7):
 
 def review_possible():
     """Is there a project that can take the ideas of a review?"""
-    return SUGGEST_ALSO in projects() and not roadmap_foreign(PROJECTS / SUGGEST_ALSO)
+    return SUGGEST_ALSO in projects() and not shows_tracker(PROJECTS / SUGGEST_ALSO)
 
 
 def review_due(now):
@@ -3852,20 +4606,18 @@ def overriding(name):
 # ---------------------------------------------------------------- Git
 
 def is_repo(project):
-    return (PROJECTS / project / ".git").exists()    # never let git search parent folders
+    """An OSError means that nothing is known."""
+    return files.look(PROJECTS / project, [".git"])[0].kind != ""    # never let git search parent folders
 
 
 def run_git(project, *args, timeout=20):
     """(exit code, output)"""
     try:
-        proc = subprocess.Popen(["git", "-C", str(PROJECTS / project), *args], stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-                                env={**child_env(), "GIT_TERMINAL_PROMPT": "0"})
         try:
-            out, code = proc.communicate(timeout=timeout)[0], proc.returncode
-        except subprocess.TimeoutExpired:
-            signal_group(proc, signal.SIGKILL)
-            out, code = proc.communicate()[0], 124
+            code, out, _ = box_run(["git", "-C", str(PROJECTS / project), *args],
+                                   extra={"GIT_TERMINAL_PROMPT": "0"}, err="out", timeout=timeout)
+        except subprocess.TimeoutExpired as e:
+            code, out = 124, e.output
     except OSError as e:
         return 127, hide_secrets(str(e))
     return code, hide_secrets(out.decode("utf-8", "replace"))
@@ -4031,10 +4783,20 @@ PILOT_DENY = TREE_DENY + tuple(f"Bash({x} *)" for x in ("git commit", "git push"
                                                         "claudebot-update"))
 
 
+def shows_tracker(project):
+    """roadmap_foreign for pages and loops: True only if a tracker was seen. False is no proof that there
+    is none: whatever acts on the task list reads it with roadmap_fetch(), which fails on such a folder."""
+    try:
+        return roadmap_foreign(project)
+    except OSError as e:
+        log("cannot look for a tracker:", repr(e))
+        return False
+
+
 def roadmap_settings(project, binding):
     """(allow, deny, hook rules) the roadmap adds to a run; all empty for a foreign tracker without a task."""
     path = PROJECTS / project if project else None
-    if not path or not binding and roadmap_foreign(path):
+    if not path or not binding and shows_tracker(path):
         return [], [], []
     deny_ = [f"Edit(//{str(f).lstrip('/')})" for f in (roadmap_path(path), STATE_DIR / "**")]
     allow = [f"Bash({roadmap_command()} *)"]
@@ -4146,14 +4908,22 @@ def touch(sid):
         return bool(s)
 
 
-def open_session():
+def open_session(names=None):
     """The current session, marked as in use, or a new one in the only project.
-    None if there is no project or the user has to choose one."""
+    None if there is no project or the user has to choose one. names: the projects, if already read."""
     with lock:
         sid = state["current"]
         if touch(sid):
             return sid
-        names = projects()
+    return current_or_new(projects() if names is None else names)
+
+
+def current_or_new(names):
+    """As open_session with the projects already read; no I/O, so also under the lock."""
+    with lock:
+        sid = state["current"]    # one may have been opened meanwhile
+        if touch(sid):
+            return sid
         return new_session(names[0]) if len(names) == 1 else None
 
 
@@ -4169,43 +4939,69 @@ def label(sid):
     return f"{s['project']} · {title(sid)}" if s else "deleted chat"
 
 
+def transcript_found(sid):
+    """(path below TRANSCRIPTS, Entry) of the transcript, or None. An OSError means that nothing is known."""
+    try:
+        folders = files.list(TRANSCRIPTS, limit=TRANSCRIPT_FOLDERS)
+    except FileNotFoundError:
+        return None
+    if len(folders) >= TRANSCRIPT_FOLDERS:    # a cut list proves nothing
+        raise OSError(errno.E2BIG, "too many transcript folders")
+    paths = [f"{name}/{sid}.jsonl" for name, kind, _ in folders if kind == "dir"]
+    for path, entry in zip(paths, files.look(TRANSCRIPTS, paths)):
+        if entry.kind == "file":
+            return path, entry
+    return None
+
+
 def transcript(sid):
-    return next(iter(TRANSCRIPTS.glob(f"*/{sid}.jsonl")), None)
+    found = transcript_found(sid)
+    return str(TRANSCRIPTS / found[0]) if found else None
+
+
+def transcript_time(sid):
+    """When the transcript was last written, None without one. An OSError means that nothing is known."""
+    found = transcript_found(sid)
+    return found[1].mtime / 1e9 if found else None
 
 
 def transcript_size(sid):
-    path = transcript(sid)
+    """0 without a transcript, None if that cannot be told."""
     try:
-        return path.stat().st_size if path else 0
-    except OSError:
-        return 0
+        found = transcript_found(sid)
+    except OSError as e:
+        log("cannot look at the transcript:", repr(e))
+        return None
+    return found[1].size if found else 0
 
 
 def history(sid, tail=None, start=0):
     """(role, text) pairs from the transcript Claude Code itself keeps.
     tail: read only so many bytes at its end; start: only what follows this position."""
-    path, out = transcript(sid), []
-    if not path:
+    found, out = transcript_found(sid), []
+    if not found:
         return out
-    with open(path, "rb") as f:
-        if start:
-            f.seek(start if f.seek(0, os.SEEK_END) >= start else 0)
-        elif tail and f.seek(0, os.SEEK_END) > tail:
-            f.seek(-tail, os.SEEK_END)
-            f.readline()    # most likely the rest of a line
-        else:
-            f.seek(0)
-        data = f.read()
+    begin = start or -(tail or FILE_MAX)
+    entry = files.look(TRANSCRIPTS, [(found[0], begin, FILE_MAX)])[0]
+    if entry.errno:
+        raise OSError(entry.errno, os.strerror(entry.errno))
+    data = entry.data
+    if not start and entry.at:
+        data = data.partition(b"\n")[2]    # most likely the rest of a line
     for line in data.decode("utf-8", "replace").splitlines():
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("type") not in ("user", "assistant") or e.get("isMeta") or e.get("isSidechain"):
+        if not isinstance(e, dict) or e.get("type") not in ("user", "assistant") or e.get("isMeta") \
+                or e.get("isSidechain") or not isinstance(e.get("message", {}), dict):
             continue
         content = e.get("message", {}).get("content", "")
         if isinstance(content, list):
-            content = "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
+            content = "\n".join(b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text"
+                                and isinstance(b.get("text"), str))
+        if not isinstance(content, str):
+            continue
         content = (visible(content) if e["type"] == "user" else strip_reply(content))
         content = content.replace(FOLD, "").replace(QUIET, "").replace(RAW, "").replace(CODE, "").strip()
         if content and not content.startswith(("<command-", "<local-command")):
@@ -4239,7 +5035,7 @@ def report():
     """Tell systemd (and so the updater) how much work is in progress."""
     global last_report
     with report_lock:
-        if not polled:
+        if not polled or not box_seen:    # no program can start: not healthy
             return
         status = f"polling busy={busy()}"
         if status != last_report:
@@ -4440,11 +5236,9 @@ def parse_usage(text):
 def fetch_usage():
     """Ask Claude Code for the limits; this costs none of them."""
     try:
-        with tempfile.TemporaryDirectory() as folder:
-            r = subprocess.run([CLAUDE, "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
-                               cwd=folder, env=child_env(), capture_output=True, text=True,
-                               errors="replace", timeout=60, stdin=subprocess.DEVNULL, start_new_session=True)
-        found = parse_usage(json.loads(r.stdout)["result"])
+        out = box_run([CLAUDE, "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
+                      temp=True, timeout=60)[1]
+        found = parse_usage(json.loads(out.decode("utf-8", "replace"))["result"])
         if not found:
             log("usage: nothing understood")
         record_usage(found)
@@ -4837,7 +5631,7 @@ def where_line(sid, project):
     if binding:
         lead = f"\U0001f5fa #{binding['id']} "
         try:
-            found = None if roadmap_foreign(PROJECTS / project) else roadmap_load(PROJECTS / project)
+            found = None if shows_tracker(PROJECTS / project) else roadmap_load(PROJECTS / project)
         except (RoadmapError, OSError):
             found = None
         task = next((t for t in found["tasks"] if t["id"] == binding["id"]), None) if found else None
@@ -5703,13 +6497,17 @@ def watch():
             return
         found = [(sid, p, running[sid]) for sid, p in list(progresses.items())
                  if running.get(sid) and p.began and sid not in stopped and sid not in hung]
-    table = None
+    now = time.monotonic()
+    asked = [proc for _, progress, proc in found if progress.wants_cpu(now)]    # also clears old samples
+    try:
+        used = box_used(asked) if asked else {}    # once for all
+    except OSError as e:
+        log("watcher failed:", repr(e))
+        used = {}
     for sid, progress, proc in found:
         try:
-            now = time.monotonic()
-            if progress.wants_cpu(now):
-                table = table if table is not None else processes()    # once for all
-                progress.note_cpu(now, sum(table[pid][2] for pid in below(table, proc.pid)))
+            if proc.id in used:
+                progress.note_cpu(now, used[proc.id])
             judge(sid, progress, now)
         except Exception as e:
             log("watcher failed:", repr(e))
@@ -6684,96 +7482,9 @@ def worker_lost(sid):
         log("send failed:", repr(e))
 
 
-def processes():
-    """{pid: (parent, start, CPU seconds, state)} of everything that runs, from one pass over /proc."""
-    out, tick = {}, os.sysconf("SC_CLK_TCK")
-    for name in os.listdir("/proc"):
-        if name.isdigit():
-            try:
-                with open(f"/proc/{name}/stat", "rb") as f:
-                    raw = f.read()
-                x = raw[raw.rindex(b")") + 2:].split()    # the name before may contain anything
-                # with the children that have ended: a build is many short processes
-                out[int(name)] = int(x[1]), int(x[19]), sum(map(int, x[11:15])) / tick, x[0].decode()
-            except (OSError, ValueError, IndexError):    # it has just ended
-                continue
-    return out
-
-
-def below(table, pid):
-    """The pids of all descendants of a process, without itself."""
-    children = {}
-    for child, entry in table.items():
-        children.setdefault(entry[0], []).append(child)
-    out, seen, todo = [], {pid}, collections.deque([pid])
-    while todo:
-        for child in children.get(todo.popleft(), []):
-            if child not in seen:
-                seen.add(child)
-                out.append(child)
-                todo.append(child)
-    return out
-
-
-def offspring(proc, table, tree):
-    """{pid: start} of what a run started: with tree its descendants, always all that carry its key."""
-    found = set(below(table, proc.pid)) if tree else set()
-    key = getattr(proc, "key", None)
-    if key:    # orphans and sessions of their own still have it in their environment
-        entry = f"BOT_KEY={key}".encode()
-        for pid in table:
-            try:
-                with open(f"/proc/{pid}/environ", "rb") as f:
-                    if entry in f.read().split(b"\0"):
-                        found.add(pid)
-            except OSError:
-                continue
-    return {pid: table[pid][1] for pid in found
-            if pid in table and pid not in (os.getpid(), proc.pid) and table[pid][3] not in ("Z", "X")}
-
-
-def end_family(proc, seen):
-    """End what is left of a stopped run; the start time tells a reused pid from the noted process."""
-    for sig, wait in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 0)):
-        table = processes()
-        seen.update(offspring(proc, table, False))    # by key only: the pid of the dead Claude may be reused
-
-        def left():
-            return [pid for pid, start in seen.items()
-                    if pid in table and table[pid][1] == start and table[pid][3] not in ("Z", "X")]
-        if not left():
-            return
-        for pid in left():
-            try:
-                os.kill(pid, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
-        end = time.monotonic() + wait
-        while time.monotonic() < end and left():
-            time.sleep(0.1)
-            table = processes()
-
-
-def signal_group(proc, sig):
-    try:
-        os.killpg(proc.pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
-
-
 def terminate(proc, grace=8, family=False):
     """End the whole process group, including children that outlive Claude; with family also its commands."""
-    # Before the signal: orphans lose their parent. A reaped pid may be someone else's, then only the key counts.
-    seen = offspring(proc, processes(), proc.returncode is None) if family else {}
-    signal_group(proc, signal.SIGTERM)
-    try:
-        proc.wait(grace)
-    except subprocess.TimeoutExpired:
-        pass
-    signal_group(proc, signal.SIGKILL)
-    proc.wait()
-    if family:
-        end_family(proc, seen)
+    proc.end(grace, family)
 
 
 def lines(proc, done):
@@ -6965,27 +7676,35 @@ def follow(sid, prompt, s, progress):
     progress.knew_by_tool = False    # set when a tool of this run has handed over what is known
     if know and sid not in stopped:    # not under the lock: it may take a moment
         kb_begin(run_key, sid, project, progress.pilot)
+    foreign = shows_tracker(PROJECTS / project)    # not under the lock: it reads the disk
+    proc = None
     try:
         with lock:
-            proc = None
             if sid not in stopped:
                 # Put back only with this run's total: else the next difference would cover two runs.
                 last_total = s.pop("cost_total", None)
                 if last_total is not None:
                     save()
-                env = child_env()
-                if not roadmap_foreign(PROJECTS / project):
-                    env.update(ROADMAP_DIR=str(PROJECTS / project), ROADMAP_APPROVALS=str(APPROVALS_FILE))
-                env.update(BOT_SOCKET=BOT_SOCKET, BOT_KEY=run_key)
+                extra = {}    # added to child_env(), which box.py was started with
+                if not foreign:
+                    extra.update(ROADMAP_DIR=str(PROJECTS / project), ROADMAP_APPROVALS=str(APPROVALS_FILE))
+                extra.update(BOT_SOCKET=BOT_SOCKET, BOT_KEY=run_key)
                 if know:    # ROADMAP_TERMS: "note" asks for missing search words
-                    env.update(KB_SOCKET=KB_RUN, KB_KEY=run_key, ROADMAP_TERMS="ask")
+                    extra.update(KB_SOCKET=KB_RUN, KB_KEY=run_key, ROADMAP_TERMS="ask")
                 tool_runs[run_key] = (sid, progress, term)
-                proc = subprocess.Popen(args, cwd=PROJECTS / s["project"], env=env,
-                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.STDOUT, start_new_session=True)
-                proc.key = run_key
+                proc = BoxProcess(args, PROJECTS / s["project"], extra=extra, feed=True, key=run_key)
                 running[sid] = proc
+        if proc and not proc.start():    # stopped before it started
+            tool_runs.pop(run_key, None)
+            if last_total is not None:
+                with lock:
+                    s["cost_total"] = last_total
+                    save()
+            proc = None
     except BaseException:
+        with lock:    # nobody must end a program that never was
+            if proc and running.get(sid) is proc:
+                running[sid] = None
         tool_runs.pop(run_key, None)
         kb_end(run_key)
         raise
@@ -7158,6 +7877,9 @@ def follow(sid, prompt, s, progress):
         limit_hit(until)
     whole = result is not None and not turn and not result.get("is_error")    # it had finished just before
     mute = cut is not None and not was_stopped and not waits and not whole
+    # A finished answer is still delivered; a stop, a limit and a restart of a hung run win.
+    if proc and proc.lost and not (was_stopped or waits or mute) and (not whole or tasks):
+        raise RunLost("box.py was lost")
     if proc:
         numbers = result or {}
         spent = numbers.get("usage") if isinstance(numbers.get("usage"), dict) else {}
@@ -7983,16 +8705,16 @@ def project_block(project):
     return "\n\n" + "\n".join(["<project-rules>", *text, "</project-rules>"])
 
 
-def other_projects(project):
+def other_projects(project, names):
     with lock:
-        return [n for n in projects() if n != project and n not in clones]
+        return [n for n in names if n != project and n not in clones]
 
 
-def offer_check(found, project):
+def offer_check(found, project, every):
     """[(project, prompt)] of an offer, or ValueError naming the field, never its value."""
     if not isinstance(found, list) or not 1 <= len(found) <= 5:
         raise ValueError("expected a list of 1 to 5 entries")
-    names, out, total = other_projects(project), [], 0
+    names, out, total = other_projects(project, every), [], 0
     for n, entry in enumerate(found, 1):
         if not isinstance(entry, dict) or set(entry) != {"project", "prompt"}:
             raise ValueError(f"entry {n} must have exactly the keys project and prompt")
@@ -8031,23 +8753,25 @@ def offer_refusal(s):
 
 
 def offer_list(sid):
+    every = projects()
     with lock:
         s = state["sessions"].get(sid)
         if not s or effective(s["project"], "handoff") != "on":
             return False, "offers for other projects are switched off"
-        names = other_projects(s["project"])
+        names = other_projects(s["project"], every)
     return True, "\n".join(names) or "no other project"
 
 
 def offer_projects(sid, found):
     """Keep an offer of a running task; it is shown when the task ends. (ok, text for Claude)."""
+    every = projects()
     with lock:
         s = state["sessions"].get(sid)
         why = offer_refusal(s)
         if why:
             return False, f"not offered: {why}"
         try:
-            items = offer_check(found, s["project"])
+            items = offer_check(found, s["project"], every)
         except ValueError as e:
             return False, f"not offered: {e}"
         offers = state["offers"]
@@ -8176,6 +8900,7 @@ def forget_read(offer, numbers=None):
 def start_offered(oid, n):
     """Start one item in a new session, which does not become the active one."""
     why = None    # said after the lock is free
+    names = projects()
     with lock:
         offer = state["offers"].get(oid)
         item = offer["items"][n] if offer and 0 <= n < len(offer["items"]) else None
@@ -8184,7 +8909,7 @@ def start_offered(oid, n):
             why = "This offer is gone."
         elif item["sid"]:
             why = "Already started."
-        elif project not in projects() or project in clones:
+        elif project not in names or project in clones:
             why = "This project is gone."
         else:
             sid = new_session(project, activate=False)
@@ -8975,6 +9700,43 @@ def report_saved(sid, name):
             saved_ids.setdefault(sid, []).append(msg["message_id"])
 
 
+def exclude_uploads(root):
+    """Keeps uploads out of Git. The file is saved also if this fails."""
+    try:
+        git, old = files.look(root, [".git", (".git/info/exclude", 0, IGNORE_LIMIT)])
+        if git.kind != "dir" or b"/uploads/" in old.data.splitlines():
+            return
+        if old.kind not in ("", "file") or old.errno or old.size > IGNORE_LIMIT:
+            return log("uploads not excluded: .git/info/exclude cannot be changed")
+        new = old.data.rstrip(b"\n") + b"\n/uploads/\n"
+        expect = hashlib.sha256(old.data).hexdigest() if old.kind else ""
+        if files.write(root, ".git/info/exclude", new, expect) != "ok":
+            log("uploads not excluded: .git/info/exclude changed meanwhile")
+    except OSError as e:
+        log("uploads not excluded:", repr(e))
+
+
+def memory_file():
+    """An empty file in memory, for a download that box.py takes over."""
+    return os.fdopen(os.memfd_create("download", os.MFD_CLOEXEC), "w+b")
+
+
+def save_upload(root, name, body):
+    """Writes body to the first free one of uploads/NAME, NAME-1, ...; returns that path. Never replaces."""
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for first in range(0, UPLOAD_NAMES, 20):
+        paths = [f"uploads/{stem}-{n}{suffix}" if n else f"uploads/{name}" for n in range(first, first + 20)]
+        for path, entry in zip(paths, files.look(root, paths)):
+            if entry.kind == "blocked":
+                raise OSError(errno.ENOTDIR, "uploads is a link or not a folder")
+            if not entry.kind and files.write(root, path, body, "") == "ok":
+                return path
+    raise OSError(errno.EEXIST, "no free name in uploads")
+
+
+UPLOAD_NAMES = 1000
+
+
 def receive_file(msg, sid):
     touch(sid)
     carry(sid, msg)
@@ -8985,25 +9747,12 @@ def receive_file(msg, sid):
     remote = api("getFile", file_id=f["file_id"])["file_path"]
     name = re.sub(r"[^\w.-]+", "_", f.get("file_name") or Path(remote).name).lstrip(".") or "file"
     root = PROJECTS / state["sessions"][sid]["project"]
-    folder = root / "uploads"
-    folder.mkdir(exist_ok=True)
-    target, n = folder / name, 1
-    while target.exists():
-        target, n = folder / f"{Path(name).stem}-{n}{Path(name).suffix}", n + 1
-    try:
-        with open(target, "wb") as out:
-            download(remote, out)
-    except BaseException:
-        target.unlink(missing_ok=True)
-        raise
-    exclude = root / ".git" / "info" / "exclude"
-    if (root / ".git").is_dir():
-        exclude.parent.mkdir(exist_ok=True)
-        old = exclude.read_text() if exclude.exists() else ""
-        if "/uploads/" not in old.splitlines():
-            exclude.write_text(old.rstrip("\n") + "\n/uploads/\n")
+    with memory_file() as body:    # nothing is in the project before all of it is here
+        download(remote, body)
+        saved = save_upload(root, name, body)
+    exclude_uploads(root)
     with lock:
-        uploads.setdefault(sid, []).append(f"uploads/{target.name}")
+        uploads.setdefault(sid, []).append(saved)
         save()
     caption = (msg.get("caption") or "").strip()
     if caption:
@@ -9013,7 +9762,7 @@ def receive_file(msg, sid):
         if msg.get("_move"):
             with lock:
                 held_moves[sid] = msg["_move"]
-        report_saved(sid, f"uploads/{target.name}")
+        report_saved(sid, saved)
 
 
 def finish_note(message_id, text, rows=None, sound=False):
@@ -9030,16 +9779,15 @@ def transcribe(msg):
     """The words of a voice message, "" if there are none."""
     f = msg["voice"]
     remote = api("getFile", file_id=f["file_id"])["file_path"]
-    with tempfile.NamedTemporaryFile(suffix=".oga") as tmp:
-        download(remote, tmp)
-        with voice_lock:
-            r = subprocess.run([str(VOICE / "venv/bin/python"), str(VOICE / "transcribe.py"), tmp.name],
-                               capture_output=True, text=True, encoding="utf-8", errors="replace",
-                               timeout=600, env=child_env(), stdin=subprocess.DEVNULL)
-    if r.returncode:
-        raise RuntimeError(f"transcribe.py: code {r.returncode}: {r.stderr.strip()[-800:]}")
+    with memory_file() as sound:
+        download(remote, sound)
+        with voice_lock:    # box.py puts it into the program's temporary folder
+            code, out, errors = box_run([str(VOICE / "venv/bin/python"), str(VOICE / "transcribe.py"), "voice.oga"],
+                                        temp=True, put="voice.oga", body=sound.fileno(), timeout=600)
+    if code:
+        raise RuntimeError(f"transcribe.py: code {code}: {errors.decode('utf-8', 'replace').strip()[-800:]}")
     # Spoken text is never a command, neither for the bot nor for Claude Code.
-    return r.stdout.strip().lstrip("/ \n")
+    return out.decode("utf-8", "replace").strip().lstrip("/ \n")
 
 
 def receive_voice(msg, sid, waiting=None):
@@ -9169,7 +9917,9 @@ def button_target(text):
 
 def key_counts():
     """(needs you, chats working now) as the keyboard shows them. Not under the lock: reads the roadmaps."""
-    return len(needs_items()[0]), sum(found[2] == "working" for found in chat_list())
+    must, _, unread = needs_read()
+    needs = max(len(must), state["kb_shown"][0]) if unread else len(must)    # unread: never fewer than shown
+    return needs, sum(found[2] == "working" for found in chat_list())
 
 
 def drop_old_keyboards():
@@ -9333,8 +10083,10 @@ def project_progress(names):
         path = PROJECTS / name
         entry = {"name": name, "foreign": False, "error": "", "version": None, "counts": {}}
         try:
-            entry["foreign"] = roadmap_foreign(path)
-            if not entry["foreign"] and not os.path.lexists(roadmap_path(path)):
+            try:
+                entry["foreign"] = roadmap_foreign(path)
+            except OSError as e:    # a folder that cannot be looked into is not listed
+                log("cannot look for a tracker:", repr(e))
                 continue
             _, data, loaded = load_tasks(name)
             if not data:
@@ -9644,7 +10396,7 @@ def show_group(project, group, note=""):
         rows.append([("⚡ Profiles", f"wp:{scope}")])
     for name, (title_, its_group, _, _) in SETTINGS.items():
         if its_group != group or project and name in COMMON_ONLY or not project and name in PROJECT_ONLY \
-                or name == "autopilot" and pilot_never(project):
+                or name == "autopilot" and pilot_hidden(project):
             continue
         text = f"{title_}: {value_label(name, effective(project, name))}"
         if name == "knowledge" and not KB_FILE.is_file():
@@ -9767,7 +10519,7 @@ def settings_action(name, arg):
         return show_project_settings(project)
     setting, _, value = rest.partition(":")
     if setting not in SETTINGS or project and setting in COMMON_ONLY or not project and setting in PROJECT_ONLY \
-            or setting == "autopilot" and pilot_never(project):
+            or setting == "autopilot" and pilot_hidden(project):
         return notice("This option is gone.")
     if name == "so":
         return show_options(project, setting)
@@ -10004,10 +10756,12 @@ def show_rule_set(project, ident):
 def add_rule_set(project, ident):
     with lock:
         missing = missing_rules(project, ident)
-        if len(project_config(project)["rules"]) + len(missing) > MAX_RULES:
-            return too_many_rules()
-        for action, pattern in missing:
-            add_rule(project, pattern, action)
+        full = len(project_config(project)["rules"]) + len(missing) > MAX_RULES
+        if not full:
+            for action, pattern in missing:
+                add_rule(project, pattern, action)
+    if full:    # Telegram outside the lock
+        return too_many_rules()
     show_rule_set(project, ident)
 
 
@@ -10375,8 +11129,8 @@ def last_exchange(sid):
     """The last message of the user and the last text of Claude, in their order."""
     try:
         items = history(sid, TAIL)
-        path = transcript(sid)
-        long_ = bool(path) and path.stat().st_size > TAIL
+        found = transcript_found(sid)
+        long_ = bool(found) and found[1].size > TAIL
     except (OSError, AttributeError) as e:
         log("cannot read the transcript:", repr(e))
         return "The last messages cannot be read."
@@ -10529,11 +11283,11 @@ def project_head(project, count, page=""):
 
 # ---------------------------------------------------------------- New sessions
 
-def named_projects(messages):
+def named_projects(messages, names):
     """The projects the texts and captions name, in the order of the names' length."""
     text = "\n".join(str(m.get("text") or m.get("caption") or "") for m in messages).casefold()
     found = []
-    for name in sorted(projects(), key=lambda n: (-len(n), n)):
+    for name in sorted(names, key=lambda n: (-len(n), n)):
         if len(name) < 3:
             continue
         # What a longer name matched is blanked, so that no name is found inside it.
@@ -10554,7 +11308,7 @@ def kept_page(pid, page=0, note=""):
     """(text, rows) of the question where kept messages go."""
     with lock:
         messages = list(state["waiting"].get(pid, []))
-    hits = named_projects(messages)
+    hits = named_projects(messages, projects())
     names = sorted(ordered_projects(), key=lambda n: n not in hits)
     rows, count = project_rows(names, page, f"npl:{pid}", lambda n: f"np:{key(n)}:{pid}", hits)
     if 2 <= len(hits) <= 5:
@@ -10669,9 +11423,10 @@ def deliver_kept(messages, sid):
 
 def send_waiting_named(pid):
     """One new session in each project the kept messages name; none becomes the active one."""
+    every = projects()
     with lock:
         messages = state["waiting"].get(pid)
-        names = named_projects(messages or [])
+        names = named_projects(messages or [], every)
         if 2 <= len(names) <= 5:
             del state["waiting"][pid]
             sids = [new_session(name, activate=False) for name in names]
@@ -10725,10 +11480,13 @@ def ask_delete(sid):
 
 
 def remove_transcript(sid):
-    path = transcript(sid)
-    if path:
-        path.unlink()
-        shutil.rmtree(path.with_suffix(""), ignore_errors=True)
+    found = transcript_found(sid)
+    if found:
+        files.remove(TRANSCRIPTS, found[0])
+        try:
+            files.remove(TRANSCRIPTS, found[0].removesuffix(".jsonl"))
+        except OSError as e:
+            log("folder of the transcript not removed:", repr(e))
 
 
 def forget(sid, keep=False):
@@ -10788,8 +11546,9 @@ def delete(sid):
     notice(text)
 
 
-def expired(sid):
-    """Unused for too long and nothing is waiting for it. Call with the lock held."""
+def expired(sid, written=None):
+    """Unused for too long and nothing is waiting for it. Call with the lock held. written: what
+    transcript_time() said, None without a transcript (or not looked yet: then only "no" is final)."""
     s, limit = state["sessions"].get(sid), time.time() - CLEANUP_AGE
     if not s or check_holds(sid) or (state["pilot"]["run"] or {}).get("sid") == sid:
         return False
@@ -10803,8 +11562,7 @@ def expired(sid):
             or any(j["sid"] == sid for j in state["jobs"]) \
             or any(h["sid"] == sid for h in state["handoffs"].values()):
         return False
-    path = transcript(sid)    # last, because it searches the disk
-    return not path or path.stat().st_mtime < limit
+    return not written or written < limit
 
 
 def cleanup_sessions():
@@ -10819,8 +11577,12 @@ def cleanup_sessions():
     for sid in found:
         try:
             entry = None
-            with lock:    # a message cannot arrive between the check and the removal
+            with lock:    # first without the disk, which is searched only for these
                 if not expired(sid):
+                    continue
+            written = transcript_time(sid)    # a failure leaves the chat
+            with lock:    # a message cannot arrive between this check and the removal
+                if not expired(sid, written):
                     continue
                 if state["current"] == sid:
                     state["current"] = None
@@ -10847,9 +11609,17 @@ def clone(url):
     if not name:
         return notice("Write it like this: /clone https://github.com/NAME/PROJECT", failed=True)
     with lock:
-        taken = project_exists(name)
-        if not taken:
-            clones.add(name)
+        taken = name in clones
+        clones.add(name)
+    if not taken:    # the disk is looked at outside the lock, with the name already reserved
+        free = False
+        try:
+            taken = project_exists(name)
+            free = not taken
+        finally:
+            if not free:
+                with lock:
+                    clones.discard(name)
     if taken:
         return notice(f"{name} already exists.", failed=True)
     report()
@@ -10857,19 +11627,18 @@ def clone(url):
 
     def job():
         try:
-            PROJECTS.mkdir(parents=True, exist_ok=True)
-            proc = subprocess.Popen(["git", "clone", "--", url, str(PROJECTS / name)],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, start_new_session=True,
-                                    env={**child_env(), "GIT_TERMINAL_PROMPT": "0"})
+            files.list(PROJECTS, make=True, limit=1)
             try:
-                error = proc.communicate(timeout=CLONE_TIMEOUT)[1].decode("utf-8", "replace")
+                code, _, raw = box_run(["git", "clone", "--", url, str(PROJECTS / name)],
+                                       extra={"GIT_TERMINAL_PROMPT": "0"}, timeout=CLONE_TIMEOUT)
+                error = raw.decode("utf-8", "replace")
             except subprocess.TimeoutExpired:
-                signal_group(proc, signal.SIGKILL)
-                proc.communicate()
-                shutil.rmtree(PROJECTS / name, ignore_errors=True)
-                error = "It took too long."
-            if proc.returncode:
+                try:
+                    files.remove(PROJECTS, name)    # what was half cloned
+                except OSError as e:
+                    log("cannot remove the clone:", repr(e))
+                code, error = -signal.SIGKILL, "It took too long."
+            if code:
                 output = hide_secrets(error).strip()[-800:].replace("```", "'''")
                 finish_notice(waiting, f"⚠️ Cloning failed.\n```\n{output}\n```", sound=True)
             else:
@@ -10890,7 +11659,7 @@ def commit_line():
     if not COMMIT_CHECK:
         return ""
     try:
-        code = subprocess.run([COMMIT_CHECK], capture_output=True, timeout=10, env=child_env()).returncode
+        code = box_run([COMMIT_CHECK], timeout=10)[0]
     except (OSError, subprocess.SubprocessError) as e:
         log("commit check failed:", repr(e))
         return ""
@@ -10907,8 +11676,7 @@ def show_modes():
 # ---------------------------------------------------------------- New projects
 
 def project_exists(name):
-    path = PROJECTS / name
-    return path.is_symlink() or path.exists() or name in clones
+    return files.look(PROJECTS, [name])[0].kind != ""
 
 
 def valid_name(text):
@@ -10944,10 +11712,20 @@ def create_project(text, git):
     if not name:
         return "Use letters, digits, space, . _ - only. Start with a letter or digit. At most 64 characters."
     with lock:
-        PROJECTS.mkdir(parents=True, exist_ok=True)
+        if name in clones:
+            return f"{name} already exists."
+        clones.add(name)    # reserved, so that the disk is not touched under the lock
+    try:
+        files.list(PROJECTS, make=True, limit=1)
         if project_exists(name):
             return f"{name} already exists."
-        (PROJECTS / name).mkdir()
+        try:
+            files.make(PROJECTS, name)
+        except FileExistsError:
+            return f"{name} already exists."
+    finally:
+        with lock:
+            clones.discard(name)
     forget_project(name)
     note = "✅ Created."
     if git:
@@ -11046,21 +11824,22 @@ def git_info(project):
     return info
 
 
+def content_digests(project, paths):
+    """{path: what the changed file holds now}. An OSError means that nothing is known."""
+    out, asked = {}, {}
+    for path in paths:
+        try:
+            asked[path] = file_path(path.rstrip("/"))
+        except ValueError:
+            out[path] = "unreadable"
+    if asked:
+        out.update(zip(asked, files.digests(PROJECTS / project, list(asked.values()))))
+    return out
+
+
 def content_digest(project, path):
     """What a changed file holds now."""
-    found = PROJECTS / project / path
-    try:
-        if found.is_symlink():
-            return hashlib.sha1(os.readlink(found).encode("utf-8", "replace")).hexdigest()
-        if not found.is_file():
-            return "gone" if not found.exists() else "other"
-        digest = hashlib.sha1()
-        with open(found, "rb") as f:
-            for part in iter(lambda: f.read(65536), b""):
-                digest.update(part)
-        return digest.hexdigest()
-    except (OSError, ValueError):
-        return "unreadable"
+    return content_digests(project, [path])[path]
 
 
 def git_base(project):
@@ -11073,7 +11852,7 @@ def git_base(project):
     code, head = run_git(project, "rev-parse", "-q", "--verify", "HEAD")
     dirty = None
     if len(info["paths"]) <= 200:
-        dirty = {p: content_digest(project, p) for p in info["paths"]}
+        dirty = content_digests(project, info["paths"])
     return {"head": None if code else head.strip(), "dirty": dirty}
 
 
@@ -11086,8 +11865,9 @@ def git_done(project, base, ignored):
     if not info:
         return False, "Git status failed", []
     dirty = (base or {}).get("dirty") or {}
-    open_ = [p for p in info["paths"] if p not in ignored and p not in (".claude/ROADMAP.json", ".claude/ROADMAP.lock")
-             and not (p in dirty and dirty[p] == content_digest(project, p))]
+    found = [p for p in info["paths"] if p not in ignored and p not in (".claude/ROADMAP.json", ".claude/ROADMAP.lock")]
+    now = content_digests(project, [p for p in found if p in dirty])
+    open_ = [p for p in found if not (p in dirty and dirty[p] == now[p])]
     if open_:
         return False, "not committed: " + ", ".join(shorten(p, 60) for p in open_[:6]) \
             + (f" and {len(open_) - 6} more" if len(open_) > 6 else ""), open_
@@ -11347,18 +12127,27 @@ IGNORES = {    # id: (label, lines); "private" stays first, it starts with ".*"
 }
 
 
-def ignore_bytes(project):
-    """The .gitignore (b"" if there is none), or None if it must not be touched."""
-    path = PROJECTS / project / ".gitignore"
+class IgnoreUnread(OSError):
+    """.gitignore could not be looked at or written: nothing is known about it."""
+
+
+def ignore_look(project):
+    """The Entry of .gitignore (kind "" if there is none), or None if it must not be touched.
+    IgnoreUnread if nothing is known."""
     try:
-        if not stat.S_ISREG(os.lstat(path).st_mode):    # a symlink would lead elsewhere
-            return None
-        return path.read_bytes()
-    except FileNotFoundError:
-        return b""
+        entry = files.look(PROJECTS / project, [(".gitignore", 0, IGNORE_LIMIT)])[0]
     except OSError as e:
         log("cannot read .gitignore:", repr(e))
-        return None
+        raise IgnoreUnread() from e
+    if entry.kind and (entry.kind != "file" or entry.errno or entry.size > IGNORE_LIMIT):
+        return None    # a symlink would lead elsewhere
+    return entry
+
+
+def ignore_bytes(project):
+    """The .gitignore (b"" if there is none), or None if it must not be touched."""
+    entry = ignore_look(project)
+    return None if entry is None else entry.data
 
 
 def ignore_text(project):
@@ -11519,55 +12308,47 @@ def digest_of(data):
 def rewrite_ignore(project, expected, change):
     """Replace .gitignore atomically if it is still what the preview was made from.
     "ok", "changed" or "refused"."""
-    path = PROJECTS / project / ".gitignore"
-    data = ignore_bytes(project)
-    if data is None:
+    entry = ignore_look(project)
+    if entry is None:
         return "refused"
-    if digest_of(data) != expected:
+    if digest_of(entry.data) != expected:
         return "changed"
-    temporary = None
+    if not entry.kind:
+        return "refused"
     try:
-        new = change(data.decode("utf-8")).encode("utf-8")
-        mode = stat.S_IMODE(os.lstat(path).st_mode)
-        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".gitignore.", suffix=".tmp")
-        with os.fdopen(fd, "wb") as f:
-            os.fchmod(f.fileno(), mode)
-            f.write(new)
-            f.flush()
-            os.fsync(f.fileno())
-        if ignore_bytes(project) != data:
-            return "changed"
-        os.replace(temporary, path)
-        temporary = None
+        new = change(entry.data.decode("utf-8")).encode("utf-8")
+        done = files.write(PROJECTS / project, ".gitignore", new, hashlib.sha256(entry.data).hexdigest())
+    except BoxDown as e:
+        raise IgnoreUnread() from e
     except (OSError, UnicodeDecodeError) as e:
         log("cannot rewrite .gitignore:", repr(e))
         return "refused"
-    finally:
-        if temporary:
-            os.unlink(temporary)
-    return "ok"
+    return "ok" if done == "ok" else "changed"
 
 
 def append_lines(project, lines):
     """Append to .gitignore without ever changing what is there; False if refused."""
-    text = ignore_text(project)
-    if text is None:
-        return False
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-    try:
-        fd = os.open(PROJECTS / project / ".gitignore", flags, 0o666)
-        with os.fdopen(fd, "ab") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
-                return False
-            start = "\n" if text and not text.endswith("\n") else ""
-            f.write((start + "".join(line + "\n" for line in lines)).encode())
-    except OSError as e:
-        log("cannot write .gitignore:", repr(e))
-        return False
-    return True
+    for _ in range(3):    # again if it was written meanwhile
+        entry = ignore_look(project)
+        if entry is None:
+            return False
+        start = b"\n" if entry.data and not entry.data.endswith(b"\n") else b""
+        new = entry.data + start + "".join(line + "\n" for line in lines).encode()
+        try:
+            expect = hashlib.sha256(entry.data).hexdigest() if entry.kind else ""
+            if files.write(PROJECTS / project, ".gitignore", new, expect) == "ok":
+                return True
+        except BoxDown as e:
+            raise IgnoreUnread() from e
+        except OSError as e:
+            log("cannot write .gitignore:", repr(e))
+            return False
+    return False
 
 
+IGNORE_LIMIT = 1024 * 1024
 REFUSED = ".gitignore is not a normal file, the bot does not touch it."
+UNREAD = "The project files cannot be read right now. Try again in a minute."
 NOT_TEXT = ".gitignore is not a normal UTF-8 file, the bot does not change it."
 SHOWN_RULES = 25
 
@@ -11601,7 +12382,8 @@ def show_ignore(project, note=""):
     out = [f"{note}\n"] if note else []
     out += [f"📄 **.gitignore** · {project}"]
     more = [f"Files listed here are never committed by Git. File: {project}/.gitignore"]
-    exists = (PROJECTS / project / ".gitignore").exists()
+    entry = ignore_look(project)
+    exists = bool(entry and entry.kind)
     if not exists:
         out.append("The file does not exist yet.")
     else:
@@ -11761,23 +12543,12 @@ TYPES = {    # type: patterns of file names that show it
 
 def scan(project):
     """File names of the top two levels, bounded; symlinks are not followed."""
-    names, folders = [], [(PROJECTS / project, True)]
-    seen = 0
-    for folder, top in folders:    # grows while it is read: the top level first
-        try:
-            with os.scandir(folder) as entries:
-                for entry in entries:
-                    seen += 1
-                    if seen > SCAN_LIMIT:
-                        return names
-                    if entry.is_dir(follow_symlinks=False):
-                        if top and not entry.name.startswith(".") and entry.name not in SKIPPED_FOLDERS:
-                            folders.append((entry.path, False))
-                    elif entry.is_file(follow_symlinks=False):
-                        names.append(entry.name)
-        except OSError as e:
-            log("scan failed:", repr(e))
-    return names
+    try:
+        found = files.list(PROJECTS / project, deep=True, skip=SKIPPED_FOLDERS, limit=SCAN_LIMIT)
+    except OSError as e:
+        log("scan failed:", repr(e))
+        return []
+    return [name for name, kind, _ in found if kind == "file"]
 
 
 def detect_types(project):
@@ -11816,7 +12587,8 @@ def tip_ignore(project):
     if text is None:
         return None
     types = detect_types(project)
-    if not (PROJECTS / project / ".gitignore").exists():
+    entry = ignore_look(project)
+    if entry and not entry.kind:
         return "ignore", "There is no .gitignore.", "📄 .gitignore"
     if missing_lines(text, types):
         labels = ", ".join(IGNORES[t][0] for t in types)
@@ -11841,7 +12613,7 @@ def tip_secrets(project):
 
 
 def tip_readme(project):
-    if not any(p.name.lower().startswith("readme") for p in (PROJECTS / project).iterdir()):
+    if not any(name.lower().startswith("readme") for name, _, _ in files.list(PROJECTS / project, limit=5000)):
         return "readme", "There is no README.", "📝 Create README"
 
 
@@ -11886,11 +12658,7 @@ def apply_tip(project, ident):
     if ident == "ignore":
         return show_ignore(project)
     if ident == "readme":
-        try:
-            with open(PROJECTS / project / "README.md", "x", encoding="utf-8") as f:    # never overwrites
-                f.write(f"# {project}\n")
-        except FileExistsError:
-            pass
+        files.write(PROJECTS / project, "README.md", f"# {project}\n".encode(), "")    # never overwrites
     elif ident.startswith("secrets-"):
         tracked, loose = secret_files(project)
         old = (ignore_text(project) or "").split("\n")
@@ -11914,6 +12682,13 @@ def project_action(name, arg):
     project = find_project(project_key)
     if not project:
         return notice("This project is gone.")
+    try:
+        project_button(name, project, rest)
+    except IgnoreUnread:
+        show(UNREAD, [back(f"gg:{key(project)}")], page=f"gi:{key(project)}")
+
+
+def project_button(name, project, rest):
     if name == "gg":
         return show_git(project)
     if name == "ga":
@@ -11958,7 +12733,7 @@ def project_action(name, arg):
     if not is_repo(project):
         return show_git(project)
     if name == "gr":
-        ask_input("remote", cancel=f"gg:{project_key}", scope=project_key)
+        ask_input("remote", cancel=f"gg:{key(project)}", scope=key(project))
     elif name == "gc":
         ask_commit(project)
     elif name == "gl":
@@ -12144,7 +12919,7 @@ def done_of(tasks):
 def load_tasks(project):
     """(foreign, data, loaded) with the task list read once. Never under the lock."""
     path = PROJECTS / project
-    if roadmap_foreign(path):
+    if shows_tracker(path):
         return True, foreign_load(path), None
     loaded = stage_data(project)
     return False, loaded[0] if loaded else roadmap_load(path), loaded
@@ -12612,7 +13387,7 @@ def input_task(pending, text):
         return True
     heading, _, body = text.partition("\n")
     try:
-        if roadmap_foreign(PROJECTS / project):
+        if shows_tracker(PROJECTS / project):
             notice(OWN_TRACKER, failed=True)
             return True
         task = roadmap_add(PROJECTS / project, heading, body, pending.get("version"))
@@ -12629,7 +13404,7 @@ def input_version(pending, text):
         notice("This project is gone.", failed=True)
         return True
     try:
-        if roadmap_foreign(PROJECTS / project):
+        if shows_tracker(PROJECTS / project):
             notice(OWN_TRACKER, failed=True)
             return True
         name = roadmap_add_version(PROJECTS / project, text)
@@ -12653,7 +13428,8 @@ def roadmap_check(project, ref):
     name = version_named([v["name"] for v in data["versions"]], ref)
     if not name:
         return roadmap_show(project, note="This version is gone.")
-    code, out = foreign_release_check(PROJECTS / project, name, child_env())
+    code, out = foreign_release_check(PROJECTS / project, name,
+                                      lambda args, cwd: box_run(args, cwd=cwd, err="out", timeout=10)[:2])
     text = roadmap_tile(project, fact("Version", bare(name)), "It passed." if not code else "It failed.",
                         "This is the tracker's own output. It does not mean ready.", title_="🔍 Release check")
     report_ = None
@@ -12760,7 +13536,7 @@ def escape_tags(text):
 
 def task_notes(project, binding):
     """The newest progress notes for <roadmap-task>; none for a checker, which judges on its own."""
-    if not binding or binding["phase"] not in ("plan", "work") or roadmap_foreign(PROJECTS / project):
+    if not binding or binding["phase"] not in ("plan", "work") or shows_tracker(PROJECTS / project):
         return ""
     try:
         task = roadmap_find(roadmap_load(PROJECTS / project), binding["id"])
@@ -12824,7 +13600,7 @@ def roadmap_blocks(project, binding):
     """The <roadmap-rules> and <roadmap-task> blocks for a message, without the notes of the task;
     empty for a foreign tracker."""
     path = PROJECTS / project
-    if roadmap_foreign(path):
+    if shows_tracker(path):
         return ""
     command = roadmap_command()
     own = "" if binding and binding["phase"] == "check" else SELF_RULE
@@ -12893,7 +13669,12 @@ def started_lines(project, task, planning=False):
     steps, step = plan.get("steps") or [], plan_step(task)
     number = step[0] + 1 if step else 1
     out.append(f"Now: work, step {number} of {len(steps)}" if number <= len(steps) else "Now: work")
-    return out + ["Next: the bot checks, you tap commit" if commit_step(project) else "Next: the bot checks it"]
+    try:
+        commits = commit_step(project)
+    except OSError as e:    # the chat has its task already, Claude must still start
+        log("cannot look for Git:", repr(e))
+        commits = False
+    return out + ["Next: the bot checks, you tap commit" if commits else "Next: the bot checks it"]
 
 
 def roadmap_survey(project, task_id, change=""):
@@ -12961,7 +13742,7 @@ def roadmap_end_planning(project, task_id):
     if here() in [f"use:{sid}" for sid in found]:
         show_session(here().partition(":")[2])
         return notice(note)
-    if roadmap_foreign(PROJECTS / project):
+    if shows_tracker(PROJECTS / project):
         return notice(note)
     roadmap_page(project, task_id, note)
 
@@ -12972,7 +13753,7 @@ def input_change(pending, text):
         notice("This project is gone.", failed=True)
         return True
     try:
-        if roadmap_foreign(PROJECTS / project):
+        if shows_tracker(PROJECTS / project):
             notice(OWN_TRACKER, failed=True)
         else:
             roadmap_survey(project, pending["task"], text)
@@ -13012,10 +13793,9 @@ def roadmaps(names):
     for name in names:
         path = PROJECTS / name
         try:
-            if not roadmap_foreign(path) and os.path.lexists(roadmap_path(path)):
-                data = roadmap_load(path)
-                if data:
-                    yield name, data
+            data = roadmap_load(path)    # None without a list, an error with an own tracker
+            if data:
+                yield name, data
         except (RoadmapError, OSError):
             continue
 
@@ -13064,9 +13844,10 @@ def send_plan(project, data, task, sid, more):
 
 def waiting_cards(sid, kinds):
     """What could be sent as a card, in the order of its turn: functions that take the last line."""
+    every = [] if sid else projects()
     with lock:
         s = state["sessions"].get(sid)
-        names = [s["project"]] if s else [] if sid else list(projects())
+        names = [s["project"]] if s else every
         offers = [k for k, o in state["offers"].items() if o["shown"] and not o.get("sent") and not o["message_id"]
                   and sid in (None, o["sid"]) and any(not i["sid"] for i in o["items"])]
         ideas = [k for k, v in state["suggestions"].items()
@@ -13147,7 +13928,7 @@ def roadmap_action(name, arg):
     try:
         if name == "rmq":    # only the bot's own lock, so also with a tracker that appeared later
             roadmap_end_planning(project, first)
-        elif name in ROADMAP_WRITES and roadmap_foreign(path):
+        elif name in ROADMAP_WRITES and shows_tracker(path):
             roadmap_show(project, note=f"⚠️ {OWN_TRACKER}")
         elif name in ("rmv", "rmm", "rmp", "rme", "rmy", "rmu", "rms") and not any(
                 str(t["id"]) == first for t in (roadmap_load(path) or {"tasks": []})["tasks"]):
@@ -13400,7 +14181,7 @@ def mirror_digest(found):
 
 def audit_scan():
     """Compare every task list with what was seen before, note the events and mirror the tasks."""
-    names = projects()
+    names = projects(sure=True)    # a list that is only remembered must not drop what was seen
     approvals = None
     with lock:
         gone = [name for name in state["audit_seen"] if name not in names]
@@ -13411,17 +14192,19 @@ def audit_scan():
     for project in names:
         try:
             since = audit_since(project)
-            if not since or roadmap_foreign(PROJECTS / project):
+            if not since or shows_tracker(PROJECTS / project):
                 continue
             try:
-                stat = roadmap_path(PROJECTS / project).stat()
+                entry = files.look(PROJECTS / project, [ROADMAP_FILE])[0]
             except OSError:
+                continue
+            if entry.kind != "file":
                 continue
             try:
                 approved_at = APPROVALS_FILE.stat().st_mtime_ns
             except OSError:
                 approved_at = 0
-            file_mark = [stat.st_mtime_ns, stat.st_size, approved_at]    # before reading
+            file_mark = [entry.mtime, entry.size, approved_at]    # before reading
             with lock:
                 seen = state["audit_seen"].get(project)
             seen = seen if isinstance(seen, dict) else {}
@@ -13670,7 +14453,7 @@ def task_knowledge(project, binding, listed=None):
     """What the knowledge base has on the task of a run: "" = nothing fits, None = no answer, ask again."""
     if not kb_on(project):
         return None
-    if roadmap_foreign(PROJECTS / project):
+    if shows_tracker(PROJECTS / project):
         return ""
     try:
         task = roadmap_find(roadmap_load(PROJECTS / project), binding["id"])
@@ -13685,8 +14468,9 @@ def task_knowledge(project, binding, listed=None):
         if answer.get("ok") is not True:
             return None if answer.get("retry") else ""
         return knowledge_text(answer, binding["phase"], task["id"] if check else None, listed)
-    except (RoadmapError, OSError):
-        return ""
+    except (RoadmapError, OSError) as e:
+        unread = isinstance(e, OSError) or isinstance(e.__context__, OSError)
+        return None if unread else ""
     except Exception as e:    # the message must go out, whatever the service answers
         log("knowledge base:", repr(e))
         return ""
@@ -14190,15 +14974,16 @@ def sweep_one(sid, tasks):
         set_buttons(entry["message_id"], entry["rows"])    # a "Yes" must not count any more
     if not ready:
         return
+    written = None
     if status is None:
-        path = transcript(sid)
-        if path and time.time() - path.stat().st_mtime < IDLE_AGE:
+        written = transcript_time(sid)
+        if written and time.time() - written < IDLE_AGE:
             return
     with lock:    # a message either came first, then the chat is busy, or opens it again
         s = state["sessions"].get(sid)
         if not s or s.get("closed") or session_state(sid, tasks) != "finished":
             return
-        if status is None and expired(sid):
+        if status is None and expired(sid, written):
             return    # unused for so long that the cleanup deletes it now
         if not close_session(sid):
             return
@@ -14391,12 +15176,12 @@ def stage_data(project):
     """What stage_in() needs of a project, read once for all its tasks: (roadmap, commit step, installed),
     or None. Reads the disk and Git, never under the lock."""
     try:
-        if roadmap_foreign(PROJECTS / project):
+        if shows_tracker(PROJECTS / project):
             return None
         data = roadmap_load(PROJECTS / project)
+        return (data, commit_step(project), installed(project)) if data else None
     except (RoadmapError, OSError):
         return None
-    return (data, commit_step(project), installed(project)) if data else None
 
 
 def stage_in(project, loaded, task_id, sid=None):
@@ -14445,7 +15230,11 @@ def renew_stage(sid, progress):
         s = state["sessions"].get(sid)
         binding = task_binding(sid)
     loaded = stage_data(s["project"]) if s and binding else None
-    progress.stage = stage_in(s["project"], loaded, binding["id"], sid) if loaded else None
+    try:
+        progress.stage = stage_in(s["project"], loaded, binding["id"], sid) if loaded else None
+    except OSError as e:    # a line of a message, never worth a run
+        log("stage not read:", repr(e))
+        progress.stage = None
     progress.line = progress_line(loaded[0], binding["id"]) if loaded else ""
 
 
@@ -14481,9 +15270,13 @@ def card_stage(c):
     if c.get("loose"):
         return ""
     status = "done" if c["phase"] == "done" else "in_progress"
-    found = stage(status, "work", c, git=commit_step(c["project"]), device=installed(c["project"]),
-                  busy=c["phase"] in ("reported", "verify", "back"), asking=False,
-                  until=commit_until(c["project"]) if c.get("granted") else None)
+    try:
+        found = stage(status, "work", c, git=commit_step(c["project"]), device=installed(c["project"]),
+                      busy=c["phase"] in ("reported", "verify", "back"), asking=False,
+                      until=commit_until(c["project"]) if c.get("granted") else None)
+    except OSError as e:    # the card goes out without this line
+        log("stage not read:", repr(e))
+        return ""
     if not found or found[2] == "done":
         return ""
     return "\n".join(filter(None, [stage_line(found), usual_line(found)]))
@@ -14593,7 +15386,7 @@ def never_commit(project):
 
 def file_tree(project, files):
     """What the files hold now. Reads the disk: not under the lock."""
-    return {path: content_digest(project, path) for path in files}
+    return content_digests(project, files)
 
 
 def stale_files(project, c):
@@ -14601,7 +15394,8 @@ def stale_files(project, c):
     tree = c.get("tree")
     if tree is None:
         return None
-    return [path for path, digest in tree.items() if content_digest(project, path) != digest]
+    now = content_digests(project, tree)
+    return [path for path, digest in tree.items() if now[path] != digest]
 
 
 def drop_grant(c):
@@ -14994,7 +15788,10 @@ def changed_since(project, base):
             return True
         paths.update(out.splitlines())
     paths -= {".claude/ROADMAP.json", ".claude/ROADMAP.lock"}
-    return any(p not in old or old[p] != content_digest(project, p) for p in paths)
+    if any(p not in old for p in paths):
+        return True
+    now = content_digests(project, paths)
+    return any(old[p] != now[p] for p in paths)
 
 
 def tool_start(sid, run_key, message):
@@ -15025,7 +15822,7 @@ def tool_start(sid, run_key, message):
 def tool_now(sid, run_key, message):
     s, binding, project = work_task(sid)
     path = PROJECTS / project
-    if roadmap_foreign(path):
+    if shows_tracker(path):
         raise RoadmapError("this project has its own tracker, use .claude/issues.py")
     given = message.get("task") or {}
     if binding:
@@ -15101,7 +15898,7 @@ def tool_verdict(sid, run_key, message):
 def add_suggestion(project, title, text, sid=None, run_key=None, source=None):
     """An idea that waits for the user's tap: from a run (run_key) or from the self-review (source)."""
     path = PROJECTS / project
-    if roadmap_foreign(path):
+    if shows_tracker(path):
         raise RoadmapError("that project has its own tracker")
     title_ = hide_secrets(roadmap_text(title, "the title", TITLE_LIMIT, False))[:TITLE_LIMIT]
     text = hide_secrets(roadmap_text(text, "the text", TEXT_LIMIT, lines=True))[:TEXT_LIMIT]
@@ -15209,9 +16006,13 @@ def card_files(cid, c, group):
 def after_check(project):
     """What comes after "Correct": "ask" about the commit, the user's "own" commit, or "done". Reads the
     disk: not under the lock."""
-    if commit_step(project):
+    try:
+        if commit_step(project):
+            return "ask"
+        return "own" if is_repo(project) else "done"
+    except OSError as e:    # the buttons of a commit: a tap looks again
+        log("cannot look for Git:", repr(e))
         return "ask"
-    return "own" if is_repo(project) else "done"
 
 
 def done_line(cid, c):
@@ -15395,8 +16196,9 @@ def task_files(c):
     info = git_info(c["project"])
     base = git_base_dirty(c)
     skip = {*c["ignored"], ".claude/ROADMAP.json", ".claude/ROADMAP.lock"}
-    found = [p for p in (info or {}).get("paths", []) if p not in skip
-             and not (p in base and base[p] == content_digest(c["project"], p))]
+    paths = [p for p in (info or {}).get("paths", []) if p not in skip]
+    now = content_digests(c["project"], [p for p in paths if p in base])
+    found = [p for p in paths if not (p in base and base[p] == now[p])]
     return found if len(found) <= MAX_LISTED else []    # what cannot be shown cannot be tapped
 
 
@@ -15421,9 +16223,18 @@ def show_check(cid, again=False):
             head = None
     if head and head != cid:
         return show_check(head)
-    where, wait = card_stage(c), commit_note(c)    # read the disk
+    where = card_stage(c)    # read the disk
+    try:
+        wait = commit_note(c)
+    except OSError as e:
+        log("cannot look for Git:", repr(e))
+        wait = ""
     after = after_check(c["project"]) if c["phase"] in ("user", "stuck") else "ask"
-    files = task_files(c) if c["phase"] == "user" else []
+    try:
+        files = task_files(c) if c["phase"] == "user" else []
+    except OSError as e:    # no commit is offered for what cannot be read
+        log("cannot read the files:", repr(e))
+        files = []
     with lock:
         if cid not in state["checks"]:
             return
@@ -15569,6 +16380,8 @@ def start_verification(cid, c):
 def pass_check(cid, c, files=None):
     """Verified, by the check or by the user: remember the files, then look at Git. files: the user has
     tapped the commit of exactly these together with "Correct"."""
+    tree = file_tree(c["project"], files) if files else None    # as at the tap
+    base = git_base(c["project"])    # runs git: not under the lock; if it fails, nothing has happened yet
     audit_passed(c)
     with lock:    # only the user gets here with such a point open: do not ask again
         for point in c.get("points") or []:
@@ -15576,8 +16389,6 @@ def pass_check(cid, c, files=None):
                 state["kb_asked"][accepted_key(c, point)] = int(time.time())
         for old in list(state["kb_asked"])[:-ASKED_KEPT]:
             del state["kb_asked"][old]
-    tree = file_tree(c["project"], files) if files else None    # as at the tap
-    base = git_base(c["project"])    # runs git: not under the lock
     with lock:
         c["verified"] = base
     set_phase(cid, c, "commit")
@@ -15630,6 +16441,7 @@ def verified(cid, c):
     with lock:
         mute = c.pop("mute", None)
     if points is not None:
+        is_repo(c["project"])    # if the disk cannot be read, this is done again later, before anything
         withdraw(checker)    # its answer asks nothing
         add_replaced(c)
         points = c["points"]
@@ -15828,7 +16640,7 @@ def step_check(cid, c, sid, ran):
         return
     task = None if c.get("loose") else task_of(c)
     if c.get("loose"):
-        if c["project"] not in projects():
+        if c["project"] not in projects(sure=True):
             return drop_check(cid)
     elif not task or task["status"] != "in_progress":
         if task and task["status"] == "done" and phase == "commit":
@@ -16034,7 +16846,12 @@ def task_feedback(cid, msg):
         notice(f"⚠️ {shown(user_words(e))}", failed=True)
         return True
     # Only a finished task starts over: until then its uncommitted files stay its own.
-    base = git_base(c["project"]) if c["phase"] == "done" else c.get("base")
+    base = c.get("base")
+    if c["phase"] == "done":
+        try:
+            base = git_base(c["project"])
+        except OSError as e:    # the older base is the stricter one
+            log("cannot read the files:", repr(e))
     if c["phase"] != "stuck":    # there the check had already failed
         log_verdict(c, [], wrong=1)
     old, card = c["message_id"], c.get("card")
@@ -16121,7 +16938,7 @@ def suggestion_action(arg):
     project = idea["project"]
     path = PROJECTS / project
     try:
-        if project not in projects() or roadmap_foreign(path):
+        if project not in projects() or shows_tracker(path):
             return notice("This project cannot take it.")
         data = roadmap_load(path)
         version = roadmap_current(data) if data else None
@@ -16167,6 +16984,11 @@ def waiting_commits():
 
 def needs_items():
     """(must, later) as (button text, callback data): what waits for the user, and what can wait."""
+    return needs_read()[:2]
+
+
+def needs_read():
+    """(must, later, unread); unread: a task list could not be read, so something may be missing."""
     with lock:
         count = collections.Counter(i["sid"] for i in requests.values())
         must = [(("❓ " if i["kind"] == "question" else "\U0001f510 ")
@@ -16189,12 +17011,18 @@ def needs_items():
                  if v["status"] == "open"]
     if update_waiting():
         must.append(("🔄 Update ready", "upd"))
-    for name in projects():
+    unread = False
+    try:
+        names_ = projects(sure=True)
+    except OSError as e:
+        log("cannot list the projects:", repr(e))
+        names_, unread = known_projects(), True
+    for name in names_:
         path = PROJECTS / name
         try:
-            if roadmap_foreign(path) or not os.path.lexists(roadmap_path(path)):
+            data = roadmap_load(path)    # None without a list, an error with an own tracker
+            if not data:
                 continue
-            data = roadmap_load(path)
             must += [(f"\U0001f4cb Approve #{t['id']} · {name}", f"rmt:{key(name)}:{t['id']}") for t in data["tasks"]
                      if t["status"] == "planned" and roadmap_complete(t)
                      and not roadmap_approved(data, t, APPROVALS_FILE)]
@@ -16204,23 +17032,29 @@ def needs_items():
             names = [v["name"] for v in data["versions"]]
             later += [(f"\U0001f512 Close {v} · {name}", f"rmc:{key(name)}:{version_ref(names.index(v), v)}:0")
                       for v in names if finished_version(data, v)]
-        except (RoadmapError, OSError):
-            continue
-    return must, later
+        except RoadmapError as e:
+            unread = unread or e.unread
+        except OSError as e:
+            log("cannot read a task list:", repr(e))
+            unread = True
+    return must, later, unread
 
 
 def needs_view(page=0):
     """(text, rows, key) of "Needs you": what can wait comes last and is not counted."""
-    must, later = needs_items()
+    must, later, unread = needs_read()
     shown, nav, count, page = paginate(must + later, page, "needs")
     rows = [[(shorten(hide_secrets(text), 48), data)] for text, data in shown]
-    text = f"\U0001f514 **Needs you** · {len(must)}{count}" if must else f"\U0001f514 Nothing needs you.{count}"
+    text = f"\U0001f514 **Needs you** · {len(must)}{count}" if must \
+        else f"\U0001f514 **Needs you**{count}" if unread else f"\U0001f514 Nothing needs you.{count}"
+    if unread:
+        text += "\nThe task lists cannot be read right now."
     if later:
         text += f"\n**Can wait:** {len(later)}, listed last"
     waits, until = waiting_commits()
     if waits:
         text += f"\n\u23f0 {waits} commit{'s wait' if waits > 1 else ' waits'}" + (f" until {until}" if until else "")
-    return text, rows + nav + [back()], ("needs", page, tuple(must), tuple(later), waits, until)
+    return text, rows + nav + [back()], ("needs", page, tuple(must), tuple(later), waits, until, unread)
 
 
 def show_needs(page=0):
@@ -16956,13 +17790,14 @@ def quick_target(msg, cur):
     """(session, why) by simple rules, else (None, None).
     why: "follow" the message before, "new" the first chat, "rule" any other."""
     words = words_of(msg)
+    names = projects()
     with lock:
         group = msg.get("media_group_id")
         if group and albums.get(group) in state["sessions"]:
             return albums[group], "follow"
-        sessions, names = routable_sessions(), projects()
+        sessions = routable_sessions()
         if not sessions and len(names) == 1:
-            sid = open_session()
+            sid = current_or_new(names)
             return sid, "new" if sid else None
         if len(sessions) == 1 and len(names) == 1:
             sid, s = next(iter(sessions.items()))
@@ -16970,7 +17805,7 @@ def quick_target(msg, cur):
         routed = state["routed"]
         if cur in sessions and time.time() - 1800 <= state["opened"] and state["opened"] > routed.get("at", 0):
             return cur, "rule"
-        named = set(named_projects([{"text": words}]))
+        named = set(named_projects([{"text": words}], names))
 
         def only(sid):
             return not named - {sessions[sid]["project"]}
@@ -17030,24 +17865,15 @@ def call_model(model, text, seconds, system=ROUTE_SYSTEM, schema=ROUTE_SCHEMA):
     """(answer of the model or None, cost)."""
     args = [CLAUDE, "-p", "--model", model, "--safe-mode", "--tools", "", "--system-prompt", system,
             "--json-schema", json.dumps(schema), "--no-session-persistence", "--output-format", "json"]
-    with tempfile.TemporaryDirectory() as folder:
-        proc = subprocess.Popen(args, cwd=folder, env=child_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-                                start_new_session=True)
-        route_procs.add(proc)
-        try:
-            out, _ = proc.communicate(text, timeout=seconds * TIME_FACTOR)
-        except subprocess.TimeoutExpired:
-            log("router model timed out:", model)
-            return None, None
-        finally:
-            signal_group(proc, signal.SIGKILL)    # also what it left behind
-            proc.wait()
-            proc.stdout.close()
-            route_procs.discard(proc)
     try:
-        data = json.loads(out)
-        if proc.returncode or data.get("is_error"):
+        code, out, _ = box_run(args, temp=True, data=text.encode("utf-8", "replace"), err="null",
+                               timeout=seconds * TIME_FACTOR, clean=True)    # clean: also what it left behind
+    except subprocess.TimeoutExpired:
+        log("router model timed out:", model)
+        return None, None
+    try:
+        data = json.loads(out.decode("utf-8", "replace"))
+        if code or data.get("is_error"):
             return None, data.get("total_cost_usd")
         found = data.get("structured_output") or json.loads(data.get("result") or "null")
         return found if isinstance(found, dict) else None, data.get("total_cost_usd")
@@ -17177,6 +18003,7 @@ def route_into(msg, sid):
 
 def route_options(targets, cur, wrong=None, words=""):
     """What the question offers: at most 3 sessions and 2 new ones."""
+    names = projects()
     with lock:
         sessions = routable_sessions()
         used = sorted(sessions, key=lambda x: -(context["sessions"].get(x, {}).get("time")
@@ -17187,7 +18014,7 @@ def route_options(targets, cur, wrong=None, words=""):
                   if s in sessions and s != wrong][:3]
         new = [v for k, v in found if k == "n"]
         if not new:
-            new = named_projects([{"text": words}]) or [sessions[s]["project"] for s in chosen[:1]]
+            new = named_projects([{"text": words}], names) or [sessions[s]["project"] for s in chosen[:1]]
         if wrong in sessions and not chosen and not new:    # there is always a place to move to
             new = [sessions[wrong]["project"]]
     return [["s", s] for s in chosen] + [["n", p] for p in list(dict.fromkeys(new))[:2]]
@@ -17310,9 +18137,10 @@ def route_one(entry):
         log_run("", role="route", outcome="failed", **used)
         return route_fallback(msg, cur)
     targets = route_parse(found, aliases, parts, is_media(msg))
+    names = projects()
     with lock:
         usable = bool(targets) and all(t["confidence"] >= ROUTE_SURE for t in targets) and all(
-            t["to"][1] in (state["sessions"] if t["to"][0] == "s" else set(projects()) - clones)
+            t["to"][1] in (state["sessions"] if t["to"][0] == "s" else set(names) - clones)
             for t in targets)
     if usable:
         settled()
@@ -17397,6 +18225,7 @@ def route_action(arg):
     """A tapped button of "Where does this belong?"."""
     ident, _, choice = arg.partition(":")
     pid = None
+    names = projects()
     with lock:
         item = state["routes"].get(ident)
         option = None
@@ -17404,7 +18233,7 @@ def route_action(arg):
             option = item["options"][int(choice)]
         if option and option[0] == "s" and option[1] not in state["sessions"]:
             problem = "This chat is gone."
-        elif option and option[0] == "n" and (option[1] not in projects() or option[1] in clones):
+        elif option and option[0] == "n" and (option[1] not in names or option[1] in clones):
             problem = "This project is gone."
         else:
             problem = None if item and (option or choice in ("p", "x")) else "That is already settled."
@@ -17662,8 +18491,18 @@ last_pilot_usage = 0.0
 
 
 def pilot_never(project):
-    """The bot itself, also under another folder name."""
-    return bool(project) and (project in PILOT_NEVER or (PROJECTS / project / "system/claudebot-update").exists())
+    """The bot itself, also under another folder name. An OSError means that nothing is known."""
+    return bool(project) and (project in PILOT_NEVER
+                              or files.look(PROJECTS / project, ["system/claudebot-update"])[0].kind != "")
+
+
+def pilot_hidden(project):
+    """For the settings pages: also True if the disk cannot tell, then no switch is offered."""
+    try:
+        return pilot_never(project)
+    except OSError as e:
+        log("cannot look at the project:", repr(e))
+        return True
 
 
 def pilot_on(project):
@@ -17829,9 +18668,18 @@ def project_busy(project):
 
 def pilot_blocked(project):
     """Why nothing may start in this project now, or ""."""
+    try:
+        return pilot_blocked_by(project)
+    except OSError as e:
+        log("cannot look at the project:", repr(e))
+        return "its files cannot be read"
+
+
+def pilot_blocked_by(project):
+    """pilot_blocked() for a disk that answers."""
     if not pilot_on(project):
         return "switched off"
-    if roadmap_foreign(PROJECTS / project):
+    if shows_tracker(PROJECTS / project):
         return "it has its own tracker"
     if effective(project, "mode") == "plan":
         return "its work mode only plans"
@@ -17859,7 +18707,7 @@ def pilot_candidates():
     for project in projects():
         path = PROJECTS / project
         try:
-            if not pilot_on(project) or roadmap_foreign(path):
+            if not pilot_on(project) or shows_tracker(path):
                 continue
             data = roadmap_load(path)
             version = data and roadmap_current(data)
@@ -17996,7 +18844,11 @@ def pilot_over(sid, outcome, denied=(), until=None):
         project = work and run_["project"]
         save()
     if work:
-        tree = tree_of(project)    # what its work left behind; runs git
+        try:
+            tree = tree_of(project)    # what its work left behind; runs git
+        except OSError as e:    # unknown: nothing is stacked on it, the run is still recorded
+            log("cannot read the files:", repr(e))
+            tree = None
         with lock:
             if state["pilot"]["run"] is run_:
                 run_.update(outcome=outcome, tree=tree)
@@ -18392,7 +19244,7 @@ def pilot_confirm(project):
     path = PROJECTS / project
     tasks = []
     try:
-        data = None if roadmap_foreign(path) else roadmap_load(path)
+        data = None if shows_tracker(path) else roadmap_load(path)
         version = data and roadmap_current(data)
         if version:
             tasks = [t for t in roadmap_tasks(data, version, ("planned",))
@@ -18452,12 +19304,13 @@ def recover():
             save()
         pilot_over(sid, "restart")
     for sid, prompt in cut.items():
+        again = resume_prompt(sid, prompt)    # before the lock: it reads the transcript
         with lock:
             waiting = queues.pop(sid, [])
             state["running"].pop(sid, None)
             if sid not in state["sessions"]:
                 continue
-            state["interrupted"][sid] = [resume_prompt(sid, prompt)] + waiting
+            state["interrupted"][sid] = [again] + waiting
             state["sessions"][sid]["seen"] = time.time()
             save()
         decisions = take_carried(sid)
@@ -18554,12 +19407,7 @@ def inbox_action(name, arg):
 def shutdown(*_):
     """Leave the state as it is, so the next start knows what was interrupted."""
     global closing
-    closing = True
-    for proc in list(running.values()):
-        if proc:
-            signal_group(proc, signal.SIGTERM)
-    for proc in list(route_procs):
-        signal_group(proc, signal.SIGKILL)
+    closing = True    # box.py ends its programs when the connection closes; nothing is sent to it from here
     if kb_proc:
         kb_proc.terminate()
     os._exit(0)
@@ -18589,6 +19437,8 @@ def main():
     threading.Thread(target=guard, daemon=True).start()
     threading.Thread(target=kb_watch, daemon=True).start()
     signal.signal(signal.SIGTERM, shutdown)
+    box_begin()
+    box_up.wait(BOX_HELLO)    # so that the first status counts as healthy
     updates.notify(ready=True)
     log("bot started", __version__)
     try:

@@ -13,7 +13,9 @@ change, pull as root and run `install.sh` again (read the changes first).
 ## Paths (root owned)
 
 - `/opt/claudebot/releases/<commit>/`, `/opt/claudebot/current`: installed Python files (last 3 kept):
-  `bot.py`, `updates.py`, and `kb.py` and `box.py` when the commit has them.
+  `bot.py`, `updates.py`, and `kb.py` and `box.py` when the commit has them. The
+  bot starts its programs and reads and writes project files through `box.py`,
+  as the same user.
 - `/var/lib/claudebot-update/`: `status.json`, `candidate.diff` (world readable);
   `private/` holds the bare clone, lock, transaction and the backup of the old unit.
 - `/etc/claudebot/config.env`: settings, mode 0600.
@@ -42,7 +44,8 @@ The socket takes one line: `check` or `install <40 hex>`. The answer is one JSON
 - Root never executes code from the repository. It copies only the files named in the
   updater's profile block, as regular files of at most 1 MB, UTF-8 encoded, and
   compiles them as `nobody` to check the syntax. Optional files (`kb.py`, `box.py`)
-  may be absent; if present, the same checks apply.
+  may be absent for the updater; if present, the same checks apply. From 0.32.0
+  the bot needs `box.py`.
 - System version 2 added the optional files. A release that an older updater made of
   the same commit is completed by `install.sh`.
 - The updater waits until no Claude task runs (at most 6 hours, then `timed_out`).
@@ -57,6 +60,8 @@ it queues new messages and runs them once the state has changed.
 
 These files are prepared for running the bot, Claude and the knowledge service in
 containers. **Nothing installs or uses them yet**; plain `install.sh` is unchanged.
+(`box.py` is in use, for programs and project files, as a child of the bot with
+the same user, not in a container.)
 
 - `claudebot-setup`: behind `install.sh check`, `memory` and `memory undo` (these
   three work today).

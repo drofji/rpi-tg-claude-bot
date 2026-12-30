@@ -1,6 +1,7 @@
 """The Claude bot as a subprocess against a fake Telegram and a fake claude."""
 import atexit
 import base64
+import errno
 import hashlib
 import importlib.util
 import html
@@ -61,6 +62,39 @@ sys.argv[0] = __file__ = sys.argv[1]
 sys.path.insert(0, os.path.dirname(__file__))
 with open(sys.argv[2], "rb") as f:
     code = marshal.load(f)
+
+# The bot itself must not touch what Claude can write: that is box.py's work, another process. Every
+# such access of bot.py goes into direct.log, which must not exist after a test.
+CLOSED = tuple(os.path.join(os.environ["HOME"], name) for name in ("projects", ".claude"))
+OWN = code.co_filename
+def direct(event, *paths):
+    for path in paths:
+        if not isinstance(path, (str, bytes, os.PathLike)):
+            continue
+        path = os.path.abspath(os.fsdecode(path))
+        if any(path == root or path.startswith(root + os.sep) for root in CLOSED):
+            frame = sys._getframe(1)
+            while frame and frame.f_code.co_filename != OWN:
+                frame = frame.f_back
+            if frame:
+                with open(box / "direct.log", "a") as f:
+                    f.write(f"{frame.f_code.co_qualname}: {event} {path}\n")
+EVENTS = {"open": 1, "os.listdir": 1, "os.scandir": 1, "os.mkdir": 1, "os.rename": 2, "os.remove": 1,
+          "os.rmdir": 1, "os.link": 2, "os.symlink": 2, "os.chmod": 1, "shutil.rmtree": 1}
+def audit(event, args):
+    if event in EVENTS:
+        direct(event, *args[:EVENTS[event]])
+def guarded(real):    # stat and lstat raise no audit event
+    def call(path, *args, **kwargs):
+        direct(real.__name__, path)
+        return real(path, *args, **kwargs)
+    call.__name__ = real.__name__
+    for known in (os.supports_dir_fd, os.supports_fd, os.supports_follow_symlinks):
+        if real in known:
+            known.add(call)
+    return call
+os.stat, os.lstat = guarded(os.stat), guarded(os.lstat)
+sys.addaudithook(audit)
 exec(code, {"__name__": "__main__", "__file__": __file__, "__builtins__": __builtins__})
 """
 CODE = Path(tempfile.mkdtemp(prefix="claudebot-code-")) / "bot"    # compiled once, not at every start
@@ -281,7 +315,15 @@ class BotCase(unittest.TestCase):
             found |= set(unsaid(history, taps, kept, unedited))
         self.assertFalse(found, "\n".join(sorted(found)[:12]))
 
+    def check_access(self):
+        direct = self.tmp / "updates" / "direct.log"
+        self.assertFalse(direct.exists(), direct.exists() and direct.read_text()[:3000])
+        log = self.tmp / "bot.log"
+        if log.exists():
+            self.assertEqual([x for x in log.read_text(errors="replace").splitlines() if "under the lock" in x], [])
+
     def tearDown(self):
+        self.check_access()
         self.check_chat()
 
     def setUp(self):
@@ -1504,6 +1546,26 @@ class InProcess:
             spec = importlib.util.spec_from_file_location("bot_under_test", BOT)
             self.bot = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.bot)
+        bot, real = self.bot, self.bot.log
+        bot.under_lock = []
+
+        def log(*parts):
+            if any("under the lock" in str(p) for p in parts):
+                bot.under_lock.append(" ".join(str(p) for p in parts))
+            real(*parts)
+        bot.log = log
+        self.addCleanup(end_box, self.bot)
+
+
+def end_box(bot):
+    """The box.py of a bot that was loaded in process."""
+    bot.closing = True
+    if bot.box_child:
+        bot.box_child.terminate()
+        bot.box_child.wait(15)
+    if bot.box_thread and bot.box_thread.ident:    # a test may have replaced start()
+        bot.box_thread.join(5)
+    assert not getattr(bot, "under_lock", None), bot.under_lock
 
 
 class LimitGateTests(InProcess, unittest.TestCase):
@@ -1558,6 +1620,7 @@ class LimitGateTests(InProcess, unittest.TestCase):
                 calls.append(1)
                 real(SID, "newer")
             real(*args, **kwargs)
+        bot.projects()    # box.py runs before threads are replaced
         with mock.patch.object(bot, "submit", submit), mock.patch.object(bot.threading, "Thread"), \
                 mock.patch.object(bot, "say_held"):
             bot.start_due_jobs()
@@ -1613,7 +1676,8 @@ class LimitGateTests(InProcess, unittest.TestCase):
         sid = bot.new_session("demo")
         bot.state["sessions"][sid]["task"] = {"id": 1, "phase": "check"}
         bot.state["limit_pause"] = {"five_hour": time.time() + 100}
-        with mock.patch.object(bot.subprocess, "Popen") as popen, mock.patch.object(bot.threading, "Thread") as thread:
+        bot.projects()    # box.py runs before threads are replaced
+        with mock.patch.object(bot, "BoxProcess") as popen, mock.patch.object(bot.threading, "Thread") as thread:
             bot.submit(sid, "Check task #1: x", announce=False)
             self.assertEqual(bot.follow(sid, "x", bot.state["sessions"][sid], mock.Mock(ungated=False, pilot=False)), bot.HELD)
         popen.assert_not_called()
@@ -1767,6 +1831,90 @@ class CleanupProtectionTests(InProcess, unittest.TestCase):
             bot.cleanup_sessions()
         self.assertEqual(set(bot.state["sessions"]), {running, lane, queued, scheduled, later})
         log.assert_called_with("unused sessions deleted:", 2)
+
+    def old_chats(self, count):
+        bot = self.bot
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        ids = [sid_of(n) for n in range(1, count + 1)]
+        bot.state.update(sessions={s: session("demo", 1) for s in ids}, cleanup_since=1, jobs=[])
+        return ids
+
+    def test_what_happens_between_the_look_and_the_second_lock_keeps_the_chat(self):
+        bot = self.bot
+        message, job, request, touched, idle = self.old_chats(5)
+        events = {message: lambda: bot.queues.update({message: ["x"]}),
+                  job: lambda: bot.state["jobs"].append({"id": "j", "sid": job, "at": 0, "prompt": "x",
+                                                         "kind": "user"}),
+                  request: lambda: bot.running.update({request: None}),
+                  touched: lambda: bot.touch(touched)}
+
+        def look(sid):
+            self.assertFalse(bot.lock._is_owned(), "the disk was searched under the lock")
+            events.get(sid, lambda: None)()
+        with mock.patch.object(bot, "transcript_time", look), mock.patch.object(bot, "remove_transcript"):
+            bot.cleanup_sessions()
+        self.assertEqual(set(bot.state["sessions"]), {message, job, request, touched})
+
+    def test_a_failed_look_is_not_a_missing_transcript(self):
+        bot = self.bot
+        kept, = self.old_chats(1)
+        folder = bot.TRANSCRIPTS / "demo"
+        folder.mkdir(parents=True)
+        (folder / f"{kept}.jsonl").write_text("")
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        with self.assertRaises(OSError):
+            bot.transcript_time(kept)
+        with mock.patch.object(bot, "log"):
+            bot.cleanup_sessions()
+            bot.sweep_sessions()
+        self.assertEqual(list(bot.state["sessions"]), [kept])
+        self.assertNotIn("closed", bot.state["sessions"][kept])
+
+    def test_unreadable_project_list_is_no_proof_that_a_project_is_gone(self):
+        bot = self.bot
+        self.old_chats(1)
+        with mock.patch.object(bot.files, "list", side_effect=PermissionError), mock.patch.object(bot, "log"):
+            self.assertEqual(bot.projects(), ["demo"])    # from the chats
+            with self.assertRaises(OSError):
+                bot.projects(sure=True)
+
+    def test_two_new_projects_of_one_name_at_once(self):
+        bot = self.bot
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        looking, go, real, first = threading.Event(), threading.Event(), bot.project_exists, []
+
+        def slow(name):
+            self.assertFalse(bot.lock._is_owned())
+            looking.set()
+            go.wait(10)
+            return real(name)
+        with mock.patch.object(bot, "project_exists", slow), mock.patch.object(bot, "show_project") as shown:
+            thread = threading.Thread(target=lambda: first.append(bot.create_project("twice", False)))
+            thread.start()
+            self.assertTrue(looking.wait(10))
+            second = bot.create_project("twice", False)
+            go.set()
+            thread.join(10)
+        self.assertEqual((first, second), ([None], "twice already exists."))
+        shown.assert_called_once()
+        self.assertNotIn("twice", bot.clones)
+
+    def test_unreadable_project_folder_on_a_page_and_in_the_autopilot_loop(self):
+        bot = self.bot
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        folder = bot.PROJECTS / "demo" / ".claude"
+        folder.mkdir(parents=True)
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        with mock.patch.object(bot, "log"), mock.patch.object(bot, "pilot_on", return_value=True):
+            with self.assertRaises(OSError):
+                bot.roadmap_foreign(bot.PROJECTS / "demo")
+            self.assertEqual(bot.project_progress(["demo"]), [])    # the Progress page: not listed
+            self.assertEqual(bot.needs_items(), ([], []))
+            self.assertEqual(bot.pilot_candidates(), [])
+            with self.assertRaises(bot.RoadmapError):    # never taken for "no list"
+                bot.roadmap_load(bot.PROJECTS / "demo")
 
 
 class TaskProgressTests(InProcess, unittest.TestCase):
@@ -2165,7 +2313,7 @@ class ReviewFixTests(InProcess, unittest.TestCase):
     def test_offers_are_capped_oldest_first(self):
         bot = self.bot
         self.patch("offer_refusal", lambda s: None)
-        self.patch("offer_check", lambda found, project: [("shop", "p")])
+        self.patch("offer_check", lambda found, project, every: [("shop", "p")])
 
         def offer(**extra):
             return {"sid": self.B, "shown": True, "message_id": None, "items": [{"sid": None}], **extra}
@@ -3443,17 +3591,6 @@ class PulseTests(InProcess, unittest.TestCase):
         self.assertTrue(progress.wants_cpu(100))
         self.assertFalse(progress.wants_cpu(10))
 
-    def test_processes_and_below(self):
-        child = subprocess.Popen(["sleep", "30"])
-        self.addCleanup(child.wait)
-        self.addCleanup(child.kill)
-        table = self.bot.processes()
-        self.assertEqual(table[child.pid][0], os.getpid())
-        self.assertIn(child.pid, self.bot.below(table, os.getpid()))
-        self.assertNotIn(os.getpid(), self.bot.below(table, os.getpid()))
-        loop = {1: (2, 0, 0, "S"), 2: (1, 0, 0, "S"), 3: (2, 0, 0, "S")}
-        self.assertEqual(sorted(self.bot.below(loop, 1)), [2, 3])
-
 
 def alive(pid):
     """Runs and is not only waiting to be reaped."""
@@ -3468,79 +3605,207 @@ def kill_pid(pid):
         os.kill(pid, signal.SIGKILL)
 
 
-# Starts (a) a child in a session of its own, (b) an orphan, (c) a child that ignores SIGTERM; then waits.
-FAMILY = r"""
-import os, signal, subprocess, sys, time
-from pathlib import Path
-box = Path(sys.argv[1])
-def note(name, pid):
-    (box / (name + ".tmp")).write_text(str(pid))
-    (box / (name + ".tmp")).rename(box / name)
-a = subprocess.Popen(["sleep", "60"], start_new_session=True)
-note("a", a.pid)
-if os.fork() == 0:
-    os.setsid()
-    if os.fork() == 0:
-        note("b", os.getpid())
-        os.execvp("sleep", ["sleep", "60"])
-    os._exit(0)
-os.wait()
-c = subprocess.Popen([sys.executable, "-c",
-                      "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                      "open(sys.argv[1], 'w').close(); time.sleep(60)", str(box / "deaf")])
-while not (box / "deaf").exists():
-    time.sleep(0.02)
-note("c", c.pid)
-time.sleep(60)
-"""
+class BoxClientTests(InProcess, unittest.TestCase):
+    """The bot's side of box.py, with the real program."""
 
+    def test_release_check_of_a_foreign_tracker(self):
+        bot = self.bot
+        folder = bot.PROJECTS / "demo" / ".claude"
+        folder.mkdir(parents=True)
+        (folder / "issues.json").write_text(json.dumps(
+            {"issues": [{"id": 5, "title": "Fix", "milestone": "0.2", "status": "open"}]}))
+        (folder / "issues.py").write_text("import os, sys\nprint('BLOCKED', sys.argv[1:], os.getppid())\nsys.exit(1)\n")
+        with mock.patch.object(bot, "show") as show, mock.patch.object(bot, "keep_menu_file"):
+            bot.roadmap_check("demo", bot.version_ref(0, "0.2"))
+        text = show.call_args.args[0]
+        for part in ("It failed.", "BLOCKED", "0.2", str(bot.box_child.pid)):    # box.py started it
+            self.assertIn(part, text)
 
-class FamilyTests(InProcess, unittest.TestCase):
-    """Stopping ends everything a run started."""
+    def sh(self, script, **more):
+        return self.bot.box_run(["sh", "-c", script], **more)
 
-    def family(self):
-        box = Path(tempfile.mkdtemp(prefix="claudebot-family-"))
-        self.addCleanup(shutil.rmtree, box, True)
-        proc = subprocess.Popen([sys.executable, "-c", FAMILY, str(box)], start_new_session=True,
-                                env={**os.environ, "BOT_KEY": "abc"})
-        proc.key = "abc"
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-        end = time.time() + 8
-        while not all((box / n).exists() for n in "abc") and time.time() < end:
-            time.sleep(0.02)
-        pids = {n: int((box / n).read_text()) for n in "abc"}
-        for pid in pids.values():
-            self.addCleanup(kill_pid, pid)
-        return proc, pids
-
-    def gone(self, *pids):
+    def gone(self, pid):
         end = time.time() + 5
-        while any(map(alive, pids)) and time.time() < end:
-            time.sleep(0.05)
-        return not any(map(alive, pids))
+        while alive(pid) and time.time() < end:
+            time.sleep(0.02)
+        return not alive(pid)
 
-    def test_family_ends_all_others_live(self):
-        other = subprocess.Popen(["sleep", "60"], env={**os.environ, "BOT_KEY": "abcd"}, start_new_session=True)
-        self.addCleanup(other.wait)
-        self.addCleanup(other.kill)
-        proc, pids = self.family()
-        self.bot.terminate(proc, 1, True)
-        self.assertTrue(self.gone(*pids.values()), {n: alive(p) for n, p in pids.items()})
-        self.assertIsNone(other.poll())
+    def open_files(self):
+        return len(os.listdir("/proc/self/fd"))
 
-    def test_without_family_a_session_of_its_own_lives(self):
-        proc, pids = self.family()
-        self.bot.terminate(proc, 1)
-        self.assertTrue(alive(pids["a"]))
+    def test_codes_output_and_errors(self):
+        bot = self.bot
+        self.assertEqual(self.sh("echo a; echo b >&2; exit 3"), (3, b"a\n", b"b\n"))
+        self.assertEqual(self.sh("echo a; echo b >&2", err="out"), (0, b"a\nb\n", b""))
+        self.assertEqual(self.sh("echo b >&2", err="null"), (0, b"", b""))
+        self.assertEqual(self.sh("kill -9 $$")[0], -signal.SIGKILL)
+        self.assertEqual(self.sh('echo "$A"', extra={"A": "1"})[1], b"1\n")
+        folder = self.sh("pwd", temp=True)[1].decode().strip()
+        self.assertFalse(Path(folder).exists())
+        for args in (["/no/such/program"], ["true"]):
+            cwd = None if args[0] != "true" else "/no/such/folder"
+            with self.assertRaises(OSError) as here:
+                subprocess.run(args, cwd=cwd)
+            with self.assertRaises(OSError) as there:
+                bot.box_run(args, cwd=cwd)
+            self.assertEqual((type(there.exception), str(there.exception)),
+                             (type(here.exception), str(here.exception)))
+        with self.assertRaises(ValueError):
+            bot.box_run(["true", "a\0b"])
+        with self.assertRaises(OSError) as long:
+            bot.box_run(["true", "x" * 300000])
+        self.assertEqual(long.exception.errno, errno.E2BIG)
+        self.assertEqual((bot.box_procs, bot.box_asked), ({}, {}))
 
-    def test_a_reused_pid_is_left_alone(self):
-        child = subprocess.Popen(["sleep", "60"], start_new_session=True)
-        self.addCleanup(child.wait)
-        self.addCleanup(child.kill)
-        proc = mock.Mock(pid=child.pid + 1, key=None)
-        self.bot.end_family(proc, {child.pid: self.bot.processes()[child.pid][1] - 1})
-        self.assertIsNone(child.poll())
+    def test_large_input_and_output(self):
+        data = os.urandom(5 * 1024 * 1024)
+        self.assertEqual(self.bot.box_run(["cat"], data=data, timeout=30), (0, data, b""))
+        self.assertEqual(self.bot.box_run(["true"], data=data)[0], 0)    # reads nothing
+
+    def test_a_timeout_keeps_the_output_and_ends_the_group(self):
+        with self.assertRaises(subprocess.TimeoutExpired) as late:
+            self.sh("echo $$; sleep 30 & echo $!; echo why >&2; wait", timeout=1)
+        self.assertEqual(late.exception.stderr, b"why\n")
+        for pid in map(int, late.exception.output.split()):
+            self.addCleanup(kill_pid, pid)
+            self.assertTrue(self.gone(pid))
+
+    def test_clean_ends_leftovers_else_they_live(self):
+        script = "sleep 30 >/dev/null 2>&1 & echo $!"
+        kept = int(self.sh(script)[1])
+        self.addCleanup(kill_pid, kept)
+        ended = int(self.sh(script, clean=True)[1])
+        self.addCleanup(kill_pid, ended)
+        self.assertTrue(self.gone(ended))
+        self.assertTrue(alive(kept))
+
+    def test_many_at_once_leave_no_descriptor(self):
+        bot, failed = self.bot, []
+        bot.box_run(["true"])
+        before = self.open_files()
+
+        def work(n):
+            for i in range(50):
+                try:
+                    found = bot.box_run(["cat"], data=f"{n}.{i}".encode())
+                    assert found == (0, f"{n}.{i}".encode(), b""), found
+                except Exception as e:
+                    failed.append(repr(e))
+        threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(failed, [])
+        self.assertEqual((self.open_files(), bot.box_procs, bot.box_asked), (before, {}, {}))
+
+    def test_end_before_start_and_use_of_a_running_one(self):
+        bot = self.bot
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        path = bot.STATE_DIR / "touched"
+        proc = bot.BoxProcess(["touch", str(path)])
+        proc.end()
+        self.assertFalse(proc.start())
+        self.assertIsNotNone(proc.poll())
+        self.assertFalse(path.exists())
+        proc = bot.BoxProcess(["sh", "-c", "while :; do :; done & wait"])
+        self.assertTrue(proc.start())
+        with proc.stdout:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                proc.wait(0.3)
+            self.assertGreater(bot.box_used([proc])[proc.id], 0)
+            proc.end(1)
+            self.assertEqual((proc.poll(), proc.stdout.read()), (-signal.SIGTERM, b""))
+
+    def test_another_caller_is_refused(self):
+        bot, real, others = self.bot, subprocess.Popen, []
+
+        def popen(args, **more):
+            other = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            other.connect(bot.BOX_SOCKET)    # first in line
+            other.settimeout(10)
+            others.append(other)
+            return real(args, **more)
+        with mock.patch.object(bot.subprocess, "Popen", popen):
+            self.assertEqual(bot.box_run(["true"])[0], 0)
+        self.assertEqual(others[0].recv(100), b"")
+        others[0].close()
+
+    def test_another_version_is_refused(self):
+        bot = self.bot
+        fake = bot.STATE_DIR.parent / "box.py"
+        fake.write_text("import socket, sys, time\n"
+                        "link = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+                        "link.connect(sys.argv[1])\n"
+                        "link.send(b'{\"op\": \"hello\", \"version\": 1}')\n"
+                        "link.recv(100)\n")
+        with mock.patch.object(bot, "BOX_FILE", fake):
+            with self.assertRaises(ValueError):
+                bot.box_open()
+
+    def test_wrong_messages_drop_the_connection(self):
+        bot = self.bot
+        plain = os.open("/dev/null", os.O_RDONLY)
+        self.addCleanup(os.close, plain)
+        read, write = os.pipe()
+        self.addCleanup(os.close, read)
+        self.addCleanup(os.close, write)
+        started = json.dumps({"op": "started", "re": 7, "pid": 1, "start": 1}).encode()
+        cases = [(b'{"op": "done", "re": 7}', [plain]), (b'{"op": "done", "re": 7}', [read]),
+                 (started, [read]), (started, [read] * 4), (b"not JSON", [read]), (b"[1]", []),
+                 (b'{"op": "exit"}', []), (b'{"op": "done", "re": 7, "x": "' + b"x" * 2000 + b'"}', [])]
+        for data, fds in cases:
+            ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with ours, theirs, mock.patch.object(bot, "BOX_MESSAGE", 1000):
+                slot = [threading.Event(), None, [], False]
+                bot.box_asked[7], bot.box_procs[7] = slot, bot.BoxProcess(["true"], err="pipe")
+                before = self.open_files()
+                socket.send_fds(theirs, [data], fds)
+                reader = threading.Thread(target=bot.box_read, args=(ours,), daemon=True)
+                reader.start()
+                reader.join(5)
+                self.assertEqual((reader.is_alive(), slot[1], self.open_files()), (False, None, before), data[:60])
+        bot.box_asked.clear()
+        bot.box_procs.clear()
+
+    def test_a_stopped_box_is_replaced(self):
+        bot = self.bot
+        bot.box_run(["true"])
+        first = bot.box_child.pid
+        os.kill(first, signal.SIGSTOP)
+        with mock.patch.object(bot.box_ask, "__defaults__", (1.0, None, None)):
+            with self.assertRaises(bot.BoxDown):
+                bot.box_run(["true"])
+        self.assertEqual(bot.box_run(["true"])[0], 0)
+        self.assertNotEqual(bot.box_child.pid, first)
+        self.assertFalse(alive(first))
+
+    def test_a_box_killed_while_starting_never_hangs(self):
+        bot, found = self.bot, []
+        bot.box_run(["true"])
+
+        def work():
+            try:
+                found.append(bot.box_run(["true"])[0])
+            except bot.BoxDown:
+                found.append("down")
+            except Exception as e:
+                found.append(repr(e))
+        with mock.patch.object(bot, "BOX_DELAYS", (0.05,)):
+            for n in range(8):
+                self.assertTrue(bot.box_up.wait(10))
+                child = bot.box_child
+                thread = threading.Thread(target=work, daemon=True)
+                thread.start()
+                time.sleep(n * 0.0005)
+                child.kill()
+                thread.join(30)
+                self.assertFalse(thread.is_alive(), n)
+                end = time.time() + 10
+                while bot.box_child is child and time.time() < end:
+                    time.sleep(0.01)
+            self.assertEqual(bot.box_run(["true"])[0], 0)
+        self.assertEqual((len(found), set(found) - {0, "down"}), (8, set()))
 
 
 class StopFamilyTests(FeatureCase):
@@ -7391,6 +7656,7 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         self.tmp, self.project = tmp, tmp / "demo"
+        self.bot.PROJECTS = tmp    # the bot reads project files only below its projects folder
         (self.project / ".git").mkdir(parents=True)
         self.approvals = tmp / "state" / "roadmap.json"
         self.file = self.project / ".claude" / "ROADMAP.json"
@@ -7600,6 +7866,100 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         self.assertEqual(outside.read_bytes(), before)
         self.assertFalse((self.tmp / "elsewhere" / "ROADMAP.json").exists())
 
+    def test_an_update_runs_again_after_a_change(self):
+        self.add()
+        bot, test = self.bot, self
+
+        class Raced(bot.LocalFiles):
+            writes = []
+
+            def write(self, *args, **kwargs):
+                self.writes.append(args[3])
+                if len(self.writes) == 1:
+                    test.add("from elsewhere")
+                    return "changed"
+                return super().write(*args, **kwargs)
+
+        with mock.patch.object(bot, "files", Raced()):
+            added = bot.roadmap_add(self.project, "from the bot")
+        self.assertEqual(len(Raced.writes), 2)
+        self.assertNotEqual(*Raced.writes)    # read again before the second write
+        self.assertEqual(added["id"], 3)
+        self.assertEqual([t["title"] for t in self.data()["tasks"]], ["Add a thing", "from elsewhere", "from the bot"])
+
+    def test_a_write_that_never_succeeds(self):
+        self.add()
+        before = self.file.read_bytes()
+        for answer, tries in (("changed", self.bot.ROADMAP_TRIES), ("locked", 1)):
+            with mock.patch.object(self.bot.files, "write", return_value=answer) as write:
+                self.refused(self.bot.roadmap_add, self.project, "x", code=5)
+            self.assertEqual(write.call_count, tries, answer)
+        with mock.patch.object(self.bot.files, "write", side_effect=OSError("lost")):
+            with self.assertRaisesRegex(self.bot.RoadmapError, "cannot write the roadmap: lost"):
+                self.bot.roadmap_add(self.project, "x")
+        with mock.patch.object(self.bot.files, "look", side_effect=OSError("lost")):
+            with self.assertRaisesRegex(self.bot.RoadmapError, "ROADMAP.json cannot be read: lost"):
+                self.bot.roadmap_load(self.project)
+        self.assertEqual(self.file.read_bytes(), before)
+
+    def test_a_write_keeps_to_what_was_read(self):
+        self.add()
+        self.file.chmod(0o640)
+        files, path = self.bot.files, self.bot.ROADMAP_FILE
+        before = self.file.read_bytes()
+        digest = self.bot.roadmap_fetch(self.project)[1]
+        for expect in ("", "0" * 64):
+            self.assertEqual(files.write(self.project, path, b"new", expect), "changed")
+        self.assertEqual(self.file.read_bytes(), before)
+        self.assertEqual(files.write(self.project, path, b"new", digest, lock="ROADMAP.lock"), "ok")
+        self.assertEqual((self.file.read_bytes(), self.file.stat().st_mode & 0o777), (b"new", 0o640))
+        self.file.parent.rename(self.tmp / "elsewhere")
+        self.file.parent.symlink_to(self.tmp / "elsewhere")
+        with self.assertRaises(OSError):
+            files.write(self.project, path, b"through a link", self.bot.hashlib.sha256(b"new").hexdigest())
+        self.assertEqual(self.file.read_bytes(), b"new")
+
+    def test_the_text_for_every_unusable_file(self):
+        def says(text):
+            with self.assertRaises(self.bot.RoadmapError) as caught:
+                self.bot.roadmap_load(self.project)
+            self.assertEqual((str(caught.exception), caught.exception.code), (text, 4))
+            self.assertEqual(self.tool("list", code=4).strip(), text)
+
+        self.add()
+        with mock.patch.object(self.bot, "ROADMAP_LIMIT", self.file.stat().st_size - 1):
+            with self.assertRaisesRegex(self.bot.RoadmapError, "^ROADMAP.json is too large$"):
+                self.bot.roadmap_load(self.project)
+        if os.geteuid():
+            self.file.chmod(0)
+            says("ROADMAP.json cannot be read: Permission denied")
+        self.file.unlink()
+        self.file.write_text("{")
+        says("ROADMAP.json is damaged (no valid JSON)")
+        self.file.write_bytes(b"\xff")
+        says("ROADMAP.json is damaged (no valid JSON)")
+        self.file.write_text("null")
+        says("ROADMAP.json: no format number")
+        self.file.unlink()
+        self.file.mkdir()
+        says("ROADMAP.json is not a file")
+        self.file.rmdir()
+        os.mkfifo(self.file)
+        says("ROADMAP.json is not a file")
+        self.file.unlink()
+        self.file.symlink_to(self.tmp / "nowhere")
+        says("ROADMAP.json is a symbolic link")
+        folder = self.file.parent
+        folder.rename(self.tmp / "elsewhere")
+        folder.symlink_to(self.tmp / "elsewhere")
+        says(".claude is a link or not a folder")
+        (self.tmp / "elsewhere" / "issues.json").write_text("{}")    # a tracker behind a link does not count
+        self.assertFalse(self.bot.roadmap_foreign(self.project))
+        says(".claude is a link or not a folder")
+        folder.unlink()
+        folder.write_text("a file")
+        says(".claude is a link or not a folder")
+
     def test_the_folder_is_found_from_below(self):
         below = self.project / "a" / "b"
         below.mkdir(parents=True)
@@ -7626,7 +7986,11 @@ class RoadmapToolTests(InProcess, unittest.TestCase):
         self.assertEqual([(t["id"], t["status"]) for t in found["tasks"]], [(3, "dropped"), (2, "idea"), (1, "idea")])
         self.assertEqual([v["name"] for v in found["versions"]], ["", "1.2", "1.10"])
         self.assertEqual(found["checklist"], [1, 2])
-        self.assertEqual(self.bot.foreign_release_check(self.project, "1.2", {}),
+        def run(args, cwd):
+            done = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return done.returncode, done.stdout
+
+        self.assertEqual(self.bot.foreign_release_check(self.project, "1.2", run),
                          (1, "BLOCKED ['release-check', '1.2']\n"))
         self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, before)
         (folder / "issues.json").write_text("{")
@@ -9488,8 +9852,8 @@ class WorkUndoTests(RouterCase):
 class TaskPureTests(InProcess, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        self.project = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
-        self.addCleanup(shutil.rmtree, self.project, True)
+        self.project = self.bot.PROJECTS / "demo"
+        self.project.mkdir(parents=True)
         self.approvals = self.project / "approvals.json"
 
     def test_direct_order_duplicates_and_rework(self):
@@ -10149,6 +10513,7 @@ class PilotCase(TaskFlowCase):
             data = bot.roadmap_load(self.demo)
             bot.roadmap_approve(self.demo, bot.APPROVALS_FILE, str(task["id"]),
                                 bot.roadmap_digest(bot.roadmap_find(data, str(task["id"]))))
+        end_box(bot)    # the started bot uses the same socket
         now = time.time()
         window = {"utilization": 0.1, "resetsAt": None, "at": now}
         self.start(old_state(
@@ -13092,6 +13457,352 @@ class HangPilotTests(TaskFlowCase):
         self.assertEqual(len(self.claude_calls()), 3)
 
 
+def box_pid(sock):
+    """The box.py that serves this socket, or None."""
+    for folder in Path("/proc").iterdir():
+        if folder.name.isdigit():
+            try:
+                args = (folder / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                continue
+            if str(sock).encode() in args and any(a.endswith(b"box.py") for a in args) and alive(int(folder.name)):
+                return int(folder.name)
+    return None
+
+
+def children(pid):
+    found = []
+    for folder in Path("/proc").iterdir():
+        if folder.name.isdigit():
+            try:
+                parent = int((folder / "stat").read_text().rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            if parent == pid:
+                found.append(int(folder.name))
+    return found
+
+
+LOST = "The bot lost this chat."
+
+
+class BoxLossTests(FeatureCase):
+    """box.py or the bot dies while programs run."""
+
+    def box(self, before=None):
+        """The pid of box.py; with before, of the one that replaced it."""
+        def found():
+            pid = box_pid(self.tmp / "state" / "box.sock")
+            return pid != before and pid
+        return self.wait(found, "box.py", timeout=20)
+
+    def claude(self):
+        """The pid of the running Claude."""
+        pid = self.wait(lambda: children(self.box()), "claude")[0]
+        self.addCleanup(kill_pid, pid)
+        return pid
+
+    def command(self):
+        """The pid of the command that "muteopen" runs in a session of its own."""
+        path = self.tmp / "child.pid"
+        self.wait(path.exists, "child")
+        pid = int(path.read_text())
+        self.addCleanup(kill_pid, pid)
+        return pid
+
+    def lose(self, before=None):
+        pid = self.box(before)
+        os.kill(pid, signal.SIGKILL)
+        return pid
+
+    def gone(self, *pids):
+        self.wait(lambda: not any(map(alive, pids)), f"still alive: {pids}", timeout=15)
+
+    def told(self):
+        return [t for t in self.tg.texts() if LOST in t]
+
+    def go_on(self):
+        self.press(f"cont:{SID}", text="x")
+
+    def prompts(self):
+        return [c["prompt"] for c in self.claude_calls()]
+
+    def test_lost_while_claude_works(self):
+        self.start(old_state())
+        self.message("muteopen")
+        command, claude = self.command(), self.claude()
+        self.lose()
+        self.said(LOST)
+        self.gone(claude, command)
+        self.assertEqual(len(self.claude_calls()), 1)    # never continued by itself
+        self.go_on()
+        self.said("answer to Continue the last task")
+        self.assertEqual(len(self.claude_calls()), 2)
+        self.assertEqual(len(self.told()), 1)
+
+    def test_a_finished_answer_is_still_delivered(self):
+        self.env = {"IDLE_CLOSE": "60"}
+        self.start(old_state())
+        self.message("hang")
+        claude = self.claude()
+        self.wait(lambda: children(claude), "answer written")    # it starts this after the result
+        time.sleep(0.5)
+        self.assertNotIn("answer to hang", " ".join(self.tg.texts()))
+        self.lose()
+        self.said("answer to hang")
+        self.gone(claude)
+        self.assertEqual((self.told(), self.state()["interrupted"]), ([], {}))
+
+    def test_a_waiting_message_is_kept(self):
+        self.start(old_state())
+        self.message("muteopen")
+        self.command()
+        self.message("two")
+        self.said("1 message waiting")
+        self.lose()
+        self.said(LOST)
+        kept = self.state()["interrupted"][SID]
+        self.assertTrue(kept[0].startswith("Continue the last task"), kept)
+        self.assertEqual(kept[1:], ["two"])
+        self.go_on()
+        self.said("answer to two")
+        self.assertEqual(self.prompts()[-1], "two")
+
+    def test_stop_wins(self):
+        self.start(old_state())
+        self.message("muteopen")
+        command, claude = self.command(), self.claude()
+        box = self.box()
+        os.kill(box, signal.SIGSTOP)    # Stop cannot be done before the loss
+        self.addCleanup(kill_pid, box)
+        self.message("/stop")
+        time.sleep(1)
+        os.kill(box, signal.SIGKILL)
+        self.said("Stopped.")
+        self.gone(claude, command)
+        self.assertEqual((self.told(), self.state()["interrupted"]), ([], {}))
+
+    def test_lost_twice_in_a_row(self):
+        self.start(old_state())
+        self.message("muteopen")
+        command, claude = self.command(), self.claude()
+        first = self.lose()
+        self.lose(before=first)    # the new one, while it starts or sweeps
+        self.said(LOST)
+        self.go_on()
+        self.said("answer to Continue the last task")
+        self.gone(claude, command)
+        self.assertEqual((len(self.claude_calls()), len(self.told())), (2, 1))
+
+    def test_an_open_request_is_closed(self):
+        self.start(old_state())
+        self.message("askperm")
+        self.said("mkdir abc")
+        claude = self.claude()
+
+        def open_buttons():
+            with self.tg.cond:
+                return [b for m in self.tg.chat.values() if not m["deleted"] for row in m.get("buttons", [])
+                        for b in row if b["callback_data"].endswith(":y")]
+        self.wait(open_buttons, "request")
+        self.lose()
+        self.said(LOST)
+        self.wait(lambda: not open_buttons(), "request closed")
+        self.gone(claude)
+
+    def test_idle_says_nothing(self):
+        self.start(old_state())
+        self.message("hello")
+        self.said("answer to hello")
+        self.wait(lambda: self.notified()[-1:] == ["polling busy=0"], "idle")
+        count = len(self.tg.texts())
+        first = self.lose()
+        self.box(before=first)
+        time.sleep(1)
+        self.assertEqual(len(self.tg.texts()), count)
+        self.message("again")
+        self.said("answer to again")
+
+    def test_a_killed_bot_leaves_nothing(self):
+        self.start(old_state())
+        self.message("muteopen")
+        command, claude, box = self.command(), self.claude(), self.box()
+        self.proc.kill()
+        self.proc.wait(5)
+        end = time.time() + 10
+        while any(map(alive, (claude, command, box))) and time.time() < end:
+            time.sleep(0.05)
+        self.assertEqual([alive(p) for p in (claude, command, box)], [False] * 3)
+
+    def test_box_gets_no_private_environment(self):
+        self.env = {"BOX_WAIT": "15"}
+        self.start()
+        raw = Path(f"/proc/{self.box()}/environ").read_bytes()
+        names = {x.split(b"=")[0].decode() for x in raw.split(b"\0") if x}
+        source = BOT.read_text("utf-8")
+        private = set(re.findall(r'"(\w+)"', source[source.index("\nPRIVATE_ENV"):].split(")", 1)[0]))
+        self.assertIn("BOX_WAIT", private)
+        self.assertEqual(names & private, set())
+
+    def without_a_box(self, content):
+        """A bot whose box.py is missing or exits at once."""
+        code = self.tmp / "code"
+        code.mkdir()
+        for name in ("bot.py", "updates.py"):
+            shutil.copy(BOT.parent / name, code / name)
+        if content:
+            (code / "box.py").write_text(content)
+        self.bot_file = code / "bot.py"
+        self.env = {"BOX_WAIT": "1"}
+        self.start(old_state())
+        self.message("/menu")
+        self.wait(lambda: self.menu()[1], "menu")
+        self.message("hello")
+        self.said("starts programs does not answer")
+        [error] = [p for p in self.tg.of("sendMessage") if "does not answer" in p["text"]]
+        self.assertTrue(self.buttons(error))
+        self.assertEqual(self.claude_calls(), [])
+        self.assertFalse([x for x in self.notified() if x.startswith("polling")])
+
+    def test_without_box_py(self):
+        self.without_a_box(None)
+
+    def test_a_box_py_that_exits_at_once(self):
+        self.without_a_box("raise SystemExit(1)\n")
+
+
+class BoxLossPilotTests(TaskFlowCase):
+    env = PilotCase.env
+    prepare, turn_on, pilot = PilotCase.prepare, PilotCase.turn_on, PilotCase.pilot
+
+    def test_an_unattended_run_counts_as_restarted(self):
+        (self.tmp / "mutealways").touch()
+        self.prepare("Do it")
+        self.turn_on()
+        self.wait(self.claude_calls, "claude", timeout=30)
+        os.kill(self.wait(lambda: box_pid(self.tmp / "state" / "box.sock"), "box.py"), signal.SIGKILL)
+        self.wait(lambda: (self.pilot()["run"] or {}).get("continues") == 1, "counted", timeout=30)
+        (self.tmp / "mutealways").unlink()
+        (self.tmp / "speak").touch()
+        self.assertFalse([t for t in self.tg.texts() if LOST in t])
+
+
+# box.py that stops in the middle of one write, once the file "arm" is there.
+SLOW_BOX = """
+import os, runpy, sys, time
+folder = os.path.dirname(os.path.abspath(__file__))
+real = os.fsync
+def slow(fd):
+    try:
+        os.rename(os.path.join(folder, "arm"), os.path.join(folder, "cut"))
+    except OSError:
+        return real(fd)
+    time.sleep(60)
+os.fsync = slow
+runpy.run_path(os.path.join(folder, "real_box.py"), run_name="__main__")
+"""
+
+
+class FileLossTests(TaskFlowCase):
+    """The user's data while the bot's box.py is killed or missing."""
+
+    def own_code(self):
+        """The bot with a box.py of its own, which can be taken away."""
+        self.code = self.tmp / "code"
+        self.code.mkdir()
+        for name in ("bot.py", "updates.py", "box.py", "kb.py"):
+            shutil.copy(BOT.parent / name, self.code / name)
+        self.bot_file = self.code / "bot.py"
+        self.env = {**self.env, "BOX_WAIT": "1"}
+
+    def box(self):
+        return self.wait(lambda: box_pid(self.tmp / "state" / "box.sock"), "box.py", timeout=40)
+
+    def box_back(self):
+        (self.code / "box.away").rename(self.code / "box.py")
+        self.box()
+        time.sleep(1)    # its call to the bot
+
+    def test_killed_while_a_page_is_drawn(self):
+        self.begin()
+        for data in (f"rm:{DEMO}", "needs"):
+            pid = self.box()
+            os.kill(pid, signal.SIGSTOP)
+            self.addCleanup(kill_pid, pid)
+            self.tg.calls.clear()
+            self.press(data)
+            time.sleep(0.5)
+            os.kill(pid, signal.SIGKILL)
+            self.wait(lambda: self.tg.of("editMessageText") or self.tg.of("sendMessage"), "page", timeout=30)
+        texts = " ".join(self.tg.texts())
+        self.assertNotIn("Something failed", texts)
+        self.assertNotIn("cannot be read", texts)
+
+    def test_without_box_nothing_is_deleted(self):
+        self.own_code()
+        (self.code / "box.py").rename(self.code / "box.away")
+        ids = [sid_of(n) for n in range(1, 4)]
+        folder = self.tmp / "home/.claude/projects/x"
+        folder.mkdir(parents=True)
+        for sid in ids:
+            (folder / f"{sid}.jsonl").write_text("talk")
+            os.utime(folder / f"{sid}.jsonl", (1000, 1000))
+        seen = {"demo": {"tasks": {}}, "gone": {"tasks": {}}}
+        self.start(old_state(whatsnew=VERSION, sessions={s: session("demo", 1) for s in ids}, current=ids[0],
+                             cleanup_since=1, audit_seen=seen,
+                             config={"common": {"values": {"knowledge": "on"}}}))
+        self.message("/menu")
+        self.wait(lambda: self.menu()[1], "menu")
+        for data in ("chats", "needs"):
+            self.tg.calls.clear()
+            self.press(data, message_id=self.state()["nav"]["id"])
+            self.sync()
+        self.message("hello")
+        self.said("starts programs does not answer")
+        [error] = [p for p in self.tg.of("sendMessage") if "does not answer" in p["text"]]
+        self.assertTrue(self.buttons(error))
+        state = self.state()
+        self.assertEqual(set(ids) - set(state["sessions"]), set())
+        self.assertEqual(state["audit_seen"], seen)
+        self.assertTrue(all((folder / f"{s}.jsonl").read_text() == "talk" for s in ids))
+        self.assertEqual(self.claude_calls(), [])
+        self.box_back()
+        self.message("again")
+        self.wait(lambda: any("answer to again" in t for t in self.tg.texts()), "goes on", timeout=40)
+
+    def test_a_due_job_without_box_is_kept(self):
+        self.own_code()
+        (self.code / "box.py").rename(self.code / "box.away")
+        self.start(old_state(jobs=[{"id": "j", "sid": SID, "at": time.time(), "prompt": "due one",
+                                    "kind": "user"}]))
+        self.said("starts programs does not answer")
+        state = self.state()
+        kept = [j["prompt"] for j in state["jobs"]] + [str(r) for r in state["retry"].values()]
+        self.assertTrue(any("due one" in x for x in kept), state)
+        self.box_back()
+        self.press(f"retry:{next(iter(state['retry']))}", text="x")
+        self.wait(lambda: any("answer to due one" in t for t in self.tg.texts()), "goes on", timeout=40)
+
+    def test_killed_during_an_upload(self):
+        self.own_code()
+        (self.code / "box.py").rename(self.code / "real_box.py")
+        (self.code / "box.py").write_text(SLOW_BOX)
+        project = self.tmp / "home/projects/demo"
+        self.start(old_state())
+        self.tg.files["f1"] = b"data" * 1000
+        pid = self.box()
+        (self.code / "arm").touch()
+        self.message(document={"file_id": "f1", "file_name": "a.txt", "file_size": 4000})
+        self.wait((self.code / "cut").exists, "writing", timeout=20)
+        os.kill(pid, signal.SIGKILL)
+        self.said("Something failed")
+        self.assertEqual([p.name for p in project.rglob("*") if p.is_file()], [])
+        self.message(document={"file_id": "f1", "file_name": "a.txt", "file_size": 4000})
+        self.wait((project / "uploads/a.txt").exists, "saved", timeout=30)
+        self.assertEqual((project / "uploads/a.txt").read_bytes(), b"data" * 1000)
+        self.assertEqual(sorted(p.name for p in (project / "uploads").iterdir()), ["a.txt"])
+
+
 # Speaks the contract of the admin socket. "die" in its folder crashes it, "broken" keeps it from starting.
 FAKE_KB = r"""
 import json, os, socket, sys, threading, time, uuid
@@ -13151,7 +13862,7 @@ class KnowledgeTests(SettingsCase):
         super().setUp()
         code = self.tmp / "code"
         code.mkdir()
-        for name in ("bot.py", "updates.py"):
+        for name in ("bot.py", "updates.py", "box.py"):
             shutil.copy(BOT.parent / name, code / name)
         if self.service:
             (code / "kb.py").write_text(self.service)
@@ -13303,7 +14014,7 @@ class KnowledgeMissingTests(SettingsCase):
     def test_without_kb_py(self):
         code = self.tmp / "code"
         code.mkdir()
-        for name in ("bot.py", "updates.py"):
+        for name in ("bot.py", "updates.py", "box.py"):
             shutil.copy(BOT.parent / name, code / name)
         self.bot_file = code / "bot.py"
         self.start(knowing())
@@ -13347,7 +14058,7 @@ class KnowledgeUnitTests(InProcess, unittest.TestCase):
 
     def test_small_model_calls_get_no_tools(self):
         self.bot.state["config"]["common"]["values"]["knowledge"] = "on"
-        with mock.patch.object(self.bot.subprocess, "Popen", side_effect=OSError) as popen:
+        with mock.patch.object(self.bot, "box_run", side_effect=OSError) as popen:
             with self.assertRaises(OSError):
                 self.bot.call_model("haiku", "{}", 1)
         self.assertNotIn("--mcp-config", popen.call_args.args[0])
@@ -13368,7 +14079,7 @@ class WithFakeKb:
         super().setUp()
         code = self.tmp / "code"
         code.mkdir()
-        for name in ("bot.py", "updates.py"):
+        for name in ("bot.py", "updates.py", "box.py"):
             shutil.copy(BOT.parent / name, code / name)
         (code / "kb.py").write_text("import sys\nsys.stdin.read()\n")
         self.bot_file = code / "bot.py"
@@ -13391,6 +14102,7 @@ class RoadmapLabelTests(InProcess, unittest.TestCase):
         tmp = Path(tempfile.mkdtemp(prefix="claudebot-test-"))
         self.addCleanup(shutil.rmtree, tmp, True)
         self.tmp, self.project = tmp, tmp / "demo"
+        self.bot.PROJECTS = tmp    # the bot reads project files only below its projects folder
         (self.project / ".git").mkdir(parents=True)
         self.approvals = tmp / "state" / "roadmap.json"
         self.file = self.project / ".claude" / "ROADMAP.json"

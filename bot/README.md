@@ -5,6 +5,9 @@
 - `updates.py`: update status, requests to the updater and `sd_notify`.
 - `kb.py`: the knowledge base, a program of its own (see Knowledge). Standard
   library only.
+- `box.py`: starts and ends programs and reads and writes project files for the
+  bot, a program of its own (see Programs and files). Standard library only,
+  Python 3.11 or newer (`shutil.rmtree` with `dir_fd`).
 
 Everything new of the bot belongs into `bot.py`: the updater installs only
 `bot.py`, `updates.py` and the optional files of its profile, such as `kb.py`.
@@ -16,13 +19,15 @@ expression; keep them as plain assignments at the start of a line.
 
 In `$STATE_DIRECTORY` (default `~/.claudebot`):
 
+- `box.sock` (mode 0600): where `box.py` calls the bot; it listens only while
+  one is being started.
 - `details.json` (mode 0600, 30 entries): what `🔎 Details` below a message shows
   (callback `dt:ID`, the old `steps:ID` too). Missing or damaged counts as empty.
 - `state.json`, previous version in `state.json.bak`. A damaged file is set
   aside as `*.damaged-<time>`. Keys are only ever added: `offset`, `project`,
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `marks` (chat id to the size of the transcript when the running prompt was
-  handed over), `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
+  handed over, or null), `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
   `usage`, `warned`, `first` (the chat marked `Run first`, else empty), `memory` (project to the name of its memory server),
   `routes` (open "Where does this belong?" questions with
   their messages, newest 20), `moves` (the newest 30 routed messages that "Wrong
@@ -165,6 +170,92 @@ Command line of `kb.py`:
   stopped (setting off everywhere, or bot stopped); the replaced file is kept
 - `--measure`: times with random records
 
+## Programs and files
+
+`box.py SOCKET` starts Claude and the short programs (Git, `/usage`, model
+calls, voice, clone, `COMMIT_CHECK`, the release check). The bot runs it as its
+child, as the same user. Started directly are only `box.py` itself and
+`kb.py --serve`. It also reads and writes every file that Claude can write:
+project folders and transcripts.
+
+One `SOCK_SEQPACKET` connection carries one JSON object in each packet, at most
+256 KiB. `stdin`, `stdout` and `stderr` are pipes that `box.py` makes and hands
+over (`SCM_RIGHTS`). `id` is the number of a program, `re` the number of the
+request answered.
+
+| from | message | meaning |
+|---|---|---|
+| box | `hello` version | first packet, version 2 |
+| bot | `start` id, args, cwd, temp, env, in, err, key | `env` adds to the environment of `box.py`; `temp`: a new empty folder; `err`: `out`, `pipe` or `null`; `put`: with `temp`, the name of a file written into it first (contents as memfd) |
+| box | `started` re, pid, start | with the pipes: stdin (if `in`), stdout, stderr (if `pipe`) |
+| box | `failed` re, errno, text, file | raised in the bot like the error of `Popen` |
+| box | `exit` id, code | negative: signal |
+| bot | `signal` id, sig | to the process group, not answered |
+| bot | `end` re, id, grace, family | TERM, then KILL; `family`: also what the run started |
+| bot | `used` re, ids | CPU seconds of everything below each |
+| bot | `sweep` re, left | end what a lost `box.py` left behind |
+| bot | `look` re, root, paths, digest | at most 100 `[path, start, limit]`: kind, size, time, mode and, with a limit, content; `digest`: SHA-1 instead (at most 20) |
+| bot | `list` re, root, path, make, deep, skip, limit | names, kinds and levels of a folder; `make` creates the root; `deep` adds the folders below |
+| bot | `write` re, root, path, expect, mode, lock | replaces a file if its SHA-256 is still `expect` (empty: it must not exist); `ok`, `changed` or `locked` |
+| bot | `make` re, root, path | one new folder, which must not exist |
+| bot | `remove` re, root, path | a file, a link itself or a whole folder; missing is fine |
+
+`end`, `used`, `sweep` and the file requests are answered with `done`, a file
+request that fails as a whole with `failed`. Whatever comes from `box.py` is
+checked; a wrong packet drops the connection.
+
+Files:
+
+- Contents travel as sealed memory files (memfd) in both directions. The bot
+  accepts only a descriptor sealed against writing and resizing, so it never
+  holds one of a project file.
+- Roots are only `PROJECTS_DIR`, a folder directly in it, or the transcripts.
+  Paths below a root are relative, without `.`, `..` or NUL, and no link below
+  the root is followed. A project folder that is a link works. A root that is,
+  holds or lies in the state folder is refused.
+- `ROADMAP.json`: whoever replaces it holds `flock` on `ROADMAP.lock` and has
+  compared the content while holding it. The bot holds no lock across requests;
+  after `changed` it reads again. `--roadmap` runs on Claude's side and keeps
+  direct access (`LocalFiles`).
+- Limits: 64 MiB of contents for each request (of a larger transcript only the
+  end is shown), 16 MiB for `ROADMAP.json`, 1 MiB for `.gitignore` and
+  `.git/info/exclude`.
+- The bot's own files (state folder, its code, the token, `/run` sockets) are
+  still read directly.
+- `box.py` runs four file requests at once and finishes queued writes when the
+  bot goes.
+- A failure is an error, never "not there". `projects()` then returns
+  `known_projects()`, the list last seen, which is no proof that another
+  project is gone; where absence would delete something it raises. While
+  project files cannot be read, the `.gitignore` pages and `Needs you` say so
+  in one line.
+- `box.py` runs as the same user: without containers this is no additional
+  protection.
+
+
+In `bot.py` (section `Programs`): `BoxProcess` is used like a `Popen`,
+`box_run()` runs a short program to its end, `box_used()` asks for processor
+time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`, `wait()`, `signal()`, `box_ask()`,
+`box_used()`, `box_run()`, `file_ask()` or `files` while holding `lock`.
+
+- Lost (it ends, sends wrong data or does not answer for 60 s): every program
+  counts as ended. A chat that was working says "The bot lost this chat." and
+  offers `Continue`; a finished answer is still delivered. A new `box.py` starts
+  after 0.2, 1, 5 or 30 s, and nothing new starts before what the old one left
+  has been ended.
+- File requests during a loss wait for the new `box.py`; `look` and `list` are
+  asked once more, a write whose answer was lost raises and is not repeated.
+  From the third failed start in a row they fail at once.
+- A file request without an answer (15 s; 60 s for writes, removals and
+  digests) fails alone, further ones fail at once for 30 s, and a probe
+  replaces `box.py` if it does not answer for 60 s.
+- `box.py` ends all its programs when the connection closes, so also when the
+  bot dies.
+- Health: the bot reports `polling` only after `box.py` has answered once
+  (`main()` waits up to 5 s for it). Without a working `box.py` the menu still
+  works, starting a program fails with an error, and a new release is rolled
+  back by the updater.
+
 ## Behaviour
 
 - Autopilot (section `Autopilot` of `bot.py`, setting `autopilot`, per project
@@ -176,8 +267,9 @@ Command line of `kb.py`:
   stored settings of an earlier project with the same name.
 - The Git page runs `git` from `PATH` in its own thread (one job per project,
   counted as busy), without a terminal prompt and with redacted output. `.gitignore`
-  is appended to; removing lines replaces the file atomically, only if it still
-  matches the preview (digest), never a symlink or a non-UTF-8 file.
+  is appended to; adding and removing lines replaces the file atomically. Removing
+  works only if it still matches the preview (digest), never on a symlink or a
+  non-UTF-8 file.
 - The chat view reads only the last 2 MB of a transcript. Opening a chat
   sends its shown request
   again (same request id, the old message is deleted).
@@ -197,7 +289,7 @@ Command line of `kb.py`:
 - Signal: every event of the CLI except `keep_alive` and `tool_progress` sets
   `Progress.signal`; `--include-partial-messages` (`PARTIAL_EVENTS`) makes each
   piece of a message one. `pulse()` (pure) turns silence, processor use (from
-  `/proc`, commands only), open tools and their own time limits, and open
+  `/proc`, read by `box.py`, commands only), open tools and their own time limits, and open
   requests into the status line.
 - `watcher` (own thread, every `WATCH_TICK`): two `hung` readings in a row call
   `cut_hung` (autopilot: `pilot_mute`), or `tell_silent` with `silence` =
@@ -206,7 +298,8 @@ Command line of `kb.py`:
   arrived) first in the queue, at most `HANG_RESTARTS` times in a row; a stop,
   a usage limit and a finished result win.
 - `terminate(proc, family=True)` (Stop, time limit, cut) also ends what the run
-  started: its descendants and every process with its `BOT_KEY`.
+  started: its descendants and every process with its `BOT_KEY`. `box.py` does
+  it.
 - A dead worker thread is cleaned up by `worker_lost`. `guard` ends the process
   with status 1 if `lock` cannot be taken for `LOCK_WAIT`, after leaving the file
   `stuck` in the state folder; the next start reports it and systemd does the
@@ -451,6 +544,8 @@ Optional:
   "Commit/push: blocked" and keeps the bot from asking for a commit
 - `VOICE_DIR`, `VOICE_LANGUAGES`: see [`../voice`](../voice)
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
+- `BOX_WAIT` (default 20 s): how long a start or a file request waits for
+  `box.py`
 - `ROUTE_MODEL` (`haiku`, `sonnet` or `off`, default `haiku`): default of the
   setting "Choosing the chat"
 - `TASK_EVERY` (default 60 s), `PUSH_POLL` (default 300 s): looks at open task
@@ -484,4 +579,4 @@ Claude and other child processes do not get `ALLOWED_USER`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
 `ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
 `TOUCH_GRACE`, `COMMIT_DELAY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT`,
-`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR` or `REFRESH_*`.
+`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR`, `BOX_WAIT` or `REFRESH_*`.

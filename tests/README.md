@@ -14,6 +14,20 @@ python3 -m unittest discover -s tests
   (`system/claudebot-container` with a fake Docker, the units' constants and the
   Dockerfiles). Real Docker is not covered, and the container parts are not
   installed or used yet.
+- `test_box.py`: `bot/box.py` on its own: processes and families, the protocol
+  with the real program, ending, command line.
+- `BoxClientTests` (in process, the bot's side of `box.py`), `BoxLossTests` and
+  `BoxLossPilotTests` (a running bot; `box.py` or the bot dies, or `box.py` is
+  missing). Every bot and every Git call in process runs through `box.py`;
+  `end_box()` ends the one of a bot loaded in process.
+- `test_files.py`: the bot's side of the file requests: every operation against
+  the real `box.py`, wrong and late answers, a stopped or killed `box.py`,
+  uploads, and what the bot does while files cannot be read.
+- Guards against direct access to files that Claude can write:
+  `DirectAccessTests` checks the source of `bot.py` against a table of allowed
+  calls; every started bot writes any access of its own below `~/projects` or
+  `~/.claude` into `direct.log`, which must not exist after a test. A request to
+  `box.py` under `lock` fails a test too.
 - `test_kb.py`: the knowledge base `bot/kb.py` on its own.
 - `test_repo.py`: syntax, `systemd-analyze verify`, and a search for private data
   and non-English text.

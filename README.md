@@ -997,6 +997,9 @@ sudo claudebot-update legacy     # the service that existed before the first ins
 - Claude runs commands on your Pi as the user `claudebot`. Do not give that user
   sudo, and keep nothing in its reach that Claude must not see.
 - The service is sandboxed (read-only system, no new privileges, memory limit).
+- Programs, also Claude, are started by a helper process (`bot/box.py`), which
+  also reads and writes the project files for the bot. It runs as the same user;
+  this adds no protection yet.
 
 Remaining risks:
 
@@ -1023,7 +1026,8 @@ Details of the units and the updater: [`system/README.md`](system/README.md).
 
 ## Development
 
-- [`bot/`](bot): the bot
+- [`bot/`](bot): the bot; `box.py` is its helper that starts programs and reads
+  and writes project files, still as the same user
 - [`voice/`](voice): optional speech recognition
 - [`system/`](system): service, updater
 - [`docker/`](docker): images for containers, not used yet

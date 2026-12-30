@@ -354,6 +354,13 @@ class UpdaterTest(unittest.TestCase):
             f.write("# edited\n")
         self.assertEqual(self.updater.run_install(self.candidate("1.2.0")), "local_changes")
 
+    def test_box_is_installed_with_the_commit(self):
+        self.installed_first()
+        new = self.candidate(files={"bot/box.py": "Y = 1\n"})
+        self.assertIn("bot/box.py", self.updater.status()["files"])
+        self.assertEqual(self.updater.run_install(new), "ok")
+        self.assertEqual(self.release_files(), sorted((*up.FILES, "box.py")))
+
     def test_optional_file_removed_and_rolled_back(self):
         first = self.commit("1.0.0", files={"bot/kb.py": "Y = 1\n"})
         self.updater.bootstrap(first)
