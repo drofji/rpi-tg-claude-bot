@@ -34,6 +34,7 @@ USER = 123456789
 TOKEN = "test-token"
 VERSION = re.search(r'__version__ = "([^"]+)"', BOT.read_text())[1]
 WORK_BLOCK = re.compile(r"\n\n<work-rules>\n.*?\n</work-rules>", re.S)
+LONG_BLOCK = re.compile(r"\n\n<long-rules>\n.*?\n</long-rules>", re.S)
 ROADMAP_EDIT = re.compile(r"Edit\(//.*(/\.claude/ROADMAP\.json|/state/\*\*)\)")    # in every run
 ROADMAP_BLOCK = re.compile(r"\n\n<roadmap-rules>\n.*?\n</roadmap-rules>", re.S)
 PROJECT_BLOCK = re.compile(r"\n\n<project-rules>\n.*?\n</project-rules>", re.S)
@@ -112,7 +113,7 @@ RUN_CODE = re.search(r'RUN_CODE = """(.*?)"""', (TESTS / "fake_claude.py").read_
 
 # What every message of the bot must keep, checked after each test (BotCase.check_chat).
 COLOURS = {None, "success", "primary", "danger"}
-ICONS = set("\U0001f4ac\u2795\u2630\U0001f5fa\U0001f319\U0001f4ca\u2139\u23f3\u2753\u2705\u26a0\U0001f440\U0001f4c2"
+ICONS = set("\u270b\U0001f4ac\u2795\u2630\U0001f5fa\U0001f319\U0001f4ca\u2139\u23f3\u2753\u2705\u26a0\U0001f440\U0001f4c2"
             "\U0001f4cd\u21aa\u25b6\U0001f5d1\U0001f4be\U0001f4ce\U0001f4dc\U0001f512\U0001f4c1\U0001f514\u2b05\U0001f4cb"
             "\u23f0\u2699\u26d4\u23f8\U0001f510\u274c\U0001f50e\U0001f4a1\U0001f4e8\u21a9\U0001f501\u270f\u2716\U0001f33f"
             "\U0001f399\U0001f6ab\U0001f7e2\U0001f7e1\U0001f534\u23eb"
@@ -423,7 +424,7 @@ class BotCase(unittest.TestCase):
             return []
         if not raw:
             for call in calls:
-                for block in (WORK_BLOCK, ROADMAP_BLOCK, PROJECT_BLOCK):
+                for block in (WORK_BLOCK, LONG_BLOCK, ROADMAP_BLOCK, PROJECT_BLOCK):
                     call["prompt"] = block.sub("", call["prompt"])
         return calls
 
@@ -450,6 +451,8 @@ def old_state(**extra):
 
 
 SID = "00000010-0000-0000-0000-000000000000"
+GO_ON = re.search(r'^GO_ON = \((.*?)\)\n', BOT.read_text(), re.S | re.M)
+GO_ON = "".join(re.findall(r'"(.*?)"', GO_ON[1]))
 
 
 class TaskTests(BotCase):
@@ -478,7 +481,7 @@ class TaskTests(BotCase):
         self.message("two")
         self.said("1 message waiting")
         self.message("⛔ Stopp")
-        self.said("Stopped.")
+        self.said("Stopped. 1 waiting message dropped.")
         self.message("three")
         self.said("answer to three")
         self.assertEqual([c["prompt"] for c in self.claude_calls()], ["slow one", "three"])
@@ -869,7 +872,7 @@ class LimitPauseTests(FeatureCase):
         self.assertEqual([j["prompt"] for j in sorted(state["jobs"], key=lambda j: j["at"])], ["kept", "behind"])
         self.assertEqual(self.prompts(), ["usage99"])
         self.message("/stop")
-        self.said("Waiting messages dropped")
+        self.said("2 waiting messages dropped.")
         self.assertEqual(self.state()["jobs"], [])
 
     def test_new_message_goes_behind_waiting_ones_although_the_gate_is_open(self):
@@ -1056,12 +1059,12 @@ class ProgressTests(FeatureCase):
     def test_content_detail_steps_and_no_late_edit(self):
         self.start(old_state())
         self.message("slow tools")
-        self.said("1 of 2 to-dos done")
+        self.said("Step 2 of 2: Fix the bug")
         closed = self.tg.texts()[-1]
         self.assertNotIn("Running: ls", closed)
         self.press(f"progress:{SID}", text="⏳ x")
         text = self.last("🤖 Search the code")["text"]
-        for part in ("demo · slow tools · ", "✓ Running: ls", "✗ Running: curl", "📋 1/2 Fix the bug",
+        for part in ("demo · slow tools · ", "✓ Running: ls", "✗ Running: curl", "Steps done", "Look around",
                      "files 1 · commands 3 · agents 1", "grep sub-step", "<b>Helper: Search", "🟢 5h 25%"):
             self.assertIn(part, text)
         for secret in ("abc123", "hunter2", "pw1", "✓ Running: grep"):
@@ -1577,6 +1580,39 @@ def end_box(bot):
     assert not getattr(bot, "under_lock", None), bot.under_lock
 
 
+class StopCountTests(FeatureCase):
+    """Stop says how many messages it dropped."""
+
+    def test_joined_messages_are_counted_one_by_one(self):
+        both = ("2 messages from the user, sent one after another. Carry out all of them; where they "
+                "contradict each other, the later one counts.\n\n[1/2]\none\n\n[2/2]\ntwo")
+        self.start(old_state(jobs=[{"id": "j", "sid": SID, "at": time.time() + 3600, "prompt": both,
+                                    "kind": "limit"}],
+                             interrupted={SID: ["three", "Continue the last task exactly where you left off."]}))
+        self.message("/stop")
+        self.said("\u26d4 3 waiting messages dropped. The interrupted work does not go on.")
+
+    def test_two_stops_count_once(self):
+        self.start(old_state())
+        self.message("slow one")
+        self.wait(self.claude_calls, "claude")
+        self.message("two")
+        self.said("1 message waiting")
+        self.message("/stop")
+        self.message("/stop")
+        self.said("Stopped. 1 waiting message dropped.")
+        time.sleep(0.5)
+        self.assertEqual(sum("dropped" in t for t in self.tg.texts()), 1)
+
+    def test_nothing_waiting_says_only_stopped(self):
+        self.start(old_state())
+        self.message("slow one")
+        self.wait(self.claude_calls, "claude")
+        self.message("/stop")
+        self.said("Stopped.")
+        self.assertFalse([t for t in self.tg.texts() if "dropped" in t])
+
+
 class LimitGateTests(InProcess, unittest.TestCase):
     """In process: exact times and the callers that need no chat."""
 
@@ -1979,7 +2015,8 @@ class TaskProgressTests(InProcess, unittest.TestCase):
             text = b.progress_text("s", progress, progress.body("s", "detailed"))
         self.assertLessEqual(b.height(text), b.MAX_LINES, text)
         seen = [x for x in text.split("\n") if not x.startswith(b.FOLD)]
-        self.assertIn(b.QUIET + progress.line, seen, text)
+        self.assertIn(b.QUIET + progress.short, seen, text)
+        self.assertIn("Step 4 of 12", text)
 
     def test_only_a_finished_roadmap_call_renews(self):
         progress = self.bot.Progress()
@@ -2162,7 +2199,7 @@ class SweepTests(InProcess, unittest.TestCase):
         (self.demo / ".claude" / "ROADMAP.json").write_text("{broken")
         bot.sweep_sessions()
         self.assertFalse(self.closed(sid))
-        self.assertEqual(bot.chat_list()[0][2:], ("unfinished", "unknown"))
+        self.assertEqual(bot.chat_list()[0][2:4], ("unfinished", "unknown"))
 
     def test_reopened_task(self):
         bot = self.bot
@@ -3878,7 +3915,301 @@ class PulseLineTests(InProcess, unittest.TestCase):
             text = progress.body("s", detail)
             self.assertLessEqual(bot.height(text), bot.MAX_LINES - 1, text)
             self.assertIn("No signal since", text)
+            if detail != "compact":    # with a step line the stage is in Details
+                self.assertIn("Step", text)
             self.assertIn("Stage 2 of 4", text)
+
+
+class LongLineTests(InProcess, unittest.TestCase):
+    """The [[long: ...]] line of Claude."""
+
+    def test_good_lines(self):
+        take = self.bot.take_long
+        self.assertEqual(take("Start.\n[[long: 40 | Look;  Build ; ; Test]]\nGo."),
+                         ("Start.\nGo.", (40, ["Look", "Build", "Test"])))
+        self.assertEqual(take("[[long: about 25 min]]"), ("", (25, [])))
+        self.assertEqual(take("[[long: 20]]\n[[long: 30 | a]]")[1], (30, ["a"]))
+        plain = "nothing to take"
+        self.assertIs(take(plain)[0], plain)
+
+    def test_broken_lines_vanish_and_count_for_nothing(self):
+        for line in ("[[long:]]", "[[long: soon | a]]", "[[long: 0 | a]]", "[[long: 1441 | a]]"):
+            self.assertEqual(self.bot.take_long(f"x\n{line}"), ("x", None), line)
+
+    def test_only_whole_minutes(self):
+        for head in ("2h", "1.5 h", "1,5", "40 hours", "2 days", "10-20 min"):
+            self.assertEqual(self.bot.take_long(f"x\n[[long: {head} | a]]"), ("x", None), head)
+        for head in ("40", "40min", "40 mins", "40 minutes"):
+            self.assertEqual(self.bot.take_long(f"[[long: {head}]]")[1], (40, []), head)
+
+    def test_a_line_that_is_only_dressed_up_vanishes(self):
+        line = "[[long: 40 | a]]"
+        for dressed in (f"- {line}", f"* {line}", f"1. {line}", f"**{line}**", f"`{line}`", f"- **{line}**"):
+            self.assertEqual(self.bot.take_long(f"x\n{dressed}"), ("x", (40, ["a"])), dressed)
+        text = f"Write `{line}` first."
+        self.assertEqual(self.bot.take_long(text), (text, None))
+
+    def test_code_and_sentences_keep_it(self):
+        for text in ("```\n[[long: 40 | a]]\n```", "Write [[long: 40 | a]] first."):
+            self.assertEqual(self.bot.take_long(text), (text, None))
+
+    def test_limits(self):
+        steps = [f"s{n}" for n in range(13)]
+        self.assertEqual(len(self.bot.take_long("[[long: 5 | " + ";".join(steps) + "]]")[1][1]), 12)
+        found = self.bot.take_long("[[long: 5 | " + "y" * 200 + "; password=hunter2]]")[1][1]
+        self.assertEqual(len(found[0]), 60)
+        self.assertNotIn("hunter2", found[1])
+
+    def test_with_commit_and_reply_lines(self):
+        b = self.bot
+        lines_ = ["[[long: 40 | a]]", "[[commit]]", "[[reply: Yes | No]]"]
+        for order in itertools.permutations(lines_):
+            text, long_ = b.take_long("Done?\n" + "\n".join(order))
+            self.assertEqual(long_, (40, ["a"]))
+            if order.index("[[commit]]") < order.index("[[reply: Yes | No]]"):    # as for [[commit]] alone
+                head, commit = b.split_commit(text)
+                self.assertEqual((commit, b.split_reply(head)), (True, ("Done?", ["Yes", "No"])), order)
+                self.assertEqual(b.strip_reply("Done?\n" + "\n".join(order)), "Done?")
+
+    def test_only_top_level_text_counts(self):
+        progress = self.bot.Progress()
+        event = {"type": "assistant", "message": {"content": [{"type": "text", "text": "[[long: 40 | a]]"}]}}
+        progress.feed({**event, "parent_tool_use_id": "t"})
+        self.assertIsNone(progress.said)
+        progress.feed(event)
+        self.assertEqual(progress.said[:2], (40, ["a"]))
+        self.assertEqual(progress.text, "")
+
+
+class LongRunTests(FeatureCase):
+    def test_announced_and_never_seen(self):
+        self.start(old_state())
+        (self.tmp / "answer.txt").write_text("[[long: 40 | Secretstep; Build]]\nAll finished.")
+        self.message("scripted one")
+        answer = self.last("All finished.")
+        data = [d for d in self.buttons(answer) if d.startswith("dt:")][0]
+        self.press(data, text="x", message_id=answer["message_id_sent"])
+        self.press(f"use:{SID}")
+        self.message("/history")
+        self.said("(last")
+        self.press(f"export:{SID}")
+        document = self.wait(lambda: self.tg.of("sendDocument"), "export")[0]["body"]
+        self.assertNotIn("Secretstep", document)
+        self.assertEqual([t for t in self.tg.texts() if "Secretstep" in t or "[[long" in t], [])
+
+    def test_the_work_message_says_it_by_an_edit(self):
+        self.start(old_state())
+        self.message("announce slow")
+        self.said("Long work, about 40 min, 3 steps")
+        self.assertFalse([p for p in self.tg.of("sendMessage") if "Long work, about" in p["text"]])
+        (self.tmp / "release").touch()
+        self.said("answer to announce slow")
+
+
+class StepLineTests(InProcess, unittest.TestCase):
+    def test_compact_shows_one_counter(self):
+        b = self.bot
+        b.state["sessions"]["s"] = {"project": "demo", "title": "t", "created": 1, "updated": 1}
+        progress = b.Progress()
+        progress.stage = (2, 4, "work", "Claude")
+        progress.line = "#1 \u00b7 step 3 of 12 \u00b7 tasks 1 of 2"
+        self.assertNotIn("Stage 2 of 4", progress.body("s", "compact"))
+        progress.line = "#1 \u00b7 tasks 1 of 2"
+        self.assertIn("Stage 2 of 4", progress.body("s", "compact"))
+
+    """The one step line of the work message."""
+    TODOS = [("Look", "completed"), ("Fix", "in_progress"), ("Test", "pending")]
+
+    def test_sources_in_order(self):
+        step = self.bot.step_of
+        self.assertEqual(step((1, ["a", "b"]), self.TODOS), (2, 2, "b", ["a"]))
+        self.assertEqual(step(None, self.TODOS), (2, 3, "Fix", ["Look"]))
+        self.assertIsNone(step(None, []))
+
+    def test_no_step_is_invented(self):
+        found = self.bot.step_of(None, [("Look", "completed"), ("Fix", "pending")])
+        self.assertEqual(found[0], 0)
+        self.assertEqual(self.bot.step_text(found, 5, 78), "1 of 2 steps done")
+        progress = self.bot.Progress()
+        progress.said = (40, ["a", "b"], 0)
+        self.assertEqual(progress.step(), (None, 0))
+
+    def test_all_done(self):
+        found = self.bot.step_of(None, [("a", "completed")] * 7)
+        self.assertEqual(self.bot.step_text(found, 3, 78), "All 7 steps done")
+        self.assertEqual(self.bot.step_text(self.bot.step_of((2, ["a", "b"]), []), 3, 78), "All 2 steps done")
+
+    def test_time_belongs_to_the_step(self):
+        b, progress = self.bot, self.bot.Progress()
+        progress.tasks = {"1": ["Fix " * 30, "in_progress"]}
+        with mock.patch.object(b.time, "time", return_value=1000):
+            progress.began = 1000
+            self.assertEqual(progress.step()[1], 0)
+        with mock.patch.object(b.time, "time", return_value=1900):
+            progress.waited = 180
+            found, minutes = progress.step()
+        self.assertEqual(int(minutes), 12)
+        for size in (b.LINE, 2 * b.LINE - 2):
+            line = b.step_text(found, minutes, size)
+            self.assertLessEqual(len(line), size)
+            self.assertTrue(line.startswith("Step 1 of 1: Fix") and line.endswith("\u00b7 12 min"), line)
+
+    def progress(self, plan, todos, said, stage_):
+        progress = self.bot.progresses["s"] = self.bot.Progress()
+        progress.plan = (2, ["a long step name " * 5] * 4) if plan else None
+        progress.short, progress.line = "#3 \u00b7 tasks 1 of 2", "#3 \u00b7 step 2 of 4 \u00b7 tasks 1 of 2"
+        progress.tasks = {str(n): ["a long to-do " * 6, "in_progress"] for n in range(3)} if todos else {}
+        progress.said = (40, ["one", "two"], 0) if said else None
+        progress.stage = (2, 4, "working on it", "Claude") if stage_ else None
+        return progress
+
+    def test_never_two_counters(self):
+        for plan, todos, said, stage_ in itertools.product((False, True), repeat=4):
+            progress = self.progress(plan, todos, said, stage_)
+            if not (plan or todos):
+                progress.line = progress.short
+            text = progress.body("s", "normal")
+            seen = "\n".join(x for x in text.split("\n") if not x.startswith(self.bot.FOLD))
+            found = re.findall(r"\b\d+ of \d+\b", seen.replace("tasks 1 of 2", ""))
+            self.assertLessEqual(len(found), 1, seen)
+
+    def test_height_of_every_combination(self):
+        b, long_ = self.bot, "a very long name of something " * 6
+        for plan, todos, said, detail, open_ in itertools.product(
+                (False, True), (False, True), (False, True), ("normal", "compact", "detailed"), (False, True)):
+            progress = self.progress(plan, todos, said, True)
+            progress.note, progress.details, progress.usual = long_, open_, 1
+            progress.began = time.time() - 4000
+            progress.late, progress.signal = ("restart", time.time()), time.monotonic() - 700
+            progress.arrivals = [{"prompt": str(n), "line": f"{n} {long_}", "move": None} for n in range(3)]
+            b.queues["s"] = [long_, long_]
+            text = progress.body("s", detail)
+            self.assertLessEqual(b.height(b.progress_text("s", progress, text)), b.MAX_LINES, text)
+            seen = [x for x in text.split("\n") if not x.startswith(b.FOLD)]
+            self.assertTrue(seen[0].startswith("\u23f3 **"), text)
+            self.assertIn("2 messages waiting", "\n".join(seen), text)
+
+
+class WarnTests(InProcess, unittest.TestCase):
+    """Longer than planned or usual, and a usage pause that is near."""
+
+    def log(self, *entries):
+        b = self.bot
+        b.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        b.RUNS_FILE.write_text("".join(json.dumps({"time": 1, "role": "work", "outcome": "ok", **e}) + "\n"
+                                       for e in entries))
+
+    def test_usual_needs_twenty_runs_and_thirty_minutes(self):
+        self.log(*[{"seconds": 60}] * 19)
+        self.assertIsNone(self.bot.usual_work("work"))
+        self.log(*[{"seconds": 60}] * 20)
+        self.assertEqual(self.bot.usual_work("work"), 30)
+        self.log(*[{"seconds": 60 * 60}] * 3, *[{"seconds": 40 * 60 + 1}] * 27)
+        self.assertEqual(self.bot.usual_work("work"), 41)
+        self.assertIsNone(self.bot.usual_work("plan"))
+
+    def test_waiting_for_the_user_does_not_count(self):
+        self.log(*[{"seconds": 9000, "worked": 2400}] * 20)
+        self.assertEqual(self.bot.usual_work("work"), 40)
+
+    def test_said_beats_usual(self):
+        line = self.bot.long_line
+        self.assertEqual(line(65 * 60, (40, [], 0), 10), "Longer than planned: 65 min, planned 40")
+        self.assertEqual(line(60 * 60, (40, [], 0), 10), "")
+        self.assertEqual(line(65 * 60, None, 40), "Longer than usual: 65 min, usually up to 40")
+        self.assertEqual(line(65 * 60, None, None), "")
+
+    def test_pace_with_and_without_reliable_data(self):
+        pace, now = self.bot.limit_pace, 100_000
+        def of(before, used, ago=1200, reset=now + 9000, old_reset=None):
+            first = {"five_hour": (before, old_reset or reset, now - ago)}
+            return pace(first, {"five_hour": (used, reset, now)}, now)
+        self.assertEqual(of(0.5, 0.8)[:2], ("five_hour", 80))
+        self.assertAlmostEqual(of(0.5, 0.8)[2], now + 0.19 * 1200 / 0.3, delta=1)
+        self.assertIsNone(of(0.5, 0.8, ago=60))    # too short
+        self.assertIsNone(of(0.79, 0.8))    # too little growth
+        self.assertIsNone(of(0.5, 0.8, old_reset=now + 20000))    # a new window
+        self.assertIsNone(of(0.5, 0.8, reset=now + 100))    # the window ends first
+        self.assertIsNone(of(0.9, 0.92, reset=now + 100))
+        self.assertEqual(of(0.92, 0.92), ("five_hour", 92, None))
+
+    def test_an_old_reading_names_no_time_in_the_past(self):
+        now = 100_000
+        last = {"five_hour": (0.97, now + 9000, now - 300)}
+        self.assertEqual(self.bot.limit_pace({"five_hour": (0.8, now + 9000, now - 1200)}, last, now),
+                         ("five_hour", 97, None))
+
+    def test_pause_line(self):
+        b, progress = self.bot, self.bot.Progress()
+        b.state["limit_pause"] = {"five_hour": time.time() + 3600}
+        until = b.when(b.limit_until()).replace("today ", "")
+        self.assertIn(f"Limit reached: new messages wait until {until}", progress.body("s", "normal"))
+
+    def test_warnings_are_only_edits(self):
+        b, progress = self.bot, self.bot.Progress()
+        progress.usual, progress.began = 30, time.time() - 3600
+        with mock.patch.object(b, "send", side_effect=AssertionError("sent")):
+            self.assertIn("Longer than usual: 60 min, usually up to 30", progress.body("s", "compact"))
+
+
+class BusyPureTests(InProcess, unittest.TestCase):
+    def test_wait_text(self):
+        t = self.bot.wait_text
+        self.assertIsNone(t(0, 0, 5, False))
+        self.assertEqual(t(1, 1, 5, False), ("Passed on. Claude reads it at its next step.", "Passed on, not read yet"))
+        self.assertEqual(t(2, 2, 5, False),
+                         ("Passed on 2 messages. Claude reads them at its next step.", "2 messages passed on"))
+        self.assertEqual(t(3, 1, 5, False), ("3 messages waiting, 1 passed on",) * 2)
+        self.assertEqual(t(1, 0, 5, True), ("1 message waiting",) * 2)
+        self.assertEqual(t(2, 0, None, False), ("2 messages waiting",) * 2)
+        self.assertEqual(t(1, 0, 0, False), ("1 message waiting. It goes next by itself.", "1 message waiting"))
+        self.assertEqual(t(1, 0, 12, False), ("1 message waiting, busy for 12 min. It goes next by itself.",
+                                              "1 message waiting, busy 12 min"))
+        self.assertIn("They go next by themselves.", t(2, 0, 12, False)[0])
+
+    def test_why_not_now(self):
+        b = self.bot
+        sid = "s"
+        b.state["sessions"][sid] = {"project": "demo", "title": "t", "created": 1, "updated": 1}
+        progress = b.progresses[sid] = b.Progress()
+        progress.began, progress.channel = time.time(), mock.Mock(closed=False)
+        b.running[sid], b.state["running"][sid] = mock.Mock(), "work"
+        b.queues[sid], b.steps[sid] = ["two"], [["two", b.USER]]
+
+        def why(passing=False):
+            with b.lock:
+                return b.why_not_now(sid, passing)
+        self.assertEqual(why(), "")
+        self.assertEqual(why(passing=True), "")
+        b.state["passed"][sid] = [{"id": "a", "prompt": "two", "at": 1}]
+        self.assertEqual((why(passing=True), why()), ("Your message is not waiting any more.", ""))
+        b.state["passed"].clear()
+        starting = "Not now: the work is just starting or ending. Your message goes next."
+
+        def case(words, change, undo):
+            change()
+            self.assertEqual(why(), words)
+            undo()
+        case("Your message is not waiting any more.", lambda: b.queues.update(s=["/compact"]),
+             lambda: b.queues.update(s=["two"]))
+        case("The usage limit is reached. Your message waits.",
+             lambda: b.state.update(limit_pause={"five_hour": time.time() + 60}),
+             lambda: b.state.update(limit_pause={}))
+        case("First answer the question.", lambda: b.requests.update(r={"sid": sid}), b.requests.clear)
+        case("A command is running. Your message goes next.", lambda: b.state["running"].update(s="/compact"),
+             lambda: b.state["running"].update(s="work"))
+        case("A check is running. Your message goes next.", lambda: setattr(progress, "quiet", True),
+             lambda: setattr(progress, "quiet", False))
+        case("The autopilot is working. Your message goes next.", lambda: setattr(progress, "pilot", True),
+             lambda: setattr(progress, "pilot", False))
+        case(starting, lambda: setattr(progress, "began", None), lambda: setattr(progress, "began", time.time()))
+        case(starting, lambda: setattr(progress.channel, "closed", True),
+             lambda: setattr(progress.channel, "closed", False))
+        case("This work is just ending.", lambda: b.stopped.add(sid), b.stopped.clear)
+        case("Already on it.", lambda: b.state["now"].update(s=1), b.state["now"].clear)
+        case("Nothing is running any more.", lambda: b.progresses.pop(sid), lambda: b.progresses.update(s=progress))
+        b.state["sessions"].clear()
+        self.assertEqual(why(), "This chat is gone.")
 
 
 class StatusLineTests(FeatureCase):
@@ -3941,6 +4272,26 @@ class StatusLineTests(FeatureCase):
 
 
 class BackgroundTests(RequestCase):
+    def test_a_message_is_passed_on_during_background_work(self):
+        self.env = {**self.env, "EXIT_GRACE": "20"}
+        self.start(old_state())
+        self.message("background")
+        self.said("Still running in the background: dev server")
+        self.message("next")
+        data = self.wait(lambda: next(((i, b["callback_data"]) for i, m in self.tg.visible("bot")
+                                       for row in m["buttons"] for b in row
+                                       if b["callback_data"].startswith("pass:")), None), "Pass it on now")
+        with self.tg.cond:
+            labels = [b["text"] for row in self.tg.chat[data[0]]["buttons"] for b in row]
+        self.assertNotIn("\u270b Answer now", labels)
+        self.press(data[1], text="x", message_id=data[0])
+        self.said("answer to next")
+        self.assertNotIn("background finished", " ".join(self.tg.texts()))
+        (self.tmp / "task-done").touch()
+        self.said("background finished")
+        self.idle()
+        self.assertEqual(len(self.claude_calls()), 1)
+
     def test_answers_arrive_one_by_one(self):
         self.start(old_state())
         self.message("background")
@@ -4206,7 +4557,8 @@ class WorkTests(SettingsCase):
                      "report failures honestly", "Asking? One short sentence, no preamble"):
             self.assertIn(part, first)
         self.assertNotIn("README", first)
-        self.assertLess(len(ROADMAP_BLOCK.sub("", first).split()), 160)
+        self.assertLess(len(LONG_BLOCK.sub("", ROADMAP_BLOCK.sub("", first)).split()), 160)
+        self.assertLess(len(LONG_BLOCK.search(first)[0].split()), 65)
         self.assertIn("one per ```sh block", first)
         self.assertEqual(self.raw("two"), "two")
         self.tap(f"sv:{DEMO}:readme:yes", "sv:-:execmodel:default", "sv:-:execeffort:default")
@@ -6881,6 +7233,7 @@ class RoadmapFlowTests(RoadmapCase):
         self.assertEqual(call["roadmap"], [str(self.demo), str(self.tmp / "state" / "roadmap.json")])
         allow = json.loads(self.option(call, "--settings"))["permissions"]["allow"]
         self.assertTrue([r for r in allow if r.startswith("Bash(/usr/bin/python3 -I ") and "--roadmap *)" in r])
+        self.assertIn("<long-rules>", self.claude_calls(raw=True)[0]["prompt"])
         buttons = self.plan_message()
         self.assertEqual(self.task()["status"], "planned")
         start = self.one(buttons, "rmu:")
@@ -7641,7 +7994,7 @@ class ProgressPurePageTests(InProcess, unittest.TestCase):
             for b in range(0, 30, 7):
                 for c in range(0, 12, 3):
                     for d in (0, 1, 50):
-                        counts = {"green": a, "blue": b, "yellow": c, "white": d}
+                        counts = {"green": a, "blue": b, "yellow": c, "orange": a // 2, "white": d}
                         cells = bar(counts)
                         self.assertEqual(len(cells), 10, counts)
                         for colour, square in self.bot.BAR:
@@ -8491,8 +8844,9 @@ class ChoiceUnitTests(InProcess, unittest.TestCase):
             self.assertLessEqual(b.quotes(text), 1, text)
             self.assertTrue(text.startswith("\u23f3 **" + step[:2]), text)
             seen = [x for x in text.split("\n") if not x.startswith(b.FOLD)]
-            if stage:
-                self.assertTrue(any(x.startswith("Stage 4 of 4") for x in seen), text)
+            # The stage line comes last: in sight or in the quote. Beside a step line it is in Details only.
+            if stage and (details or not tasks or detail == "compact"):
+                self.assertIn("Stage 4 of 4", text)
             if said and not details:
                 self.assertTrue(any(f"{said - 1} \u27a1" in x for x in seen), text)
             self.assertEqual(sum("\u27a1" in x for x in text.split("\n")), said, text)
@@ -9919,6 +10273,200 @@ class RouterTests(RouterCase):
         self.page("No tasks yet")
 
 
+STATUS_PHRASES = ("\u0414\u0435\u043b\u0430\u0435\u0448\u044c?",
+                "\u0427\u0442\u043e \u0434\u0435\u043b\u0430\u0435\u0448\u044c?",
+                "\u0410 \u0447\u0442\u043e \u0442\u044b \u0441\u0435\u0439\u0447\u0430\u0441 \u0434\u0435\u043b\u0430\u0435\u0448\u044c?",
+                "\u042d\u0442\u0430 \u0441\u0435\u0441\u0441\u0438\u044f \u0437\u0430\u0432\u0438\u0441\u043b\u0430?",
+                "\u044d\u0442\u043e\u0442 \u0447\u0430\u0442 \u0437\u0430\u0432\u0438\u0441?",
+                "\u0417\u0430\u0432\u0438\u0441?",
+                "\u0421\u043a\u043e\u043b\u044c\u043a\u043e \u0447\u0430\u0442\u043e\u0432 \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442?",
+                "\u0415\u0449\u0451 \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0448\u044c?",
+                "WHAT ARE YOU DOING?!", "Hey Claude, what's running right now?", "Was machst du gerade?",
+                "H\xe4ngst du?")
+CLAUDE_PHRASES = ("\u0427\u0442\u043e \u0434\u0430\u043b\u044c\u0448\u0435?",
+                "\u0427\u0442\u043e \u0442\u044b \u0434\u0435\u043b\u0430\u0435\u0448\u044c \u0441 \u0442\u0435\u0441\u0442\u0430\u043c\u0438?",
+                "\u041f\u043e\u0447\u0435\u043c\u0443 \u0443\u043f\u0430\u043b \u0442\u0435\u0441\u0442",
+                "\u0414\u0435\u043b\u0430\u0435\u0448\u044c? \u0415\u0441\u043b\u0438 \u0434\u0430, \u0434\u043e\u0431\u0430\u0432\u044c \u0442\u0435\u0441\u0442",
+                "\u041f\u043e\u0441\u043c\u043e\u0442\u0440\u0438 \u043b\u043e\u0433\u0438. \u042d\u0442\u0430 \u0441\u0435\u0441\u0441\u0438\u044f \u0437\u0430\u0432\u0438\u0441\u043b\u0430?",
+                "why did the test fail", "what are you doing with the config file", "status of the build",
+                "continue", "warum steht der Test", "status\nand the log",
+                "status !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!", "/status", "claude",
+                "")
+
+
+class StatusAskPureTests(InProcess, unittest.TestCase):
+    """In process: which messages are status questions, and what the answer looks like."""
+
+    def setUp(self):
+        super().setUp()
+        (self.bot.PROJECTS / "demo").mkdir(parents=True)
+        self.bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    def test_every_phrase_counts(self):
+        for text in STATUS_PHRASES:
+            self.assertTrue(self.bot.asks_status(text), text)
+        for phrase in self.bot.STATUS_ASKS | self.bot.STATUS_THIS:
+            self.assertTrue(self.bot.asks_status(phrase.capitalize() + "?"), phrase)
+
+    def test_these_go_to_claude(self):
+        for text in CLAUDE_PHRASES:
+            self.assertFalse(self.bot.asks_status(text), text)
+
+    def test_the_model_cannot_take_a_question_for_content(self):
+        found = [{"kind": "status"}]
+        self.assertTrue(self.bot.model_status({"text": "how far are you with it"}, found))
+        for text in (CLAUDE_PHRASES[0], "word " * 13, "a\nb", "/status"):
+            self.assertFalse(self.bot.model_status({"text": text}, found), text)
+        self.assertFalse(self.bot.model_status({"text": "how far"}, [{"kind": "question"}]))
+        for text in ("what now?", "Was jetzt?"):    # their last word is a fill word
+            self.assertFalse(self.bot.model_status({"text": text}, found), text)
+        self.assertIn("is going is a question", self.bot.ROUTE_SYSTEM)
+
+    def test_text_of_many_chats_stays_within_ten_lines(self):
+        bot = self.bot
+        for n in range(14):
+            sid = bot.new_session("demo")
+            bot.state["interrupted"][sid] = "go on"
+        bot.state["current"] = None
+        text = bot.status_text()
+        self.assertTrue(text.startswith("**No chat works, 14 wait**"), text)
+        self.assertLessEqual(bot.height(text), bot.MAX_LINES, text)
+        self.assertEqual(bot.quotes(text), 1)
+
+    def test_the_autopilot_keeps_its_chat(self):
+        bot, left = self.bot, []
+        bot.pilot_leave = left.append
+        bot.notice = lambda *a, **k: None
+        bot.state["current"] = bot.new_session("demo")
+        bot.route({"text": "status", "message_id": 1})
+        self.assertEqual((left, len(bot.state["status_asked"])), ([], 1))
+
+    def test_only_the_newest_ten_are_kept(self):
+        bot = self.bot
+        bot.notice = lambda *a, **k: None
+        for n in range(13):
+            bot.answer_status({"text": f"status {n}"})
+        self.assertEqual([x["msg"]["text"] for x in bot.state["status_asked"].values()],
+                         [f"status {n}" for n in range(3, 13)])
+
+
+class StatusAskTests(RouterCase):
+    """The bot answers a status question itself."""
+
+    def asked_bot(self, count=1):
+        return self.wait(lambda: len(self.state()["status_asked"]) >= count and self.button("sq:"), "answer")
+
+    def untouched(self):
+        self.sync()
+        self.assertEqual((self.claude_calls(), self.asked()), ([], []))
+
+    def test_answered_without_claude_and_model(self):
+        self.begin()
+        self.say(STATUS_PHRASES[0])
+        self.asked_bot()
+        self.said("No chat works and none waits.")
+        self.untouched()
+        sent = [p for m, p in self.tg.calls if m == "sendMessage" and "No chat works" in p["text"]]
+        self.assertTrue(sent[-1].get("disable_notification"))
+
+    def test_while_the_chat_works(self):
+        self.begin({"keep busy": [to("s2")]})
+        self.say("slow keep busy with this long task for a while")
+        self.wait(self.claude_calls, "running")
+        calls = len(self.asked())
+        self.say(STATUS_PHRASES[3])
+        self.asked_bot()
+        self.said("Working for")
+        self.assertEqual((len(self.claude_calls()), len(self.asked()), self.state()["queues"]), (1, calls, {}))
+        (self.tmp / "release").touch()
+
+    def test_ask_claude_hands_it_on_once(self):
+        self.begin({"status": [to("s2")]})
+        self.say("status")
+        data = self.asked_bot()
+        self.untouched()
+        self.press(data, text="x")
+        self.assertEqual(self.got(1)[0], (self.DEMO_SID, "status"))
+        self.press(data, text="x")
+        self.sync()
+        self.assertEqual((len(self.claude_calls()), self.state()["status_asked"]), (1, {}))
+
+    def test_a_reply_asks_about_its_chat(self):
+        self.begin({"about other": [to("s1")]})
+        self.say("something about other things entirely")
+        self.got(1)
+        answer = self.wait(lambda: next((i for i, m in self.tg.visible("bot")
+                                         if "answer to something" in m["text"]), None), "answer")
+        self.say("status", reply_to_message={"message_id": answer, "text": "earlier"})
+        self.asked_bot()
+        self.assertEqual(list(self.state()["status_asked"].values())[0]["sid"], self.OTHER_SID)
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_the_model_may_say_status(self):
+        self.begin({"how far": [to("s1", kind="status")]})
+        self.say("tell me how far you are with everything")
+        self.asked_bot()
+        self.sync()
+        self.assertEqual((self.claude_calls(), len(self.asked())), ([], 1))
+        self.assertIsNone(list(self.state()["status_asked"].values())[0]["sid"])
+
+    def test_the_model_unsure_or_long_goes_to_claude(self):
+        self.begin({"how far": [to("s1", kind="status")]})
+        self.say("how far " + "and more words " * 6)
+        self.got(1)
+        self.assertEqual(self.state()["status_asked"], {})
+
+    def test_what_is_next_goes_to_claude(self):
+        self.begin({CLAUDE_PHRASES[0]: [to("s2", kind="status")]})
+        self.say(CLAUDE_PHRASES[0])
+        self.assertEqual(self.got(1)[0], (self.DEMO_SID, CLAUDE_PHRASES[0]))
+        self.assertEqual(self.state()["status_asked"], {})
+
+    def test_an_open_question_takes_the_text(self):
+        self.begin({"askone": [to("s2")]})
+        self.say("askone before you go on")
+        self.said("Which colour?")
+        self.say("status")
+        self.got(1)
+        self.assertEqual(self.state()["status_asked"], {})
+
+    def test_a_typed_input_wins(self):
+        self.begin(input={"kind": "session", "sid": self.DEMO_SID, "until": time.time() + 600})
+        self.say("status")
+        self.wait(lambda: self.state()["sessions"][self.DEMO_SID]["title"] == "status", "renamed")
+        self.assertEqual(self.state()["status_asked"], {})
+
+    def test_buttons_of_an_answer_stay(self):
+        replies = {self.DEMO_SID: {"token": "t", "labels": ["Red", "Blue"], "message_id": None, "rows": []}}
+        self.begin(replies=replies)
+        self.say("status")
+        self.asked_bot()
+        self.assertEqual(list(self.state()["replies"]), [self.DEMO_SID])
+
+    def test_a_label_of_an_open_button_goes_to_claude(self):
+        replies = {self.DEMO_SID: {"token": "t", "labels": ["Status"], "message_id": None, "rows": []}}
+        self.begin({"status": [to("s2")]}, replies=replies)
+        self.say("status")
+        self.got(1)
+        self.assertEqual(self.state()["status_asked"], {})
+
+    def test_a_waiting_file_wins(self):
+        self.tg.files = {"files/a": b"a"}
+        self.begin({"status": [to("s2")]})
+        self.say(photo=[{"file_id": "a"}])
+        self.wait(lambda: any("Got it" in t for t in self.tg.texts()), "file waits")
+        self.say("status")
+        self.assertEqual(self.got(1)[0][0], self.DEMO_SID)
+        self.assertEqual(self.state()["status_asked"], {})
+
+    def test_with_the_router_off(self):
+        self.env = {"ROUTE_MODEL": "off"}
+        self.begin()
+        self.say("status")
+        self.asked_bot()
+        self.untouched()
+
+
 class WorkMessageTests(TidyCase):
     def work(self):
         return [(i, m) for i, m in self.tg.visible("bot") if m["text"].startswith("\u23f3 ")]
@@ -9929,7 +10477,7 @@ class WorkMessageTests(TidyCase):
     def test_short_and_details_belong_to_one_run(self):
         self.begin()
         self.message("slow tools")
-        ident, shown = self.until(self.shows("1 of 2 to-dos done"), "work message")
+        ident, shown = self.until(self.shows("Step 2 of 2"), "work message")
         self.assertLessEqual(len(shown["text"].split("\n")), 4)
         self.assertTrue(shown["silent"])
         self.press(f"progress:{SID}", message_id=ident)
@@ -9942,7 +10490,7 @@ class WorkMessageTests(TidyCase):
         self.done()
         (self.tmp / "release").unlink()
         self.message("slow tools")
-        _, shown = self.until(self.shows("1 of 2 to-dos done"), "next run")
+        _, shown = self.until(self.shows("Step 2 of 2"), "next run")
         self.assertNotIn("Running: curl", shown["text"])
         self.assertEqual(self.state()["progress"], "normal")
         self.press("progress:gone")
@@ -9960,6 +10508,525 @@ class WorkMessageTests(TidyCase):
         moved = self.until(self.shows("1 message waiting"), "count")[0]
         self.assertGreater(moved, ident)
         self.until(lambda: len(self.work()) == 1, "only one")
+
+
+class BusyMessageTests(TidyCase):
+    """A message while the chat works: the work message comes down and offers to answer it now."""
+
+    def work(self, part="\u23f3 "):
+        def found():
+            return next(((i, m) for i, m in reversed(self.tg.visible("bot"))
+                         if m["text"].startswith("\u23f3 ") and part in m["text"]), None)
+        return self.until(found, f"work message with {part!r}")[1]
+
+    def rows(self, message):
+        return [[b["text"] for b in row] for row in message["buttons"]]
+
+    CHOICE = [["\u270b Answer now", "\U0001f4e8 Pass it on now"], ["\u26d4 Stop", "\U0001f50e Details"]]
+    PLAIN = [["\u26d4 Stop", "\U0001f50e Details"]]
+
+    def test_the_message_comes_down_with_two_choices(self):
+        self.begin()
+        self.message("slow one")
+        self.work()
+        self.assertEqual(self.rows(self.work()), self.PLAIN)
+        sent = len(self.tg.of("sendMessage"))
+        self.message("two")
+        shown = self.work("1 message waiting")
+        self.assertTrue(shown["silent"])
+        self.until(lambda: self.rows(self.work("1 message waiting")) == self.CHOICE, "the choice")
+        self.assertEqual(len(self.tg.of("sendMessage")), sent + 1)
+
+    def test_no_buttons_without_a_waiting_message(self):
+        self.begin()
+        self.message("slow one")
+        time.sleep(0.6)
+        self.assertEqual(self.rows(self.work()), self.PLAIN)
+
+    def test_no_buttons_while_a_question_is_open(self):
+        self.begin()
+        asked_ = self.ask_for("askperm linger", "Run this command?")
+        self.message("two")
+        self.said("Saved for later. First answer the question above.")
+        self.assertNotIn(["\u270b Answer now"], self.rows(self.work()))
+        self.answer(asked_, "✅ Allow")
+        self.until(lambda: self.rows(self.work("1 message waiting")) == self.CHOICE, "after the answer")
+
+    def test_a_command_alone_has_no_buttons(self):
+        self.begin()
+        self.message("slow one")
+        self.work()
+        self.message("/init")
+        self.work("1 message waiting")
+        time.sleep(0.5)
+        self.assertEqual(self.rows(self.work()), self.PLAIN)
+
+
+    def test_waiting_for_a_place_keeps_run_first(self):
+        self.env = {**self.env, "MAX_PARALLEL": "1"}
+        self.begin()
+        self.message("slow one")
+        self.work()
+        self.press(f"use:{sid_of(9)}")
+        self.message("hello")
+        shown = self.work("Waiting until another task is done")
+        self.message("and more")
+        shown = self.work("1 message waiting")
+        self.assertEqual(self.rows(shown), [["\u26d4 Stop", "\u23eb Run first"]])
+
+
+class PassRoutedTests(RouterCase):
+    def test_wrong_chat_after_it_was_read(self):
+        self.begin({"busy": [to("s1")], "alpha": [to("s1")]})
+        self.say("slow busy message for the other project")
+        self.wait(self.claude_calls, "running")
+        self.say("alpha message for the other project")
+        sid = self.OTHER_SID
+        self.wait(self.button_in_chat(f"pass:{sid}"), "Pass it on now")
+        self.press(f"pass:{sid}", text="x")
+        self.wait(lambda: self.state()["passed"], "passed")
+        (self.tmp / "release").touch()
+        move = next(k for k, v in self.state()["moves"].items() if v["msgs"][0]["text"].startswith("alpha"))
+        self.assertIn(f"rw:{move}", self.details("answer to slow busy"))
+
+
+class BusyRoutedTests(RouterCase):
+    def test_wrong_chat_replaces_details(self):
+        self.begin({"busy": [to("s1")], "alpha": [to("s1")]})
+        self.say("slow busy message for the other project")
+        self.wait(self.claude_calls, "running")
+        self.say("alpha message for the other project")
+        wanted = [["\u270b Answer now", "\U0001f4e8 Pass it on now"], ["\u26d4 Stop", "\u21a9\ufe0f Wrong chat"]]
+        self.wait(lambda: any([[b["text"] for b in row] for row in m["buttons"]] == wanted
+                              for _, m in self.tg.visible("bot")), "Wrong chat instead of Details")
+
+
+class AnswerNowPureTests(InProcess, unittest.TestCase):
+    def test_order(self):
+        order, again = self.bot.behind_answer, self.bot.GO_ON
+        self.assertEqual(order(["a", "commit it", "b"], ["a", "b"], again), ["a", "b", again, "commit it"])
+        self.assertEqual(order([again, "a"], ["a"], again), ["a", again])    # never two of them
+        self.assertEqual(order(["a", again], ["a"], "first words"), ["a", "first words", again])
+        self.assertEqual(order([], [], again), [again])
+
+    def test_wrong_chat_takes_the_interrupted_work_along(self):
+        b = self.bot
+        go_on = {"prompt": b.GO_ON, "move": "m1", "line": "x", "keep": True}
+        b.state["sessions"]["s"] = {"project": "demo", "title": "t", "created": 1, "updated": 1}
+        b.queues["s"], b.arrivals["s"] = [b.GO_ON, "later"], [dict(go_on)]
+        self.assertIn("Its changes stay", b.undo_route("s", [{"text": "A"}], "m1"))
+        self.assertEqual((b.queues["s"], b.arrivals["s"]), (["later"], []))
+        b.state["jobs"], b.arrivals["s"] = [{"id": "j", "sid": "s", "kind": "limit", "prompt": b.GO_ON, "at": 1}], \
+            [dict(go_on)]
+        b.undo_route("s", [{"text": "A"}], "m1")
+        self.assertEqual(b.state["jobs"], [])
+        progress = b.progresses["s"] = b.Progress()
+        progress.arrivals, b.state["running"]["s"] = [dict(go_on)], b.GO_ON
+        with mock.patch.object(b, "end_task") as ended:
+            b.undo_route("s", [{"text": "A"}], "other")
+            ended.assert_not_called()
+            self.assertIn("Its changes stay", b.undo_route("s", [{"text": "A"}], "m1"))
+            ended.assert_called_once_with("s")
+
+    def test_the_question_of_wrong_chat_keeps_the_move(self):
+        b = self.bot
+        b.state["moves"]["m1"] = {"sid": "s", "msgs": [{"text": "A"}], "by": "rule"}
+        with mock.patch.object(b, "route_question") as asked, mock.patch.object(b, "route_options", return_value=[]):
+            b.wrong_place("m1")
+        self.assertEqual(asked.call_args.kwargs["move"], "m1")
+
+    def test_a_kept_place_is_not_waited_for(self):
+        b = self.bot
+        b.state["usage"] = {}
+        b.slots.update(["kept", *map(str, range(b.MAX_PARALLEL))])    # no free place
+        progress = b.Progress()
+        progress.place = {"step": b.USER, "since": time.time()}
+        self.assertTrue(b.take_slot("kept", progress))
+        self.assertFalse(progress.waiting)
+
+    def test_it_never_counts_as_a_failure(self):
+        now = time.time()
+        lines = [json.dumps({"time": now - 1, "role": "work", "outcome": o, "seconds": n, "model": "opus"})
+                 for o, n in (("ok", 100), ("interrupted", 5000))]
+        found = self.bot.run_stats(lines, 7, now)
+        work = found["work"]
+        self.assertEqual((work["runs"], work["ok_percent"], work["errors"], work["stopped"], work["median_minutes"]),
+                         (2, 100, 0, 0, 1.7))
+
+    def test_go_on_text_is_never_shown(self):
+        b = self.bot
+        self.assertEqual(b.visible("two" + b.INTERRUPTED), "two")
+        self.assertEqual(b.visible("two\n\n<git-rules>\nx\n</git-rules>" + b.INTERRUPTED), "two")
+        self.assertIn(b.GO_ON, b.RESUMES)
+        self.assertEqual(b.previews([b.GO_ON + b.INTERRUPTED])[0][:12], "\u2022 Go on with")
+        self.assertIsNone(b.wait_text(0, 0, 1, False))
+
+
+class AnswerNowHeldTests(InProcess, unittest.TestCase):
+    """In process: the interrupted work waits for the end of a usage pause."""
+
+    def test_messages_go_ahead_of_the_work_in_their_order(self):
+        bot = self.bot
+        (bot.PROJECTS / "demo").mkdir(parents=True)
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        bot.say_held = lambda *a: None
+        sid = bot.new_session("demo")
+        bot.state["limit_pause"]["five_hour"] = time.time() + 3600
+        with bot.lock:
+            self.assertFalse(bot.cut_for_answer(sid))
+            bot.add_job(sid, bot.limit_until(), "first", "limit", step=bot.USER)
+            bot.add_job(sid, bot.limit_until() + 0.001, bot.GO_ON, "limit", step=bot.TASK)
+        for text in ("second", "third"):
+            bot.submit(sid, text)
+        bot.submit(sid, "of the bot", announce=False, origin="bot")
+        with bot.lock:
+            self.assertEqual([j["prompt"] for j in bot.limit_jobs(sid)],
+                             ["first", "second", "third", bot.GO_ON, "of the bot"])
+            self.assertTrue(bot.cut_for_answer(sid))
+
+
+class AnswerNowTests(TidyCase):
+    """The tap ends the run; the waiting messages are answered, then the work goes on."""
+
+    def calls(self, count):
+        return self.wait(lambda: len(self.claude_calls()) >= count and self.claude_calls(), f"{count} runs", 30)
+
+    def words(self):
+        return [c["prompt"].split("\n\n<")[0] for c in self.claude_calls()]
+
+    def button_now(self):
+        def found():
+            return next(((i, b["callback_data"]) for i, m in reversed(self.tg.visible()) for row in m["buttons"]
+                         for b in row if b["callback_data"].startswith("now:")), None)
+        return self.until(found, "Answer now")
+
+    def busy_with(self, *messages, first="slow one"):
+        self.begin()
+        self.message(first)
+        self.calls(1)
+        for text in messages:
+            self.message(text)
+        self.said(f"{len(messages)} message{'s' if len(messages) > 1 else ''} waiting")
+        return self.button_now()
+
+    def tap(self, button):
+        self.press(button[1], text="x", message_id=button[0])
+
+    def toasted(self, text):
+        return self.wait(lambda: any(p.get("text") == text for p in self.tg.of("answerCallbackQuery")), text)
+
+    def outcomes(self):
+        return [json.loads(x)["outcome"] for x in (self.tmp / "state" / "runs.jsonl").read_text().splitlines()]
+
+    def test_message_first_then_the_work_goes_on(self):
+        go_on = "Go on with the work the user interrupted"
+        self.tap(self.busy_with("two"))
+        self.said(f"answer to {go_on}")
+        self.done()
+        self.assertEqual(self.words()[:2], ["slow one", "two"])
+        self.assertTrue(self.words()[2].startswith(go_on))
+        self.assertEqual(["<user-interrupted>" in c["prompt"] for c in self.claude_calls()], [False, True, False])
+        self.assertEqual(self.outcomes(), ["interrupted", "ok", "ok"])
+        ringing = [p["text"] for p in self.tg.of("sendMessage") if not p.get("disable_notification")]
+        self.assertEqual(len(ringing), 2, ringing)
+        self.assertFalse([t for t in self.tg.texts() if "Stopped" in t])
+        self.assertEqual(self.state()["now"], {})
+
+    def test_two_taps_do_it_once(self):
+        (self.tmp / "stubborn").touch()
+        button = self.busy_with("two")
+        self.tap(button)
+        self.tap(button)
+        self.toasted("Already on it.")
+        self.calls(3)
+        self.done()
+        self.assertEqual(len(self.claude_calls()), 3)
+
+    def test_the_whole_queue_goes_first(self):
+        self.tap(self.busy_with("two", "three"))
+        calls = self.calls(3)
+        self.assertTrue(calls[1]["prompt"].startswith("2 messages from the user"))
+        self.assertTrue(calls[2]["prompt"].startswith("Go on with"))
+
+    def test_a_later_message_goes_before_the_rest_of_the_work(self):
+        self.tap(self.busy_with("two slow"))
+        self.calls(2)
+        self.message("three")
+        self.said("The interrupted work goes on afterwards.")
+        self.said("1 message waiting")
+        (self.tmp / "release").touch()
+        self.calls(4)
+        self.done()
+        self.assertEqual(self.words()[:3], ["slow one", "two slow", "three"])
+        self.assertTrue(self.words()[3].startswith("Go on with"))
+        self.assertIn("<user-interrupted>", self.claude_calls()[2]["prompt"])
+
+    def test_a_work_that_never_arrived_is_sent_itself(self):
+        self.tap(self.busy_with("two", first="unread one"))
+        self.said("answer to unread one")
+        self.done()
+        self.assertEqual(self.words(), ["unread one", "two", "unread one"])
+        self.assertNotIn("<user-interrupted>", self.claude_calls()[1]["prompt"])
+
+    def test_stop_after_the_tap(self):
+        (self.tmp / "stubborn").touch()
+        self.tap(self.busy_with("two"))
+        self.said("Stopping for your message")
+        self.message("/stop")
+        self.sync()
+        (self.tmp / "release").touch()
+        self.said("Stopped. 1 waiting message dropped. The interrupted work does not go on.")
+        self.done()
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertEqual(self.state()["now"], {})
+
+    def test_stop_during_the_answer(self):
+        self.tap(self.busy_with("two slow"))
+        self.calls(2)
+        self.message("/stop")
+        self.said("Stopped. The interrupted work does not go on.")
+        self.done()
+        self.assertEqual(len(self.claude_calls()), 2)
+
+    def test_a_restart_keeps_the_order(self):
+        (self.tmp / "stubborn").touch()
+        self.tap(self.busy_with("two"))
+        self.wait(lambda: self.state()["now"], "tap saved")
+        self.restart()
+        self.said("A restart interrupted this chat. Waiting messages kept: 1.")
+        self.wait(lambda: not self.state()["now"], "mark gone")    # saved just after the message
+        self.assertEqual(self.state()["interrupted"][SID], ["two", GO_ON])
+        (self.tmp / "stubborn").unlink()
+        (self.tmp / "release").touch()
+        self.press(f"cont:{SID}", text="x")
+        self.calls(3)
+        self.done()
+        self.assertEqual(self.words()[1:], ["two", GO_ON])
+
+    def test_late_tap(self):
+        self.begin()
+        self.message("one")
+        self.said("answer to one")
+        self.done()
+        self.press(f"now:{SID}", text="x")
+        self.toasted("Nothing is running any more.")
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_held_by_the_limit(self):
+        self.begin()
+        self.message("slow usage99")
+        self.calls(1)
+        self.wait(lambda: self.state()["limit_pause"], "limit known")
+        self.message("two")
+        self.said("1 message waiting")
+        self.press(f"now:{SID}", text="x")
+        self.toasted("The usage limit is reached. Your message waits.")
+        self.assertFalse([d for _, m in self.tg.visible() for row in m["buttons"] for b in row
+                          for d in [b["callback_data"]] if d.startswith("now:")])
+        self.assertEqual(self.state()["now"], {})
+
+    def test_marks_of_an_old_state(self):
+        self.start(old_state(whatsnew=VERSION, now="broken"))
+        self.message("one")
+        self.said("answer to one")
+        self.assertEqual(self.state()["now"], {})
+
+
+class PassOnPureTests(InProcess, unittest.TestCase):
+    def chat(self):
+        b = self.bot
+        b.state["sessions"]["s"] = {"project": "demo", "title": "t", "created": 1, "updated": 1}
+        return b
+
+    def waiting(self, *prompts):
+        b = self.bot
+        b.queues["s"] = list(prompts)
+        b.steps["s"] = [[p, b.USER] for p in prompts]
+
+    def test_what_can_be_passed_on(self):
+        b = self.chat()
+
+        def found():
+            with b.lock:
+                return b.passable("s")
+        self.waiting("one", "[Term bot result]\nx", "two", "one", "/compact", "three")
+        self.assertEqual(found(), ["one", "two", "one"])    # in their order, none behind a command
+        b.state["passed"]["s"] = [{"id": "a", "prompt": "one", "at": 1}]
+        self.assertEqual(found(), ["two", "one"])    # not twice
+        self.waiting(b.TERM_PREFIX + "x", b.GO_ON)
+        self.assertEqual(found(), [])
+
+    def test_evidence(self):
+        b = self.chat()
+        entries = [{"id": str(n), "prompt": f"m{n}"} for n in range(5)] + [{"id": "5", "prompt": "work"}]
+        transcript = [
+            {"type": "attachment", "attachment": {"type": "queued_command", "prompt": "m0", "source_uuid": "0"}},
+            {"type": "user", "uuid": "1", "message": {"content": "other"}},
+            {"type": "user", "uuid": "x", "message": {"content": "m2"}},    # the same words are no proof
+            {"type": "queue-operation", "operation": "enqueue", "content": "m3", "uuid": "3"},
+            {"type": "user", "message": {"content": "work"}}]
+        with mock.patch.object(b, "transcript_entries", return_value=transcript):
+            self.assertEqual(b.received("s", entries, 0), {"0", "1"})
+            self.assertEqual(b.received("s", entries, None), {"0", "1"})
+        with mock.patch.object(b, "transcript_entries", side_effect=OSError("gone")):
+            self.assertEqual(b.received("s", entries, 0), set())
+
+    def test_two_equal_messages_need_two_proofs(self):
+        b = self.chat()
+        for read, left in (("a", ["ok"]), ("ab", [])):
+            b.queues["s"] = ["ok", "ok"]
+            b.state["passed"]["s"] = [{"id": x, "prompt": "ok", "at": 1} for x in "ab"]
+            transcript = [{"type": "user", "uuid": x, "message": {"content": "ok"}} for x in read]
+            with mock.patch.object(b, "transcript_entries", return_value=transcript):
+                b.settle_passed("s")
+            self.assertEqual((b.queues.get("s", []), "s" in b.state["passed"]), (left, False))
+
+    def test_write_after_close_says_no(self):
+        channel = self.bot.Channel(mock.Mock())
+        self.assertTrue(channel.prompt("a", "id"))
+        channel.close()
+        self.assertFalse(channel.prompt("b", "id"))
+
+    def test_undo_of_a_passed_message(self):
+        b = self.chat()
+        self.waiting("two")
+        b.state["passed"]["s"] = [{"id": "a", "prompt": "two", "at": 1}]
+        self.assertIn("Its changes stay", b.undo_route("s", [{"text": "two"}]))
+        self.assertEqual((b.queues.get("s"), b.state["passed"].get("s")), (None, []))
+
+
+class PassOnTests(TidyCase):
+    """The waiting messages go to Claude while it works; they leave the queue once it has them."""
+    env = {"PASS_GRACE": "0.6"}
+    calls, words, busy_with = AnswerNowTests.calls, AnswerNowTests.words, AnswerNowTests.busy_with
+    button_now, tap, toasted = AnswerNowTests.button_now, AnswerNowTests.tap, AnswerNowTests.toasted
+
+    def pass_on_now(self):
+        def found():
+            return next(((i, b["callback_data"]) for i, m in reversed(self.tg.visible()) for row in m["buttons"]
+                         for b in row if b["callback_data"].startswith("pass:")), None)
+        self.tap(self.until(found, "Pass it on now"))
+        self.toasted("Passed on.")
+
+    def passed(self, *messages, first="slow one"):
+        self.busy_with(*messages, first=first)
+        self.pass_on_now()
+
+    def release(self):
+        (self.tmp / "release").touch()
+
+    def lines(self):
+        try:
+            return [json.loads(x) for x in (self.tmp / "passed.log").read_text().splitlines()]
+        except OSError:
+            return []
+
+    def nothing_waits(self):
+        self.done()
+        state = self.state()
+        self.assertEqual((state["queues"], state["passed"], state["running"]), ({}, {}, {}))
+
+    def test_read_during_the_work(self):
+        self.passed("two")
+        self.said("Passed on. Claude reads it at its next step.")
+        self.assertEqual(list(self.state()["queues"].values()), [["two"]])    # not confirmed yet
+        self.release()
+        self.said("answer to slow one + two")
+        self.nothing_waits()
+        self.assertEqual(len(self.claude_calls()), 1)
+        self.assertIn("Read during the work", self.opened("answer to slow one"))
+
+    def test_read_after_the_answer(self):
+        self.passed("two", first="slow lateread")
+        self.release()
+        self.said("answer to two")
+        self.said("answer to slow lateread")
+        self.nothing_waits()
+        self.assertEqual(len(self.claude_calls()), 1)
+        ringing = [p["text"] for p in self.tg.of("sendMessage") if not p.get("disable_notification")]
+        self.assertEqual(len(ringing), 2, ringing)
+
+    def test_not_read_goes_next(self):
+        self.passed("two", first="slow deaf")
+        self.release()
+        self.said("answer to two")
+        self.nothing_waits()
+        self.assertEqual(self.words(), ["slow deaf", "two"])
+
+    def test_stop_drops_it(self):
+        self.passed("two")
+        self.message("/stop")
+        self.said("Stopped. 1 waiting message dropped.")
+        self.nothing_waits()
+        self.assertEqual(len(self.claude_calls()), 1)
+
+    def test_answer_now_after_it(self):
+        self.passed("two")
+        self.tap(self.button_now())
+        self.calls(3)
+        self.done()
+        self.assertEqual(self.words()[:2], ["slow one", "two"])
+        self.assertTrue(self.words()[2].startswith("Go on with"))
+        self.assertEqual(self.state()["passed"], {})
+
+    def test_a_command_is_not_passed_on(self):
+        self.passed("two", "/init", "three")
+        self.release()
+        self.said("answer to slow one + two")
+        self.calls(2)
+        self.done()
+        self.assertEqual([x["message"]["content"].split("\n\n<")[0] for x in self.lines()], ["two"])
+        self.assertEqual(self.words()[1], "/init")
+
+    def test_two_messages_keep_their_order(self):
+        self.passed("two", "three")
+        self.said("Passed on 2 messages.")
+        self.release()
+        self.said("answer to slow one + two + three")
+        self.nothing_waits()
+        self.assertEqual(len({x["uuid"] for x in self.lines()}), 2)
+
+    def test_the_style_goes_with_it(self):
+        self.start(old_state(whatsnew=VERSION, style="improve"))
+        self.message("slow one")
+        self.calls(1)
+        self.message("two")
+        self.pass_on_now()
+        self.release()
+        self.said("answer to slow one + two")
+        self.assertIn('<prompt-style name="', self.lines()[0]["message"]["content"])
+
+    def test_a_restart_repeats_nothing(self):
+        self.passed("two", first="slow silentread")
+        self.release()
+        self.wait(self.lines, "read")
+        transcript = self.tmp / "home" / ".claude" / "projects" / "fake" / f"{SID}.jsonl"
+        self.wait(lambda: "queued_command" in transcript.read_text(), "noted")
+        (self.tmp / "release").unlink()
+        self.restart()
+        self.said("A restart interrupted this chat.")
+        state = self.state()
+        self.assertEqual((state["passed"], len(state["interrupted"][SID])), ({}, 1))
+        self.assertNotIn("two", state["interrupted"][SID])
+        (self.tmp / "speak").touch()
+
+    def test_a_restart_loses_nothing(self):
+        self.passed("two", first="slow deaf")
+        self.restart()
+        self.said("A restart interrupted this chat. Waiting messages kept: 1.")
+        state = self.state()
+        self.assertEqual((state["passed"], state["interrupted"][SID][1:]), ({}, ["two"]))
+
+    def test_history_shows_it(self):
+        self.passed("two")
+        self.release()
+        self.said("answer to slow one + two")
+        self.done()
+        self.message("/history")
+        shown = self.wait(lambda: next((t for t in self.tg.texts() if "(last " in t), None), "history")
+        self.assertIn("\U0001f464 two", shown)
+        self.assertEqual(shown.count("\U0001f464 slow one"), 1)    # its replay adds nothing
+        self.assertIn("(last 2 of 2)", shown)
 
 
 class WorkUndoTests(RouterCase):
@@ -10240,6 +11307,7 @@ class VerifyTests(TaskFlowCase):
         self.said("1 of 1 points")
         check = self.claude_calls()[-1]
         self.assertIn("Check task #1", check["prompt"])
+        self.assertNotIn("<long-rules>", self.claude_calls(raw=True)[-1]["prompt"])
         settings = json.loads(check["args"][check["args"].index("--settings") + 1])
         for rule in ("Edit", "Write", "Bash(git commit *)", "Bash(git push *)", "Bash(git stash *)",
                      "Bash(git reset *)", "Bash(git checkout *)", "Bash(git cherry-pick *)"):
@@ -11813,16 +12881,18 @@ class FlowCountTests(CardCase):
     MAX_SENDS = 7
     MAX_RINGS = 3
 
-    def planned(self, verdict):
+    def planned(self, verdict, words=""):
         self.repo()
         (self.tmp / "flow").touch()
         self.begin()
-        self.add_task(f"roadmapplan:1 taskdone:1 verdict:1:{verdict}")
+        self.add_task(f"{words}roadmapplan:1 taskdone:1 verdict:1:{verdict}")
         self.said("Saved as #1")    # it belongs to adding the task: not counted
         mark = len(self.tg.history)
         self.tap(f"rmp:{DEMO}:1")
         self.noted("Plan for #1")
         self.idle()
+        if words:
+            (self.tmp / "release").unlink(missing_ok=True)    # the work run waits for it
         self.tap_card("Plan for #1", "rmu:")
         return mark
 
@@ -11830,7 +12900,8 @@ class FlowCountTests(CardCase):
         return {p["message_id_sent"] for m, p in self.tg.history
                 if m == "sendMessage" and "keyboard" in p.get("reply_markup", {})}
 
-    def counted(self, mark, most_rings):
+    def counted(self, mark, most_rings, answer=None):
+        """answer: of a message sent meanwhile; it is the one message more, work messages aside."""
         self.said("is done.")
         self.wait(lambda: self.check()[1].get("phase") == "done" and not self.state()["running"], "done", timeout=20)
         self.idle()
@@ -11841,6 +12912,10 @@ class FlowCountTests(CardCase):
         sent = [p for m, p in history if m == "sendMessage"]
         lines = [p for p in sent if "keyboard" in p.get("reply_markup", {}) and p.get("disable_notification")]
         sent = [p for p in sent if p not in lines[:gone]]
+        if answer:
+            added = [p for p in sent if answer in p["text"]]
+            self.assertEqual(len(added), 1, [p["text"][:90] for p in sent])
+            sent = [p for p in sent if p is not added[0] and not p["text"].startswith("\u23f3")]
         rang = [p for p in sent if not p.get("disable_notification")]
         found = "\n".join(f"{'ring' if p in rang else '    '} {p['text'][:90]!r}" for p in sent)
         print(f"\nFLOW sends={len(sent)} rings={len(rang)}\n{found}")
@@ -11861,6 +12936,18 @@ class FlowCountTests(CardCase):
         self.idle()
         self.tap_card("Please check", "tk:")    # "Correct, commit and push"
         self.counted(mark, 3)
+
+    def test_messages_with_a_waiting_message(self):
+        (self.tmp / "release").touch()    # planning is not held
+        mark = self.planned("ok", "slow ")
+        self.wait(lambda: len(self.claude_calls()) == 2, "work run", 20)
+        self.message("and one more thing")
+        self.said("1 message waiting")
+        (self.tmp / "release").touch()
+        self.phase("commit")
+        self.idle()
+        self.tap_card("Commit and push?", "tk:")
+        self.counted(mark, self.MAX_RINGS, "answer to and one more thing")
 
 
 class CommitTapTests(CardCase):
@@ -11894,6 +12981,23 @@ class CommitTapTests(CardCase):
         self.assertIn(f"gg:{DEMO}", [b["callback_data"] for row in message["buttons"] for b in row])
         self.assertEqual(len(labels), 4)
 
+    def test_stop_of_a_commit_run_says_what_it_dropped(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+        self.work(lambda: (self.demo / "slow").write_text("x\n"))
+        self.phase("commit")
+        self.idle()
+        (self.tmp / "release").unlink()
+        self.tap_card("Commit and push?", "tk:")
+        self.wait(lambda: self.committing(), "committing")
+        self.message("hello there")
+        self.said("Saved. A commit runs first, then your message.")
+        self.message("/stop")
+        self.said("Stopped. 1 waiting message dropped.")
+        self.idle()
+        self.assertEqual(sum("dropped" in t for t in self.tg.texts()), 1)
+
     def test_the_users_message_behind_the_commit_run_gets_its_answer(self):
         self.repo()
         (self.tmp / "flow").touch()
@@ -11905,6 +13009,7 @@ class CommitTapTests(CardCase):
         self.tap_card("Commit and push?", "tk:")
         self.wait(lambda: self.committing(), "committing")
         self.message("hello there")
+        self.said("Saved. A commit runs first, then your message.")
         (self.tmp / "release").touch()
         self.said("answer to hello there")
         self.said("is done.")
@@ -12044,6 +13149,11 @@ class CommitLockTests(CardCase):
         self.press(self.data_of(message, "tk:"), message_id=ident)
         self.wait(lambda: len(self.claude_calls()) == 2, "asked", timeout=20)
 
+    def test_the_chat_page_names_the_lock(self):
+        self.waiting()
+        self.press(f"use:{self.check()[1]['sid']}")
+        self.said("Commit, locked")
+
     def test_take_it_back(self):
         card = self.waiting()
         self.tap_card("Waits until", "tk:")
@@ -12140,6 +13250,166 @@ class StageTableTests(InProcess, unittest.TestCase):
                      "[[commit]]\nis the line."):
             self.assertEqual(split(text), (text, False))
         self.assertEqual(strip("Done.\n[[commit]]"), "Done.")
+
+
+
+class WhyWaitsTests(InProcess, unittest.TestCase):
+    """In process: why a chat stands still."""
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        (bot.PROJECTS / "demo").mkdir(parents=True)
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+
+    def facts(self, **changed):
+        return {"asking": False, "place": None, "running": False, "turn": True, "reply": False,
+                "interrupted": False, "term": False, "phase": None, "granted": False, "lead": False, "by": False,
+                "blocked": False, "until": None, "plan": False, "uploads": False, "limit": None,
+                "update": False, "checker": None, **changed}
+
+    def chat(self, **extra):
+        sid = self.bot.new_session("demo")
+        self.bot.state["sessions"][sid].update(extra)
+        return sid
+
+    def test_a_limit_whose_time_has_passed(self):
+        bot, sid = self.bot, self.chat()
+        with bot.lock:
+            bot.add_job(sid, time.time() - 5, "go", "limit", step=bot.USER)
+            found = bot.why_waits(bot.wait_facts(sid, {}, {}))
+        self.assertEqual((found.words, found.until, found.short), ("Goes on soon", None, "goes on soon"))
+        checked = bot.why_waits(self.facts(phase="verify", checker=found))
+        self.assertEqual((checked.words, checked.until), ("Its check goes on soon", None))
+        self.assertNotIn("None", bot.session_status(sid, time.time()))
+
+    def test_every_reason(self):
+        why, commit = self.bot.why_waits, {"phase": "commit"}
+        held = {**commit, "granted": True, "blocked": True}
+        checker = self.bot.Why
+        rows = (
+            ({"asking": True}, ("user", "Waiting for your answer", None, "your answer")),
+            ({"place": "Waiting until another task is done, place 2"},
+             ("place", "Waiting until another task is done, place 2", None, "place 2")),
+            ({"place": "Waiting"}, ("place", "Waiting", None, "waits")),
+            ({"running": True, "turn": False}, ("background", "In the background", None, "background")),
+            ({"running": True}, None),
+            ({"reply": True}, ("user", "Waiting for your answer", None, "your answer")),
+            ({"interrupted": True}, ("interrupted", "Interrupted, tap Continue", None, "interrupted")),
+            ({"term": True}, ("user", "Waiting for you in the term bot", None, "term bot")),
+            ({"phase": "user"}, ("user", "Waiting for you: look at the result", None, "look at it")),
+            ({"phase": "stuck"}, ("user", "Waiting for you: the check got stuck", None, "check stuck")),
+            ({**commit, "lead": True}, ("user", "Waiting for your commit tap", None, "commit tap")),
+            ({"plan": True}, ("user", "Waiting for your OK to the plan", None, "plan OK")),
+            ({"uploads": True}, ("user", "Waiting for a word about your file", None, "your file")),
+            ({"limit": "17:00"}, ("limit", "Goes on 17:00 (usage limit)", "17:00", "limit 17:00")),
+            ({"update": True}, ("place", "Waiting for the bot update", None, "bot update")),
+            ({**held, "until": "Fri 17:00"},
+             ("commit", "Commit, locked until Fri 17:00", "Fri 17:00", "commit after Fri 17:00")),
+            (held, ("commit", "Commit, locked", None, "commit locked")),
+            ({**commit, "granted": True}, ("commit", "Commit, starts soon", None, "commit soon")),
+            ({**commit, "by": True}, ("commit", "Commit, runs in another chat", None, "commit")),
+            (commit, ("commit", "Commit, asked in another chat", None, "commit")),
+            ({"phase": "verify", "checker": checker("place", "x", None, "waits")},
+             ("place", "Its check waits for a place", None, "check waits")),
+            ({"phase": "verify", "checker": checker("limit", "x", "17:00", "y")},
+             ("limit", "Its check goes on 17:00 (usage limit)", "17:00", "check 17:00")),
+            ({"phase": "verify", "checker": checker("interrupted", "x", None, "y")},
+             ("user", "Its check needs you", None, "check asks")),
+            ({"phase": "reported"}, ("check", "Its check starts soon", None, "check soon")),
+            ({"phase": "verify"}, ("check", "Its check runs", None, "check runs")),
+            ({}, None))
+        for changed, wanted in rows:
+            found = why(self.facts(**changed))
+            self.assertEqual(found and tuple(found), wanted, changed)
+
+    def test_order(self):
+        why = self.bot.why_waits
+        place = "Waiting until another task is done, place 1"
+        self.assertEqual(why(self.facts(asking=True, place=place)).kind, "user")
+        self.assertEqual(why(self.facts(place=place, limit="17:00")).kind, "place")
+        self.assertEqual(why(self.facts(reply=True, limit="17:00")).kind, "user")
+
+    def test_no_time_is_invented(self):
+        found = self.bot.why_waits(self.facts(phase="commit", granted=True, blocked=True))
+        self.assertIsNone(found.until)
+        self.assertNotRegex(found.words, r"\d")
+
+    def check(self, sid, phase, **extra):
+        return {"sid": sid, "phase": phase, "project": "demo", "id": 1, "granted": False, **extra}
+
+    def six(self):
+        """A chat for each of six reasons."""
+        bot = self.bot
+        names = ("request", "limit", "reply", "interrupted", "handoff", "commit")
+        sids = {name: self.chat(title=f"A rather long title about {name} things") for name in names}
+        bot.requests["r"] = {"sid": sids["request"], "waiting": False, "kind": "permission"}
+        bot.state["jobs"] = [{"id": "j", "sid": sids["limit"], "at": time.time() + 3600, "prompt": "x",
+                              "kind": "limit"}]
+        bot.state["replies"][sids["reply"]] = {"message_id": 1, "labels": [], "rows": []}
+        bot.state["interrupted"][sids["interrupted"]] = ["x"]
+        bot.state["handoffs"]["h"] = {"sid": sids["handoff"], "id": None}
+        bot.state["checks"]["c"] = self.check(sids["commit"], "commit", granted=True)
+        for name, found in (("commit_blocked", "\U0001f512 blocked"), ("commit_until", "17:00")):
+            patch = mock.patch.object(bot, name, lambda project, found=found: found)
+            patch.start()
+            self.addCleanup(patch.stop)
+        return sids
+
+    def test_facts_of_a_chat(self):
+        bot, sids = self.bot, self.six()
+        work, checker = self.chat(), self.chat()
+        bot.state["checks"]["v"] = self.check(work, "verify", checker=checker)
+        bot.waiters[checker] = (0, 0)
+        with mock.patch.object(bot, "waiting_note", lambda *a: "Waiting until another task is done, place 1"):
+            kinds = {name: bot.chat_why(sid).kind for name, sid in sids.items()}
+            self.assertEqual(bot.chat_why(work).short, "check waits")
+        self.assertEqual(kinds, {"request": "user", "limit": "limit", "reply": "user",
+                                 "interrupted": "interrupted", "handoff": "user", "commit": "commit"})
+        self.assertEqual(bot.chat_why(sids["commit"]).until, "17:00")
+
+    def test_kind_and_state_agree(self):
+        bot = self.bot
+        names = ("reply", "request", "queue", "upload", "later", "user", "limit", "handoff", "lane",
+                 "interrupted", "routed", "rename", "offer", "place")
+        sids = {name: self.chat() for name in names}
+        bot.state["replies"][sids["reply"]] = {"message_id": 1, "labels": [], "rows": []}
+        bot.requests["r"] = {"sid": sids["request"]}
+        bot.queues[sids["queue"]] = ["x"]
+        bot.uploads[sids["upload"]] = ["file"]
+        bot.state["later"] = {"sid": sids["later"], "choice": "1h"}
+        bot.state["jobs"] = [{"id": kind, "sid": sids[kind], "at": time.time() + 3600, "prompt": "x", "kind": kind}
+                             for kind in ("user", "limit")]
+        bot.state["handoffs"]["h"] = {"sid": sids["handoff"]}
+        bot.lanes[sids["lane"]] = []
+        bot.state["interrupted"][sids["interrupted"]] = ["x"]
+        bot.state["inbox"] = [{"u": {}, "route": True, "begun": False, "cur": sids["routed"]}]
+        bot.state["input"] = {"kind": "session", "sid": sids["rename"], "until": time.time() + 60}
+        bot.state["offers"]["o"] = {"sid": sids["offer"], "shown": False}
+        bot.waiters[sids["place"]] = (0, 0)
+        with mock.patch.object(bot, "waiting_note", lambda *a: "Waiting until another task is done, place 1"):
+            for name, _, found, _, why in bot.chat_list():
+                kind = why and why.kind
+                self.assertEqual(found == "waiting", kind in ("user", "interrupted"), (name, found, why))
+                self.assertEqual(found == "queued", kind == "place", (name, found, why))
+
+    def test_list_page_stays_within_ten_lines(self):
+        bot, pages = self.bot, []
+        self.six()
+        with mock.patch.object(bot, "show", lambda text, rows, **k: pages.append((text, rows))):
+            bot.show_sessions()
+        (text, rows), = pages
+        self.assertLessEqual(bot.height(text), 10)
+        self.assertEqual(bot.quotes(text), 1)
+        labels = [label for row in rows for label, _ in row]
+        self.assertEqual(len([x for x in labels if x.startswith("\u23f8 commit after 17:00 \u00b7 ")]), 1, labels)
+
+    def test_page_and_list_say_the_same(self):
+        bot, sids = self.bot, self.six()
+        for item in bot.chat_list():
+            why = item[4]
+            self.assertIn(why.words, bot.session_status(item[0], time.time()))
+            self.assertIn(why.words[1:], bot.why_lines([item])[0])
 
 
 class CommitShownTests(InProcess, unittest.TestCase):
@@ -12326,7 +13596,7 @@ class CommitMatterTests(CardCase):
         self.assertIn("Stage 1 of 4: plan \u00b7 your turn", self.card("Plan for #1")[1]["text"])
         self.idle()
         self.tap_card("Plan for #1", "rmu:")
-        self.said("Stage 2 of 4: work \u00b7 Claude")    # the work message
+        self.said("Step 1 of ")    # the work message; the stage line is in Details
         self.phase("user")
         self.assertIn("Stage 3 of 4: check \u00b7 your turn", self.card("Please check")[1]["text"])
         self.idle()
@@ -13516,6 +14786,9 @@ class HangRaceTests(InProcess, unittest.TestCase):
             bot.stopped.add(SID)
             self.assertFalse(bot.cut_hung(SID, self.progress, sure=True))
             bot.stopped.clear()
+            bot.state["now"][SID] = 1    # "Answer now" ends it already
+            self.assertFalse(bot.cut_hung(SID, self.progress, sure=True))
+            bot.state["now"].clear()
             self.assertFalse(bot.cut_hung(SID, bot.Progress(), sure=True))
             self.progress.signal = time.monotonic()
             self.assertFalse(bot.cut_hung(SID, self.progress))
@@ -13615,6 +14888,69 @@ class HangPilotTests(TaskFlowCase):
         self.wait(lambda: "no signal, even after 2 restarts" in self.pilot()["skip"].values(), "given up", timeout=30)
         time.sleep(3)
         self.assertEqual(len(self.claude_calls()), 3)
+
+
+class AnswerNowRefusedCase:
+    """The bot's own runs are never cut: no work message with the button, and a late tap is refused."""
+
+    def refused(self, sid, words):
+        self.press(f"now:{sid}", text="x")
+        self.wait(lambda: any(p.get("text") == words for p in self.tg.of("answerCallbackQuery")), words)
+        self.assertEqual(self.state()["now"], {})
+        self.assertFalse([d for _, m in self.tg.visible("bot") for row in m["buttons"]
+                          for d in (b["callback_data"] for b in row) if d.startswith("now:")])
+
+
+class AnswerNowCommitTests(AnswerNowRefusedCase, CardCase):
+    committing = CommitTapTests.committing
+
+    def test_a_commit_run(self):
+        self.repo()
+        (self.tmp / "flow").touch()
+        self.begin()
+        self.work(lambda: (self.demo / "slow").write_text("x\n"))    # its name makes the commit run linger
+        self.phase("commit")
+        self.idle()
+        (self.tmp / "release").unlink()
+        self.tap_card("Commit and push?", "tk:")
+        self.wait(lambda: self.committing(), "committing")
+        [sid] = self.state()["running"]
+        self.refused(sid, "A commit is running. Your message goes next.")
+        (self.tmp / "release").touch()
+
+
+class AnswerNowCheckTests(AnswerNowRefusedCase, TaskFlowCase):
+    approved, typed_task = VerifyTests.approved, VerifyTests.typed_task
+    plan_buttons, task_status = VerifyTests.plan_buttons, VerifyTests.task_status
+
+    def test_a_check(self):
+        self.approved("ok gatecheck")
+        (self.tmp / "release").unlink(missing_ok=True)
+        self.message("taskdone:1")
+        sid = self.wait(lambda: self.check()[1].get("checker") in self.state()["running"]
+                        and self.check()[1]["checker"], "checking", timeout=20)
+        self.wait(lambda: any(c["prompt"].startswith("Check task") for c in self.claude_calls()), "checker")
+        self.refused(sid, "A check is running. Your message goes next.")
+        self.press(f"use:{sid}", text="x")
+        self.wait(lambda: self.state()["current"] == sid, "the checker's chat is open")
+        self.message("hello there")
+        self.wait(lambda: self.state()["queues"].get(sid), "waiting")
+        self.press(f"stop:{sid}", text="x")
+        self.said("Stopped. 1 waiting message dropped.")
+        (self.tmp / "release").touch()
+
+
+class AnswerNowPilotTests(AnswerNowRefusedCase, TaskFlowCase):
+    env = PilotCase.env
+    prepare, turn_on, pilot = PilotCase.prepare, PilotCase.turn_on, PilotCase.pilot
+
+    def test_the_autopilot(self):
+        self.prepare("Do it slow")
+        self.turn_on()
+        self.wait(self.claude_calls, "the run", timeout=20)
+        [sid] = self.state()["running"]
+        self.refused(sid, "The autopilot is working. Your message goes next.")
+        (self.tmp / "release").touch()
 
 
 def box_pid(sock):

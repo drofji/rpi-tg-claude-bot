@@ -2,6 +2,8 @@
 """Stand-in for the claude CLI. Words in the prompt select the behaviour."""
 import json
 import os
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -52,12 +54,36 @@ if "--json-schema" in args:
     targets = next((v for k, v in rules.items() if k not in ("error", "slow") and k in text), None)
     print(json.dumps({"type": "result", "total_cost_usd": 0.001, "structured_output": {"targets": targets}}))
     sys.exit(0)
-prompt = json.loads(sys.stdin.readline())["message"]["content"]
-words = prompt    # the added blocks select nothing
-for block in ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task",
-              "memory-rules", "knowledge-rules", "task-knowledge", "project-rules", "termbot-rules",
-              "quoted-message", "session-context", "task-feedback"):
-    words = words.split(f"\n\n<{block}")[0]
+PENDING = bytearray()    # of file descriptor 0: no thread and no buffer of Python's, select() must see all
+BLOCKS = ("prompt-style", "git-rules", "work-rules", "roadmap-rules", "roadmap-task", "memory-rules",
+          "knowledge-rules", "task-knowledge", "project-rules", "termbot-rules", "quoted-message", "session-context",
+          "task-feedback", "long-rules", "user-interrupted")
+replaying = "--replay-user-messages" in args
+
+
+def next_line(timeout=None):
+    """The next line of stdin; "" at its end; None if nothing came within timeout."""
+    while b"\n" not in PENDING:
+        if timeout is not None and not select.select([0], [], [], timeout)[0]:
+            return None
+        found = os.read(0, 65536)
+        if not found:
+            return ""
+        PENDING.extend(found)
+    line, _, rest = bytes(PENDING).partition(b"\n")
+    PENDING[:] = rest
+    return line.decode()
+
+
+def told(text):
+    """The words of a message: the added blocks select nothing."""
+    for block in BLOCKS:
+        text = text.split(f"\n\n<{block}")[0]
+    return text
+
+
+prompt = json.loads(next_line())["message"]["content"]
+words = told(prompt)
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ),
@@ -74,8 +100,66 @@ folder.mkdir(parents=True, exist_ok=True)
 if "limitearly" in words.split():    # refused before anything is written down
     emit(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + 3600})
     sys.exit(1)
-with open(folder / f"{sid}.jsonl", "a") as f:
-    f.write(json.dumps({"type": "user", "message": {"content": prompt}}) + "\n")
+# "unread": the first such run hangs before anything is written down.
+once_unread = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("unread-once")
+if "unread" in words.split() and not once_unread.exists():
+    once_unread.touch()
+    while True:
+        time.sleep(0.05)
+
+
+def record(**entry):
+    with open(folder / f"{sid}.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def replay(content, ident=None):
+    emit(type="user", isReplay=True, **({"uuid": ident} if ident else {}),
+         message={"role": "user", "content": content})
+
+
+passed = []    # user lines that came while the fake waited for something else
+
+
+def user_line(line):
+    """The message of a user line, noted in passed.log, else None."""
+    found = json.loads(line)
+    if found.get("type") != "user":
+        return None
+    with open(Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("passed.log"), "a") as log:
+        log.write(json.dumps(found) + "\n")
+    return found
+
+
+def serve(found):
+    """A message read after a result: a turn of its own."""
+    content, ident = found["message"]["content"], found.get("uuid")
+    record(type="user", uuid=ident, message={"content": content})
+    replay(content, ident)
+    emit(type="system", subtype="init")
+    emit(type="result", is_error=False, result=f"answer to {told(content)}")
+
+
+def serve_until(name=None):
+    """Answer what is passed on until the file is there, or else until stdin ends."""
+    while True:
+        while passed:
+            serve(passed.pop(0))
+        if name and Path(os.environ["FAKE_CLAUDE_LOG"]).with_name(name).exists():
+            return
+        line = next_line(0.02 if name else None)
+        if line == "":
+            if not name:
+                return
+            time.sleep(0.02)
+        found = user_line(line) if line else None
+        if found and "deaf" not in words.split():
+            passed.append(found)
+
+
+record(type="user", message={"content": prompt})
+if replaying:
+    replay(prompt)
 
 
 
@@ -95,8 +179,14 @@ def request(tool, given, ident="r1", **extra):
 
 
 def reply():
-    """The next line the bot writes to stdin, also noted in replies.log."""
-    response = json.loads(sys.stdin.readline())["response"]
+    """The next answer the bot writes to stdin, also noted in replies.log."""
+    while True:
+        line = next_line()
+        found = user_line(line)
+        if not found:
+            break
+        passed.append(found)
+    response = json.loads(line)["response"]
     with open(Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("replies.log"), "a") as log:
         log.write(json.dumps(response) + "\n")
     return response
@@ -321,10 +411,34 @@ if "chatty" in words.split():    # a long run: the request is far from the end o
     with open(folder / f"{sid}.jsonl", "a") as f:
         for n in range(10):
             f.write(json.dumps({"type": "assistant", "message": {"content": f"step {n}"}}) + "\n")
+# "announce": says before its work how long it takes; announce.txt gives the line.
+if "announce" in words.split():
+    said = beside / "announce.txt"
+    line = said.read_text() if said.exists() else "[[long: 40 | Look; Build; Test]]"
+    emit(type="assistant", message={"content": [{"type": "text", "text": line}]})
 if "slow" in words:
+    if (beside / "stubborn").exists():    # the bot cannot end it at once
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     release = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("release")
     while not release.exists():
         time.sleep(0.02)
+# What was passed on meanwhile is read here, unless a word says not before the answer.
+read_too = ""
+if replaying and "slow" in words and not {"lateread", "deaf"} & set(words.split()):
+    while True:
+        line = next_line(0.05)
+        if not line:
+            break
+        passed.append(user_line(line))
+    for found in passed:
+        content, ident = found["message"]["content"], found.get("uuid")
+        record(type="attachment", attachment={"type": "queued_command", "prompt": content, "source_uuid": ident})
+        if "silentread" not in words.split():
+            replay(content, ident)
+            read_too += f" + {told(content)}"
+    passed.clear()
+    if "silentread" in words.split():
+        wait_for("speak")
 if "limit" in words:
     emit(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + 3600})
     sys.exit(1)
@@ -383,21 +497,19 @@ if "lateask" in words:
     ask("Bash", command="make late", description="Run it late")
     tasks()
     emit(type="result", is_error=False, result="", num_turns=0)
-    for _ in sys.stdin:
-        pass
+    serve_until()
     sys.exit(0)
 if "linger" in words:
     wait_for("release")
 if "background" in words:
     tasks(("1", "dev server"))
     emit(type="result", is_error=False, result="started")
-    wait_for("task-done")
+    serve_until("task-done")
     tasks()
     emit(type="system", subtype="init")
     emit(type="result", is_error=False, result="background finished")
     emit(type="result", is_error=False, result="", num_turns=0)
-    for _ in sys.stdin:
-        pass
+    serve_until()
     sys.exit(0)
 if "endless" in words:
     tasks(("1", "sleep forever"))
@@ -415,7 +527,7 @@ if "mutelate" in words.split():    # silent just before the answer
     wait_for("speak")
 total = script.with_name("total.txt")    # the running total of the chat, if a test sets one
 emit(type="result", is_error=False,
-     result=script.read_text() if words.startswith("scripted") else f"answer to {words}",
+     result=script.read_text() if words.startswith("scripted") else f"answer to {words}{read_too}",
      **({"num_turns": 2, "total_cost_usd": 0.25, "usage": {"input_tokens": 3, "output_tokens": 7}}
         if "cost" in words.split() else {}),
      **({"total_cost_usd": float(total.read_text())} if total.exists() else {}),
@@ -424,5 +536,6 @@ if "hang" in words:
     # a background process that keeps stdout open
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
 sys.stdout.flush()
-for _ in sys.stdin:    # like the real one: exits when stdin is closed
-    pass
+if "deaf" in words.split():
+    passed.clear()
+serve_until()    # like the real one: exits when stdin is closed

@@ -15,6 +15,10 @@ Telegram chat. The bot serves exactly one Telegram user.
 - Reply to a message of the bot to write to its chat ([Replies](#replies)).
 - Finished chats leave the list by themselves; chats unused for 12 hours are
   deleted automatically (can be switched off).
+- Long work shows the step it is at, and says when it takes longer than planned
+  or usual ([Progress](#progress)).
+- Write while a chat is busy: wait, answer now or pass it on at once
+  ([Writing while it works](#writing-while-it-works)).
 - Messages are queued per chat and go to Claude together when it is free; a
   limited number of chats run in parallel, fewer near a usage limit
   ([Fewer chats near a limit](#fewer-chats-near-a-limit)).
@@ -161,6 +165,11 @@ Claude continues where it left off), `/jobs`, `/settings`, `/style`, `/usage`,
 `/roadmap`, `/help`. Any other text, including other slash commands, goes to
 Claude.
 
+While messages wait for a busy chat, its work message can offer `✋ Answer now`
+and `📨 Pass it on now` ([Writing while it works](#writing-while-it-works)).
+The bot's answer to a status question has `💬 Ask Claude`
+([Choosing the chat](#choosing-the-chat)).
+
 Compaction needs no button: Claude Code compacts a long chat by itself, and
 `/compact [words]` still does it by hand. What matters is kept outside the chat:
 [progress notes](#progress-notes) on tasks and, if you have connected one, a
@@ -271,6 +280,11 @@ target; it never starts commands or approvals.
   stay. Several such messages taken together are moved together.
 - A file without a caption waits for your next words.
 - If no model answers, the message goes to the active chat, and the bot says so.
+- A short message that only asks what the chats do, such as `What are you
+  doing?`, `Status` or `Are you stuck?`, is answered by the bot itself: which
+  chats work, how long, and why the others wait. Claude is not asked. As a reply,
+  or as "is this chat stuck", it is about that one chat. `💬 Ask Claude` sends
+  your words on after all. Anything longer or about content goes to Claude.
 
 Settings → Chats → `Choosing the chat` (common only): `Simplest model (Haiku)`
 (default), `Sonnet` or `Off, always the active one`. If the chosen model fails,
@@ -290,6 +304,12 @@ chat move below it. In lists `⏳` marks a working chat, `❓` one that needs yo
 and status. A working chat that is overdue also shows `no signal` and the
 minutes. Lists are grouped by project; in each project working chats come
 first, then those that need you, and lines below count them.
+
+A chat that stands still says why, in lists and on its page: `❓` it needs you
+(your answer, a look at a result, your commit tap, your OK to a plan, a word
+about a file, `Continue` after an interruption), `⏸` it waits (its place in
+line, the usage limit, a commit, a task check, the bot update) or `⏳` work goes
+on in the background.
 
 `➕ New` asks for the project (with only one it starts at once). A message, file
 or voice message sent while no chat is open is kept until you choose the project,
@@ -336,7 +356,8 @@ On by default (Settings → Chats → Tidy chat). It keeps the chat short:
 - Files that only belong to a request or a page (long plan, list of changed
   files) go with it. Files you ask for stay.
 - Only a message you write moves the progress message down; it says how many
-  wait. When the task ends, all waiting messages are sent as one prompt
+  wait, and no extra message is sent. The bot's answer to a status question is
+  a short remark like any other. When the task ends, all waiting messages are sent as one prompt
   (commands run alone; `Settings` → `Chats` → `Queued messages` → `one by one`
   turns this off).
 - Voice messages become their text, files sent in a row share one `Saved`
@@ -820,8 +841,8 @@ project 100, reason 200, description 1000 characters, 10 commands of 2000.
 
 `📊 Usage` → `📈 Statistics` shows the last 7 or 30 days:
 
-- Work: runs and the share that ended well. Runs paused by a usage limit or
-  stopped by you do not count as failures and are listed on their own, as are
+- Work: runs and the share that ended well. Runs paused by a usage limit,
+  stopped by you or interrupted by `Answer now` do not count as failures and are listed on their own, as are
   errors and denials. The median time leaves out paused runs. The change in
   points against the 7 or 30 days before appears once the run log reaches back
   that far and that period had at least 10 runs.
@@ -866,6 +887,9 @@ data. A short form appears below answers, while Claude works, and in Menu:
 from Claude Code while it works; when they are old, the bot asks
 `claude -p /usage`, which does not count against the limits.
 
+The work message warns before (see [Progress](#progress)). While the pause
+holds, `Answer now` and `Pass it on now` are not offered.
+
 From 99 % of the 5-hour or the weekly window nothing new is sent to Claude. Your
 message is saved and goes 20 minutes after the reset; if both windows are full,
 the later one counts. A task that is already running is not interrupted, and the
@@ -903,14 +927,54 @@ lift a level or a pause.
 ## Progress
 
 
-While Claude works, one short message shows the task's step if the chat has a
-task, its progress line, the current step, how many steps of
-its list are done, how many messages wait, and the time, with `⛔ Stop` and
-`🔎 Details` (`⏫ Run first` instead while the chat waits for its turn). Details shows for this task the last finished steps (✓/✗), the task
-list, the number of changed files, commands and helpers, waiting messages and
-limits. The setting `Progress detail` chooses Normal, Detailed (open from the
-start) or Compact (no second line). Passwords and tokens that are easy to
-recognise are blanked out; do not rely on that.
+While Claude works, one short message shows what it does right now, how many
+messages wait, whether it is alive, and one step line with `⛔ Stop` and
+`🔎 Details` (`⏫ Run first` instead while the chat waits for its turn). The step
+line, such as `Step 4 of 11: Build the page · 12 min`, comes from the first of:
+
+1. the steps of the task's plan;
+2. else Claude's to-do list.
+
+Without both there is no step line. Before work of probably more than 10 minutes
+Claude is asked to announce the time and the steps. That is up to Claude and may
+be missing. The message then shows `Long work, about 40 min`; the announced
+steps are never counted by the bot, they are listed in `Details`.
+
+It also says `Longer than planned` after one and a half times the announced
+time, or without an announcement `Longer than usual` when the work takes longer
+than 9 of 10 earlier runs (at least 30 minutes, after 20 runs). Near a limit it
+shows from about when the pause begins, or the share used from 90 %. Nothing is
+stopped by these lines.
+
+`Details` shows for this task the last finished steps, the task list or the
+announced steps, the number of changed files, commands and helpers, waiting
+messages and limits. The setting `Progress detail` chooses Normal, Detailed
+(open from the start) or Compact (no step line and no announcement). Passwords
+and tokens that are easy to recognise are blanked out; do not rely on that.
+
+`⛔ Stop` says what it dropped with the work: how many waiting messages, and
+whether interrupted work does not go on.
+
+### Writing while it works
+
+Do nothing and your message goes next, by itself. The work message counts what
+waits. It can also offer:
+
+- `✋ Answer now`: the run is interrupted, your waiting messages are answered,
+  then the interrupted work goes on. Claude is told to look first at what is
+  done; a command or helper that was running is ended and may be started again.
+  Going on uses a little of your limit.
+- `📨 Pass it on now`: Claude gets your messages at its next step and keeps
+  working. A message leaves the queue only once Claude has read it.
+
+The buttons are missing, or say why not, while the chat only waits for a place,
+a commit, task check, command or autopilot run is going, a question is open or
+the usage limit is reached. `Answer now` is also not shown once Claude has
+answered and only background work goes on. A message you write after `Answer now`
+goes before the rest of the work.
+
+After a restart of the bot nothing starts by itself: tap `▶️ Continue`; your
+messages keep their order.
 
 ### Is it alive?
 

@@ -28,7 +28,10 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   `current`, `mode`, `sessions`, `jobs`, `queues`, `uploads`, `running`,
   `marks` (chat id to the size of the transcript when the running prompt was
   handed over, or null), `interrupted`, `retry`, `skipped`, `later`, `seen_installed`, `seen_failed`,
-  `usage`, `warned`, `first` (the chat marked `Run first`, else empty), `memory` (project to the name of its memory server),
+  `usage`, `warned`, `now` (chat id to the time of the tap `Answer now`),
+  `passed` (chat id to the messages passed on and not confirmed: `id`, `prompt`,
+  `at`), `status_asked` (id to a status answer that still has `Ask Claude`:
+  `msg`, `sid`, `at`; newest 10, a day), `first` (the chat marked `Run first`, else empty), `memory` (project to the name of its memory server),
   `routes` (open "Where does this belong?" questions with
   their messages, newest 20), `moves` (the newest 30 routed messages that "Wrong
   place" can move), `routed` (last delivery), `opened` (when you last opened a
@@ -99,8 +102,8 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   or damaged file counts as empty. Deleting a chat removes its texts.
 - `runs.jsonl` (mode 0600): one line of numbers per run (time, project hash,
   role, model, effort, duration, turns, tokens, cost, outcome (`ok`, `error`,
-  `stopped`, `limit`, `hung`; the last two do not count in times), denials,
-  usage),
+  `stopped`, `limit`, `hung`, `interrupted`; the last three do not count in
+  times), `worked` (seconds without waiting for the user), denials, usage),
   no texts, names or paths; at most 4000 lines. Other roles: `route` (one per
   routed message: `sent`, `asked`, `failed`; `model` `rule` or a model),
   `wrong` (`by`), `verdict` (`ok`, `failed`, `user`, `wrong`, `round`), `pilot`
@@ -308,6 +311,26 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   replaces it. Limit jobs start one at a time: `resumed` holds the next one until
   Claude answers in the one before (`RESUME_WAIT`, 120 s, at most). While an
   update is installed they wait.
+- Long work: `<long-rules>` (`long_text`, not for checks and the autopilot)
+  asks for a `[[long: MINUTES | step; step]]` line; `take_long` removes it and
+  keeps the last usable one. `step_of` counts from the plan of the task, else the
+  to-do list. `usual_work` reads `worked` from `runs.jsonl`; `long_line`,
+  `limit_pace` and `stacked` build the work message.
+- `why_waits` (pure, from `wait_facts`) is the one reason shown for a chat that
+  stands still; `commit_holds` looks up locked commits outside the lock.
+- Busy chats: `why_not_now` decides what is offered. Callbacks `now:SID`
+  (`answer_now`), `pass:SID` (`pass_now`), `sq:ID` (`ask_claude`). `Answer now`
+  notes `now`, ends the run and orders the queue (`behind_answer`): the user's
+  messages, `GO_ON`, the bot's own requests. The message of that run carries
+  `<user-interrupted>` at its end while `GO_ON` waits (also for a usage pause).
+  The order and the mark are saved together, so a crash keeps one of both;
+  after a restart the chat is interrupted and `Continue` follows that order.
+- Pass it on: the message is written to the running CLI with its own `uuid`
+  (`--replay-user-messages`) and marked in `passed`. It leaves the queue only
+  with proof of receipt: the replay event with that `uuid`, or after the run its
+  entry in the transcript (`settle_passed`). Without proof it goes next.
+- Status questions (`status_question`: the whole message is a known phrase; or
+  the router's kind `status` for a short one) are answered by `answer_status`.
 - While working, the status `polling busy=N` is reported to systemd; the updater
   installs only when N is 0.
 - Old inline buttons and old keyboard labels keep working.
@@ -332,7 +355,8 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   expandable one, `CODE` after `FOLD` marks a line of code in it; `pieces` keeps
   the prefix. `fold` shortens long answers (setting `fold`), `fit` holds every
   message of `send`, `show` and `replace` to `MAX_LINES` (`height`) unless
-  `full`; opened permission requests pass it. `tile` and `fact` build the screens. If Telegram refuses the
+  `full`; opened permission requests pass it (`stacked` does the same for the
+  work message). `tile` and `fact` build the screens. If Telegram refuses the
   HTML, `post_html` tries without quotes, then as plain text. Fenced code and
   whole-line commands (`bare_command`) become monospace that copies with a tap.
 - The active chat determines the active project. Looking at a project changes
@@ -574,11 +598,13 @@ Optional:
   `PROGRESS_IDLE` (15), `IDLE_CLOSE` (0.3), `BACKGROUND_TIME` (3600, silence
   of background work after the answer), `TIME_FACTOR` (1, scales the answer and
   task time limits), `WATCH_TICK` (5), `LOCK_WAIT` (300), `HANG_FACTOR` (1,
-  scales the times of the signal)
+  scales the times of the signal), `PASS_GRACE` (15, stdin stays open at
+  least this long after a message was passed on)
 
 Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
 `ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
 `TOUCH_GRACE`, `COMMIT_DELAY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT`,
-`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR`, `BOX_WAIT` or `REFRESH_*`.
+`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR`, `BOX_WAIT`, `PASS_GRACE` or
+`REFRESH_*`.

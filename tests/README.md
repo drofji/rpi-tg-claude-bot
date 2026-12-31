@@ -85,6 +85,15 @@ python3 -m unittest discover -s tests
   run an idle or busy command, `partial`, `beats` and `retrying` send only those
   events. The files `mutealways`, `mutecommit` and `mutecheck` beside the log
   make every run, commit runs or checks silent.
+- Long work and busy chats: `LongLineTests`, `LongRunTests`, `StepLineTests`,
+  `WarnTests`, `BusyPureTests`, `BusyMessageTests`, `BusyRoutedTests`,
+  `AnswerNow*Tests`, `StopCountTests`, `WhyWaitsTests` and `StatusAsk*Tests`. In
+  a prompt `announce` makes `fake_claude.py` announce long work (`announce.txt`
+  gives the line), `unread` hangs once before anything is written down, and the
+  file `stubborn` makes a `slow` run ignore the first signal. Passing on
+  (`PassOn*Tests`, `PassRoutedTests`): `lateread` reads a passed message only
+  after its answer, `deaf` never, `silentread` without telling the bot; passed
+  lines are logged to `passed.log`.
 - In-process tests do not see the updater of the machine.
 - Fewer chats near a limit: `ParallelPureTests` (levels, waiting order, due jobs)
   and `SlotStateTests` (places, open requests), both in process, and `LevelTests`

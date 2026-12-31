@@ -94,6 +94,7 @@ BOT_ACCESS = {
     "load_details": (".read_text", "state"),
     "audit_scan": (".stat", "the approvals in the state folder"),
     "usual_check": (".stat", "state"),
+    "usual_work": (".stat", "state"),
     "pilot_costs": (".read_text", "state"),
     "compile_rules": ("os.path.realpath", "the folder of bot.py"),
     "term_start": (".unlink os.chmod", "the bot's socket in the state folder"),
