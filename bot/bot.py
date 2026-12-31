@@ -1174,6 +1174,22 @@ def roadmap_delete(project, task_id, approvals, digest=None):
     return roadmap_update(project, change)
 
 
+def roadmap_delete_many(project, picked, approvals):
+    """roadmap_delete for several tasks in one write. picked: {id: digest the user confirmed}.
+    Returns (uid of the roadmap, the removed tasks, ids kept because they have changed)."""
+    def change(data):
+        removed, changed = [], []
+        for task in [t for t in data["tasks"] if t["id"] in picked]:
+            if roadmap_delete_digest(task) != picked[task["id"]]:
+                changed.append(task["id"])
+                continue
+            approvals_set(approvals, data["uid"], task["id"], None)
+            data["tasks"].remove(task)
+            removed.append(task)
+        return data["uid"], removed, changed
+    return roadmap_update(project, change)
+
+
 def foreign_load(project):
     """A project's own tracker, read only, in the terms of the roadmap."""
     folder, tracker, script = roadmap_looks(
@@ -1499,7 +1515,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.33.1"
+__version__ = "0.34.0"
 REQUIRES_SYSTEM = 2
 
 
@@ -1719,7 +1735,7 @@ SETTINGS = {    # name: (title, group, {value: label}, default); every one can d
     "verify": ("Check work before finishing", "habits", YES_NO, "yes"),
     "readme": ("Keep READMEs current", "habits", YES_NO, "no"),
     "buttons": ("Answer buttons", "habits", YES_NO, "yes"),
-    "knowledge": ("Knowledge", "habits", {"on": "on", "off": "off"}, "off"),
+    "knowledge": ("Knowledge", "habits", {"on": "on", "off": "off"}, "on"),
     "commit": ("Commit", "git", WHEN, "asked"),
     "push": ("Push", "git", WHEN, "asked"),
     "message": ("Commit messages", "git", {"short": "one short line", "free": "free"}, "short"),
@@ -1871,14 +1887,14 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.33.1**
-The number on Needs you goes soon after
-your answer. A new one comes only for
-what waits longer than 20 seconds.
-Programs, also Claude, are started by a
-helper process of the bot, and it reads
-and writes the project files.
-You use the bot as before."""
+WHATS_NEW = """**What's new in 0.34.0**
+Several tasks can be deleted at once:
+open a version under Tasks and tap
+Delete several. You see all of them
+before anything is deleted.
+Progress counts the open tasks below
+the bar.
+Knowledge is on by default."""
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1941,7 +1957,7 @@ COLOURS = {**dict.fromkeys(("rq:y", "rmu", "rms", "tk:y", "tk:yc", "tk:c", "ap:c
                             "cont"), "success"),
            **dict.fromkeys(("retry", "ib", "updyes", "guy", "wy", "iy", "ia", "rmcy", "rmcm", "rmfy", "rmp",
                             "tk:r", "hung"), "primary"),
-           **dict.fromkeys(("stop", "delyes", "stdy", "wcy", "sry", "rd", "rmky", "iry", "idy"), "danger")}
+           **dict.fromkeys(("stop", "delyes", "stdy", "wcy", "sry", "rd", "rmky", "rmzy", "iry", "idy"), "danger")}
 LATE = ("rq", "su", "qa", "first")    # callbacks answered after their action, with a toast
 HEAD_CHARS, HEAD_LINES = 500, 4    # message_tile() and the visible start of fold()
 NOTE_ICONS = ("\u2705", "\u274c", "\u23ed", "\u23f3", "\U0001f501", "\u25b6", "\U0001f6ab", "\u26a0", "\u26d4",
@@ -10152,13 +10168,10 @@ def progress_lines(entry):
         return [fact(shorten(name, 24), f"\u26a0\ufe0f {shorten(entry['error'], 45)}")]
     counts = entry["counts"]
     total = sum(counts.values())
-    rest = f" \u00b7 {percent(counts['green'], total)} % \u00b7 {counts['green']} of {total} done" if total \
-        else " \u00b7 no tasks yet"
-    words = ", ".join(f"{counts[c]} {word}" for c, word in BAR_WORDS.items() if counts[c])
-    words += " (read-only)" if entry["foreign"] else ""
+    rest = f" \u00b7 {percent(counts['green'], total)} %" if total else " \u00b7 no tasks yet"
+    rest += " \u00b7 read-only" if entry["foreign"] else ""
     head = f"**{shorten(name, max(8, LINE - units(rest)))}**{rest}"
-    return [head, f"{bar_cells(counts)} {words}".rstrip()] if total else \
-        [head + (" (read-only)" if entry["foreign"] else "")]
+    return [head, bar_cells(counts)] + open_counts(counts) if total else [head]
 
 
 def show_tasks(page=0):
@@ -10174,9 +10187,6 @@ def show_tasks(page=0):
     text = tile(title_, *lines_) if found else "\U0001f5fa No tasks yet. Open a project, then Tasks."
     if height(text) > MAX_LINES:
         text = tucked(title_, "\n".join(lines_))
-    legend = f"{text}\n{QUIET}green done, blue working, yellow waiting, white inactive"
-    if found and height(legend) <= MAX_LINES:
-        text = legend
     rows = [[(shorten(e["name"], 24) + (f" \u00b7 {shorten(e['version'], 20)}" if e["version"] else ""),
               f"rm:{key(e['name'])}")] for e in shown if not e["error"]]
     show(text, rows + nav + [back()], page=("tasks", f"tasks:{page}"))
@@ -10348,7 +10358,7 @@ def summary(group):
     if group == "habits":
         found = [text for name, text in (("phone", "short answers"), ("verify", "checks work"),
                                          ("readme", "READMEs")) if common_value(name) == "yes"]
-        if common_value("knowledge") == "on":
+        if kb_on(None):    # not named while kb.py is missing
             found.append("knowledge")
         if state["config"]["common"]["instructions"]:
             found.append("own instructions")
@@ -12772,7 +12782,8 @@ OUTSIDE_FACT = "Done outside the roadmap"
 OUTSIDE_RESULT = f"{OUTSIDE_FACT}, marked by the user"    # stored
 OUTSIDE_SHOWN = "Done outside the bot"    # what the user reads for it
 ROADMAP_WRITES = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
-                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy", "rmj")
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy", "rmj",
+                  "rmz", "rmzt", "rmza", "rmzc", "rmzy")
 ROADMAP_ACTIONS = ("rm", "rmb", "rmg", "rml", "rmt", "rmr", "rmw", *ROADMAP_WRITES)
 PLAN_TITLES = {"acceptance": "Done when", "steps": "Steps", "out_of_scope": "Not part of it",
                "assumptions": "Assumptions", "open_questions": "Open questions"}
@@ -13022,9 +13033,14 @@ def roadmap_list(project, ref, page=0, note=""):
     if foreign:
         if name:
             rows.append([("\U0001f50d Release check", f"rmr:{scope}:{ref}")])
-    elif version["status"] == "open":
-        rows.append([("\u2795 Add", f"rma:{scope}:{ref}")])
-        rows.append([(f"\U0001f512 Close {name}", f"rmc:{scope}:{ref}")])
+    else:
+        opened = version["status"] == "open"
+        row = [("\u2795 Add", f"rma:{scope}:{ref}")] if opened else []
+        if len(overview) >= 2:
+            row.append(("\U0001f5d1 Delete several", f"rmz:{scope}:{ref}"))
+        rows += [row] if row else []
+        if opened:
+            rows.append([(f"\U0001f512 Close {name}", f"rmc:{scope}:{ref}")])
     rows += fix + [back(f"rm:{scope}")]
     show((f"{note}\n\n" if note else "") + roadmap_tile(project, *head) + warning, rows, name="page",
          page=(f"rml:{scope}:{ref}", f"rml:{scope}:{ref}:{page}"))
@@ -13189,6 +13205,16 @@ def session_busy(sid):
         or any(job["sid"] == sid and job["kind"] in ("limit", "update") for job in state["jobs"])
 
 
+def release_tasks(project, uid, task_ids):
+    """What the bot's state still holds of deleted tasks goes."""
+    with lock:
+        for task_id in task_ids:
+            for sid in bound_sessions(project, task_id, True):
+                del state["sessions"][sid]["task"]
+            state.get("roadmap_offered", {}).pop(f"{uid}:{task_id}", None)
+        save()
+
+
 def roadmap_delete_now(project, task_id, digest):
     path = PROJECTS / project
     data = roadmap_load(path)
@@ -13205,14 +13231,129 @@ def roadmap_delete_now(project, task_id, digest):
         uid, task = roadmap_delete(path, task_id, APPROVALS_FILE, digest)
     except RoadmapError as e:
         return roadmap_page(project, task_id, f"⚠️ {user_words(e)}.")
-    with lock:
-        for sid in bound_sessions(project, task["id"], True):
-            del state["sessions"][sid]["task"]
-        state.get("roadmap_offered", {}).pop(f"{uid}:{task['id']}", None)
-        save()
+    release_tasks(project, uid, [task["id"]])
     names = [v["name"] for v in data["versions"]]
     roadmap_list(project, version_ref(names.index(task["version"]), task["version"]),
                  note=f"🗑 #{task['id']} deleted.")
+
+
+# Tasks picked for "Delete several": of one version of one project, in memory only; guarded by lock.
+picked = {"of": None, "tasks": {}}    # of: (project, version name); tasks: {id: delete digest}
+
+
+def selection_digest(tasks):
+    return hashlib.sha256(json.dumps(sorted(tasks.items())).encode()).hexdigest()[:8]
+
+
+def selection_load(project, ref):
+    """(data, version name, fresh ref, tasks of the version in list order) or None."""
+    _, data, loaded = load_tasks(project)
+    names = [v["name"] for v in data["versions"]] if data else []
+    name = version_named(names, ref)
+    if name is None:
+        return None
+    tasks = [t for t, _, _, _ in task_overview(project, data, loaded) if t["version"] == name]
+    return data, name, version_ref(names.index(name), name), tasks
+
+
+def selection_of(project, name, tasks):
+    """The picked tasks of this version, without those that no longer exist. Call with the lock held."""
+    if picked["of"] != (project, name):
+        return {}
+    there = {t["id"] for t in tasks}
+    picked["tasks"] = {i: d for i, d in picked["tasks"].items() if i in there}
+    return picked["tasks"]
+
+
+def roadmap_select_page(project, ref, page=None, note="", toggle=None, whole=False):
+    """page None: opened from the list, nothing is picked yet. toggle: id of a task to pick or unpick;
+    whole: the same for all tasks of the page."""
+    scope = key(project)
+    found = selection_load(project, ref)
+    if not found:
+        return roadmap_show(project, note="This version is gone.")
+    _, name, ref, tasks = found
+    shown, _, count, page_ = paginate(tasks, page or 0, "", size=TASKS_PAGE)
+    nav = paginate(tasks, page_, f"rmz:{scope}:{ref}", size=TASKS_PAGE)[1]
+    with lock:
+        if page is None or picked["of"] != (project, name):
+            picked.update(of=(project, name), tasks={})
+        chosen = selection_of(project, name, tasks)
+        change = shown if whole else [t for t in shown if t["id"] == toggle]
+        if change and all(t["id"] in chosen for t in change):
+            for t in change:
+                del chosen[t["id"]]
+        else:
+            for t in change:
+                chosen.setdefault(t["id"], roadmap_delete_digest(t))
+        chosen = dict(chosen)
+    rows = [[(f"{chr(0x2611) + chr(0xfe0f) if t['id'] in chosen else chr(0x2b1c)} #{t['id']} {t['title']}",
+              f"rmzt:{scope}:{ref}:{t['id']}:{page_}")] for t in shown] + nav
+    if shown:
+        label_ = "Clear page" if all(t["id"] in chosen for t in shown) else "Select page"
+        rows.append([(label_, f"rmza:{scope}:{ref}:{page_}")])
+    if chosen:
+        rows.append([(f"\U0001f5d1 Delete {len(chosen)}", f"rmzc:{scope}:{ref}")])
+    rows.append(back(f"rml:{scope}:{ref}:0"))
+    text = roadmap_tile(project, fact("Version", bare(version_label(name))),
+                        fact("Selected", f"{len(chosen)} of {len(tasks)}{count}"), "Tap the tasks to delete.",
+                        title_="\U0001f5d1 Delete several")
+    show((f"{note}\n\n" if note else "") + text, rows, name="page",
+         page=(f"rmz:{scope}:{ref}", f"rmz:{scope}:{ref}:{page_}"))
+
+
+def roadmap_select_confirm(project, ref):
+    """The question before the picked tasks are deleted; it names every one."""
+    scope = key(project)
+    found = selection_load(project, ref)
+    if not found:
+        return roadmap_show(project, note="This version is gone.")
+    _, name, ref, tasks = found
+    with lock:
+        chosen = dict(selection_of(project, name, tasks))
+    if not chosen:
+        return roadmap_select_page(project, ref, 0, "Nothing is selected.")
+    tasks = sorted((t for t in tasks if t["id"] in chosen), key=lambda t: t["id"])
+    open_ = sum(t["status"] in ROADMAP_OPEN for t in tasks)
+    top = f"**\U0001f5d1 Delete {plural(len(tasks), 'task')}** \u00b7 {bare(project)}"
+    listed = "\n".join(raw_lines([f"#{t['id']} {plain_line(t['title'])}" for t in tasks]))
+    tail = f"{open_} of them not done or dropped.\nThis cannot be undone."
+    show(tucked(top, listed, tail),
+         [[(f"\U0001f5d1 Delete {len(tasks)} for good", f"rmzy:{scope}:{ref}:{selection_digest(chosen)}")],
+          back(f"rmz:{scope}:{ref}:0")], name="page")
+
+
+def roadmap_select_delete(project, ref, digest):
+    found = selection_load(project, ref)
+    if not found:
+        return roadmap_show(project, note="This version is gone.")
+    data, name, ref, _ = found
+    with lock:    # taken here, so that a second tap finds nothing
+        valid = picked["of"] == (project, name) and picked["tasks"] \
+            and selection_digest(picked["tasks"]) == digest
+        if valid:
+            chosen = picked["tasks"]
+            picked.update(of=None, tasks={})
+    if not valid:
+        return roadmap_select_page(project, ref, 0, "\u26a0\ufe0f Nothing was deleted. Please check the selection.")
+    now = {t["id"]: roadmap_delete_digest(t) for t in data["tasks"]}
+    with lock:
+        busy = [i for i in chosen if now.get(i) == chosen[i]
+                and any(session_busy(sid) for sid in bound_sessions(project, i, True))]
+    try:
+        uid, removed, changed = roadmap_delete_many(
+            PROJECTS / project, {i: d for i, d in chosen.items() if i not in busy}, APPROVALS_FILE)
+    except RoadmapError as e:
+        with lock:
+            picked.update(of=(project, name), tasks=chosen)
+        return roadmap_select_page(project, ref, 0, f"\u26a0\ufe0f {user_words(e)}.")
+    release_tasks(project, uid, [t["id"] for t in removed])
+    kept = sorted([(i, "changed") for i in changed] + [(i, "still works") for i in busy])
+    note = f"\U0001f5d1 {plural(len(removed), 'task')} deleted." if removed else "Nothing deleted."
+    if kept:
+        named = ", ".join(f"#{i} {why}" for i, why in kept[:4])
+        note += f" Kept: {named}{f' and {len(kept) - 4} more' if len(kept) > 4 else ''}."
+    roadmap_list(project, ref, note=note)
 
 
 def roadmap_outside_page(project, task_id):
@@ -13965,6 +14106,17 @@ def roadmap_action(name, arg):
             roadmap_delete_page(project, first)
         elif name == "rmky":
             roadmap_delete_now(project, first, second)
+        elif name == "rmz":
+            roadmap_select_page(project, first, number_(second) if second else None)
+        elif name == "rmzt":
+            task, _, page = second.partition(":")
+            roadmap_select_page(project, first, number_(page), toggle=number_(task))
+        elif name == "rmza":
+            roadmap_select_page(project, first, number_(second), whole=True)
+        elif name == "rmzc":
+            roadmap_select_confirm(project, first)
+        elif name == "rmzy":
+            roadmap_select_delete(project, first, second)
         elif name == "rmf":
             roadmap_outside_page(project, first)
         elif name == "rmfy":
@@ -15100,8 +15252,9 @@ def task_group(status, found, approved=False, maybe=False):
     return "working" if status == "in_progress" else "idea"
 
 
-BAR = (("green", "\U0001f7e9"), ("blue", "\U0001f7e6"), ("yellow", "\U0001f7e8"), ("white", "\u2b1c"))
-BAR_WORDS = {"blue": "working", "yellow": "waiting", "white": "inactive"}
+BAR = (("green", "\U0001f7e9"), ("blue", "\U0001f7e6"), ("yellow", "\U0001f7e8"),
+       ("orange", "\U0001f7e7"), ("white", "\u2b1c"))
+BAR_WORDS = {"blue": "working", "yellow": "queued", "orange": "need you", "white": "inactive"}
 
 
 def task_colour(status, found, check=None, *, asking=False, working=False, queued=False, complete=False,
@@ -15112,14 +15265,18 @@ def task_colour(status, found, check=None, *, asking=False, working=False, queue
     if status == "dropped":
         return None
     if status == "done":
-        return "yellow" if task_group(status, found) == "waits" else "green"
+        return "orange" if task_group(status, found) == "waits" else "green"
     step, by = (check or {}).get("phase"), (check or {}).get("by")
-    if asking or step in ("user", "stuck") or step == "commit" and not by:
+    if asking or step in ("user", "stuck") or step == "commit" and not by and not check.get("granted"):
+        return "orange"
+    if step == "commit" and not by:    # the user has tapped, it waits for its time
         return "yellow"
     if working or step in ("reported", "verify", "back", "commit"):
         return "blue"
-    if queued or status == "planned" and complete:
+    if queued:
         return "yellow"
+    if status == "planned" and complete:    # to approve or to start
+        return "orange"
     return "blue" if status == "in_progress" or status == "planning" and listed else "white"
 
 
@@ -15137,6 +15294,17 @@ def bar_cells(counts, size=10):
     while sum(cells.values()) > size:
         cells[min((c for c in cells if cells[c] > 1), key=short)] -= 1
     return "".join(square * cells.get(colour, 0) for colour, square in BAR)
+
+
+def open_counts(counts):
+    """The line below the bar: the open tasks by colour, nothing for a finished project. Without the
+    squares if it would wrap; the order is that of the bar."""
+    found = [(square, f"{counts[c]} " + ("needs you" if c == "orange" and counts[c] == 1 else BAR_WORDS[c]))
+             for c, square in BAR if c in BAR_WORDS and counts.get(c)]
+    line = " ".join(f"{square} {words}" for square, words in found)
+    if units(line) + len(found) > LINE:    # a square is wider than it counts
+        line = ", ".join(words for _, words in found)
+    return [line] if found else []
 
 
 def percent(done, total):

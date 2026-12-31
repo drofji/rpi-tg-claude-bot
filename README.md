@@ -378,7 +378,7 @@ one:
 - Helpers at once (2), helpers of helpers (no), plan big tasks first
   (yes), short answers for the phone (yes: Claude is asked to answer on one screen), check work before finishing (yes),
   keep READMEs current (no), [answer buttons](#answer-buttons) (yes),
-  [knowledge](#knowledge) (off).
+  [knowledge](#knowledge) (on).
 - **Claude inside Claude** (`claude` run in the shell): ask (default), allow or
   deny. An own command rule for `claude *` wins.
 - **Own instructions**: free text, up to 1500 characters. The common and the
@@ -429,9 +429,10 @@ The checks are simple file name rules and can miss things.
 
 The `🗺 Progress` button (keyboard and menu) opens **Progress**: every project with a
 task list, 3 on a page, the most recently used first, finished ones last. Each
-shows its percent done, "done of total" and a bar of 10 squares over all
-versions, without dropped tasks: green done, blue working, yellow waiting (for
-you, for its turn, or a chat without a signal), white inactive. The button below opens the project's
+shows its percent done and a bar of 10 squares over all versions, without
+dropped tasks: green done, blue working, yellow queued (waits for its turn),
+orange needs you (an answer, a plan to approve or start, a commit, or a chat without a
+signal), white inactive. The line below the bar counts the open tasks by colour. The button below opens the project's
 tasks and names its open version. Projects with their own tracker are counted
 by status only.
 
@@ -465,6 +466,10 @@ work. If Git does not ignore the file, the screen warns and offers to fix
   confirmation (`✖ Drop` keeps it in the history instead). Its number is not used
   again. A chat bound to the task is released; while it still has work, stop
   it first.
+- `🗑 Delete several` on the task list of a version (two tasks or more) lets you
+  tick tasks over several pages, or a whole page. The confirmation names every
+  one. A task that changed since you ticked it, or whose chat still works, is
+  kept and named. The picks are forgotten when the bot restarts.
 - When the last task of a version is done, closing is offered: on the done card
   and under `Can wait` in Needs you. Closing makes no tag, release or version
   bump; open tasks are moved first.
@@ -502,7 +507,7 @@ again with the plan. The chat that checks a task does not.
 
 ## Knowledge
 
-Settings → Working habits → `Knowledge` (off by default, common or per project):
+Settings → Working habits → `Knowledge` (on by default, common or per project):
 Claude finds and saves lasting knowledge of the project in its own database.
 Nothing is deleted. Text that is not English or holds something like a password,
 key or e-mail address is refused; this filter knows common forms, not every

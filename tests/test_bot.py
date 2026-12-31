@@ -98,7 +98,14 @@ sys.addaudithook(audit)
 exec(code, {"__name__": "__main__", "__file__": __file__, "__builtins__": __builtins__})
 """
 CODE = Path(tempfile.mkdtemp(prefix="claudebot-code-")) / "bot"    # compiled once, not at every start
-CODE.write_bytes(marshal.dumps(compile(BOT.read_text(), str(BOT), "exec")))
+# The tests run with "Knowledge" off unless they set it, so that no test starts the real knowledge
+# service by itself. SHIPPED is the bot as it is; InProcess does the same for a loaded module.
+SHIPPED = CODE.with_name("shipped")
+KNOWLEDGE_DEFAULT = '"knowledge": ("Knowledge", "habits", {"on": "on", "off": "off"}, "%s"),'
+assert KNOWLEDGE_DEFAULT % "on" in BOT.read_text()
+for path, default in ((CODE, "off"), (SHIPPED, "on")):
+    source = BOT.read_text().replace(KNOWLEDGE_DEFAULT % "on", KNOWLEDGE_DEFAULT % default)
+    path.write_bytes(marshal.dumps(compile(source, str(BOT), "exec")))
 atexit.register(shutil.rmtree, CODE.parent, True)
 RUN_CODE = re.search(r'RUN_CODE = """(.*?)"""', (TESTS / "fake_claude.py").read_text(), re.S)[1]
 
@@ -112,7 +119,7 @@ ICONS = set("\U0001f4ac\u2795\u2630\U0001f5fa\U0001f319\U0001f4ca\u2139\u23f3\u2
             "\U0001f4da\U0001f9fe\U0001f50d\U0001f44e")
 FORBIDDEN = re.compile(r"\b(sessions?|subagents?|tokens?|exit codes?|roadmaps?|callbacks?|digests?|transcripts?|prompts?)\b",
                        re.I)
-DELETES = ("del:", "delyes", "std:", "stdy", "rd:", "wc:", "wcy", "sr:", "sry", "rmk", "ir:", "iry", "id:", "idy")
+DELETES = ("del:", "delyes", "std:", "stdy", "rd:", "wc:", "wcy", "sr:", "sry", "rmk", "rmzy", "ir:", "iry", "id:", "idy")
 
 
 def paging(button):
@@ -292,6 +299,7 @@ def unsaid(history, taps, kept, unedited):
 class BotCase(unittest.TestCase):
     env = {}
     bot_file = BOT    # a copy elsewhere finds another kb.py beside it
+    compiled = CODE    # SHIPPED: with the real defaults
     unchecked = ()    # numbers of the rules a test may break; say why where this is set
 
     def check_chat(self):
@@ -347,14 +355,14 @@ class BotCase(unittest.TestCase):
                "ALLOWED_USER": str(USER), "TELEGRAM_API": self.tg.url,
                "CLAUDE_BIN": str(TESTS / "fake_claude.py"),
                "FAKE_CLAUDE_LOG": str(self.tmp / "claude.log"),
-               "FAKE_UPDATES": str(self.tmp / "updates"), "FAKE_BOT_CODE": str(CODE),
+               "FAKE_UPDATES": str(self.tmp / "updates"), "FAKE_BOT_CODE": str(self.compiled),
                "PROGRESS_EVERY": "0.1", "PROGRESS_IDLE": "0.3",
                "SCHEDULER_TICK": "0.1", "RETRY_DELAY": "0.02", "EXIT_GRACE": "0.5",
                "IDLE_CLOSE": "0.05", "ROUTE_MODEL": "off", "TAP_GUARD": "0.05",
                "KEYS_SOON": "3600", "KEYS_GAP": "3600",    # no renewed keyboard unless a test wants one
                **self.env}
         self.output = open(self.tmp / "bot.log", "a")
-        self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(self.bot_file), str(CODE)], env=env,
+        self.proc = subprocess.Popen([sys.executable, "-B", "-c", LAUNCHER, str(self.bot_file), str(self.compiled)], env=env,
                                      stdout=self.output, stderr=subprocess.STDOUT)
         self.wait(lambda: self.tg.of("deleteMyCommands"), "bot start")
 
@@ -1546,6 +1554,7 @@ class InProcess:
             spec = importlib.util.spec_from_file_location("bot_under_test", BOT)
             self.bot = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(self.bot)
+        self.bot.SETTINGS["knowledge"] = (*self.bot.SETTINGS["knowledge"][:3], "off")    # as in CODE
         bot, real = self.bot, self.bot.log
         bot.under_lock = []
 
@@ -2448,6 +2457,7 @@ class RealUpdatesTests(unittest.TestCase):
         self.addCleanup(sock.close)
         sock.bind(str(case.tmp / "notify"))
         sock.settimeout(8)
+        case.write_state({"config": {"common": {"values": {"knowledge": "off"}}}})    # no real service
         env = {"PATH": os.environ["PATH"], "HOME": str(case.tmp / "home"),
                "STATE_DIRECTORY": str(case.tmp / "state"),
                "CREDENTIALS_DIRECTORY": str(case.tmp / "credentials"), "ALLOWED_USER": str(USER),
@@ -3366,6 +3376,7 @@ class BaseStyleTests(InProcess, unittest.TestCase):
                             ("tk:c1:r", "primary"), ("su:i1:y", "success"), ("su:i1:n", None),
                             ("pj:o1:s:0", "success"), ("pj:o1:r:0", None), ("ap:c:ab", "success"),
                             ("ap:p", None), ("retry:ab", "primary"), ("stop:x", "danger"), ("rmky:a:b", "danger"),
+                            ("rmzy:a:b:c", "danger"), ("rmzc:a:b", None),
                             ("cont:x", "success"), ("use:x", None), ("rq", None), ("ap", None)):
             self.assertEqual(self.bot.button_style(data), style, data)
 
@@ -5994,7 +6005,7 @@ class KeyLeftoverTests(InProcess, unittest.TestCase):
         bot.requests["r"] = {"sid": sid_of(2), "waiting": True}    # it waits for the user
         self.assertEqual(bot.key_counts()[1], 1)
 
-    def test_a_silent_chat_is_yellow(self):
+    def test_a_silent_chat_is_orange(self):
         bot = self.bot
         folder = bot.PROJECTS / "demo" / ".claude"
         folder.mkdir(parents=True)
@@ -6005,7 +6016,7 @@ class KeyLeftoverTests(InProcess, unittest.TestCase):
         self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"blue": 1})
         for name, value in (("late", ("restart", 0)), ("alert", 5)):
             setattr(progress, name, value)
-            self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"yellow": 1}, name)
+            self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"orange": 1}, name)
             setattr(progress, name, None)
 
 
@@ -7085,6 +7096,85 @@ class RoadmapDeleteTests(RoadmapCase):
         self.assertIn(f"rmk:{DEMO}:1", self.buttons(sent[-1]))
 
 
+class RoadmapDeleteSeveralTests(RoadmapCase):
+    ready, set_status, bind = (RoadmapDeleteTests.ready, RoadmapDeleteTests.set_status,
+                               RoadmapDeleteTests.bind)
+
+    def open(self, count=7):
+        self.ready(*(f"Feature {n}" for n in range(1, count + 1)))
+        version = self.one(self.page(f"rmb:{DEMO}")[1], "rml:")
+        self.ref = version.split(":")[2]
+        self.assertIn(f"rmz:{DEMO}:{self.ref}", self.page(version)[1])
+        return self.page(f"rmz:{DEMO}:{self.ref}")
+
+    def toggle(self, number, page=0):
+        return self.page(f"rmzt:{DEMO}:{self.ref}:{number}:{page}")
+
+    def confirm(self):
+        text, buttons = self.page(f"rmzc:{DEMO}:{self.ref}")
+        self.assertIn("cannot be undone", text)
+        self.assertIn(f"bk:rmz:{DEMO}:{self.ref}:0", buttons)
+        return text, self.one(buttons, f"rmzy:{DEMO}:{self.ref}:")
+
+    def ids(self):
+        return [t["id"] for t in self.data_()["tasks"]]
+
+    def test_select_over_pages_and_delete(self):
+        text, buttons = self.open()
+        self.assertIn("0 of 7", text)
+        self.assertNotIn(f"rmzc:{DEMO}:{self.ref}", buttons)
+        self.assertIn(f"rmz:{DEMO}:{self.ref}:1", buttons)
+        self.assertIn("1 of 7", self.toggle(1)[0])
+        self.assertIn("1 of 7", self.page(f"rmz:{DEMO}:{self.ref}:1")[0])
+        self.assertIn("3 of 7", self.page(f"rmza:{DEMO}:{self.ref}:1")[0])
+        self.assertIn("1 of 7", self.page(f"rmza:{DEMO}:{self.ref}:1")[0])    # cleared again
+        self.page(f"rmza:{DEMO}:{self.ref}:0")
+        text = self.page(f"rmza:{DEMO}:{self.ref}:1")[0]
+        self.assertIn("7 of 7", text)
+        self.toggle(4)
+        approvals = self.tmp / "state" / "roadmap.json"
+        uid = self.data_()["uid"]
+        approvals.write_text(json.dumps({uid: {"3": "x", "9": "y"}}))
+        next_id = self.data_()["next_id"]
+        text, data = self.confirm()
+        self.assertIn("Delete 6 tasks", text)
+        self.assertIn("6 of them not done or dropped", text)
+        for number in (1, 2, 3, 5, 6, 7):
+            self.assertIn(f"#{number} Feature {number}", text)
+        self.assertNotIn("#4 ", text)
+        self.assertIn("6 tasks deleted", self.page(data)[0])
+        self.assertEqual(self.ids(), [4])
+        self.assertEqual(self.data_()["next_id"], next_id)
+        self.assertEqual(json.loads(approvals.read_text()), {uid: {"9": "y"}})
+        self.assertIn("Nothing was deleted", self.page(data)[0])    # a double tap
+        self.assertEqual(self.ids(), [4])
+        self.assert_short_buttons()
+
+    def test_stale_confirmation_and_fresh_start(self):
+        self.open(3)
+        self.toggle(1)
+        data = self.confirm()[1]
+        self.toggle(2)
+        self.assertIn("Nothing was deleted", self.page(data)[0])
+        self.assertEqual(self.ids(), [1, 2, 3])
+        self.assertIn("0 of 3", self.page(f"rmz:{DEMO}:{self.ref}")[0])
+
+    def test_changed_and_busy_tasks_are_kept(self):
+        self.ready("One", "Two", "Three")
+        self.bind(2)
+        self.ref = self.one(self.page(f"rmb:{DEMO}")[1], "rml:").split(":")[2]
+        self.page(f"rmz:{DEMO}:{self.ref}")
+        self.page(f"rmza:{DEMO}:{self.ref}:0")
+        data = self.confirm()[1]
+        self.set_status(3, "done")
+        self.message("slow one")
+        self.wait(self.claude_calls, "claude")
+        self.tap(data)    # the progress message comes in between, so no page()
+        self.said("1 task deleted. Kept: #2 still works, #3 changed.")
+        self.assertEqual(self.ids(), [2, 3])
+        self.assertIn("task", self.state()["sessions"][SID])
+
+
 class RoadmapOutsideTests(RoadmapCase):
     ready, set_status, bind = (RoadmapDeleteTests.ready, RoadmapDeleteTests.set_status,
                                RoadmapDeleteTests.bind)
@@ -7540,7 +7630,7 @@ def roadmap_of(tasks, version="0.9"):
 class ProgressPurePageTests(InProcess, unittest.TestCase):
     def test_bar_and_percent(self):
         bar, percent = self.bot.bar_cells, self.bot.percent
-        green, blue, yellow, white = (square for _, square in self.bot.BAR)
+        green, blue, yellow, orange, white = (square for _, square in self.bot.BAR)
         self.assertEqual(bar({}), white * 10)
         self.assertEqual(bar({"green": 4}), green * 10)
         self.assertEqual(bar({"green": 1, "white": 999}), green + white * 9)
@@ -7557,6 +7647,13 @@ class ProgressPurePageTests(InProcess, unittest.TestCase):
                         for colour, square in self.bot.BAR:
                             if a + b + c + d:
                                 self.assertEqual(square in cells, bool(counts[colour]), counts)
+        self.assertEqual(bar({c: 1 for c, _ in self.bot.BAR}), "".join(s * 2 for _, s in self.bot.BAR))
+        line = self.bot.open_counts
+        self.assertEqual(line({"green": 5}), [])
+        self.assertEqual(line({"green": 5, "blue": 4, "orange": 1}), [f"{blue} 4 working {orange} 1 needs you"])
+        self.assertEqual(line({"yellow": 3, "white": 2}), [f"{yellow} 3 queued {white} 2 inactive"])
+        self.assertEqual(line({"blue": 4, "yellow": 3, "orange": 2, "white": 1}),
+                         ["4 working, 3 queued, 2 need you, 1 inactive"])
         self.assertEqual([percent(*x) for x in ((0, 0), (0, 5), (1, 1000), (999, 1000), (7, 7), (10, 17))],
                          [0, 0, 1, 99, 100, 58])
 
@@ -7570,17 +7667,18 @@ class ProgressPurePageTests(InProcess, unittest.TestCase):
         self.assertIsNone(colour("dropped", **every))
         self.assertEqual(colour("done", working=True, queued=True), "green")
         self.assertEqual(colour("done", {"phase": "commit", "by": "s1"}), "green")
-        self.assertEqual(colour("done", {"phase": "commit"}), "yellow")
-        self.assertEqual(colour("in_progress", **every), "yellow")
+        self.assertEqual(colour("done", {"phase": "commit"}), "orange")
+        self.assertEqual(colour("in_progress", **every), "orange")
         for step in ("user", "stuck", "commit"):
-            self.assertEqual(colour("in_progress", {"phase": step}, working=True), "yellow", step)
+            self.assertEqual(colour("in_progress", {"phase": step}, working=True), "orange", step)
         self.assertEqual(colour("in_progress", {"phase": "commit", "granted": {"at": 1}}), "yellow")
         for step in ("reported", "verify", "back"):
             self.assertEqual(colour("in_progress", {"phase": step}, queued=True), "blue", step)
         self.assertEqual(colour("in_progress", {"phase": "commit", "by": "s1"}), "blue")
         self.assertEqual(colour("planned", working=True, complete=True), "blue")
         self.assertEqual(colour("in_progress", queued=True), "yellow")
-        self.assertEqual(colour("planned", complete=True), "yellow")
+        self.assertEqual(colour("planned", complete=True), "orange")
+        self.assertEqual(colour("planned", complete=True, queued=True), "yellow")
         self.assertEqual(colour("in_progress"), "blue")
         self.assertEqual(colour("planning", listed=True), "blue")
         for status in ("planning", "planned", "idea"):
@@ -7600,10 +7698,11 @@ class ProgressPageTests(RoadmapCase):
                               ("dropped", 0)], "0.26.0")
         self.begin()
         text, buttons = self.page("lv:tasks")
-        for part in ("\U0001f5fa <b>Progress</b>", "<b>demo</b> \u00b7 40 % \u00b7 2 of 5 done",
-                     "1 working, 1 waiting, 1 inactive", "\U0001f7e9" * 4 + "\U0001f7e6" * 2,
-                     "green done, blue working"):
+        for part in ("\U0001f5fa <b>Progress</b>", "<b>demo</b> \u00b7 40 %\n",
+                     "\U0001f7e9" * 4 + "\U0001f7e6" * 2 + "\U0001f7e7" * 2 + "\u2b1c" * 2
+                     + "\n1 working, 1 needs you, 1 inactive"):
             self.assertIn(part, text)
+        self.assertNotIn("done", text)
         self.assertEqual(buttons[0], f"rm:{DEMO}")
         self.assertEqual(self.tg.of("editMessageText")[-1]["reply_markup"]["inline_keyboard"][0][0]["text"]
                          if self.tg.of("editMessageText") else
@@ -7627,7 +7726,7 @@ class ProgressPageTests(RoadmapCase):
         self.assertIn("tasks:1", buttons)
         second = self.page("tasks:1")[0]
         self.assertLess(second.index("aaa-finished"), second.index("bbb-empty"))
-        self.assertIn("100 % \u00b7 1 of 1 done", second)
+        self.assertIn("100 %\n" + "\U0001f7e9" * 10, second)
         self.assertIn("no tasks yet", second)
 
     def test_three_full_projects_fit(self):
@@ -7641,7 +7740,7 @@ class ProgressPageTests(RoadmapCase):
         self.begin()
         text = self.page("lv:tasks")[0]
         self.assertNotIn("expandable", text)
-        self.assertEqual(text.count("30 working, 30 waiting"), 3)
+        self.assertEqual(text.count("30 working, 30 need you, 30 inactive"), 3)
 
     def test_foreign_tracker(self):
         folder = self.demo / ".claude"
@@ -7652,10 +7751,10 @@ class ProgressPageTests(RoadmapCase):
         (folder / "issues.py").write_text("")
         self.begin()
         text = self.page("lv:tasks")[0]
-        for part in ("33 % \u00b7 1 of 3 done", "1 working, 1 inactive (read-only)"):
+        for part in ("33 % \u00b7 read-only\n", "\n\U0001f7e6 1 working \u2b1c 1 inactive"):
             self.assertIn(part, text)
 
-    def test_open_request_turns_yellow(self):
+    def test_open_request_turns_orange(self):
         (self.demo / ".claude").mkdir()
         self.file.write_text(json.dumps(roadmap_of([("in_progress", 1)])))
         state = old_state(whatsnew=VERSION)
@@ -7667,7 +7766,7 @@ class ProgressPageTests(RoadmapCase):
         self.message("needperm")
         self.wait(lambda: any("rm -rf build" in t for t in self.tg.texts()), "request")
         self.press("lv:tasks")    # the work message keeps changing, so look for the page itself
-        self.said("1 waiting")
+        self.said("1 needs you")
 
 
 class ForeignTests(RoadmapCase):
@@ -7680,7 +7779,8 @@ class ForeignTests(RoadmapCase):
         before = {p.name: p.read_bytes() for p in folder.iterdir()}
         self.begin()
         writes = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
-                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy")
+                  "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy",
+                  "rmz", "rmzt", "rmza", "rmzc", "rmzy")
 
         def read_only(found):
             self.assertFalse([d for d in found[1] if d.split(":")[0] in writes], found)
@@ -7697,7 +7797,9 @@ class ForeignTests(RoadmapCase):
             self.assertIn("only reads it", self.page(f"{data}:{DEMO}")[0])
         self.assertIn("only reads it", self.page(f"rmd:{DEMO}:5")[0])
         for data in (f"rmk:{DEMO}:5", f"rmky:{DEMO}:5:00000000",
-                     f"rmf:{DEMO}:5", f"rmfy:{DEMO}:5:00000000"):
+                     f"rmf:{DEMO}:5", f"rmfy:{DEMO}:5:00000000",
+                     f"rmz:{DEMO}:0.000000", f"rmzt:{DEMO}:0.000000:5:0", f"rmza:{DEMO}:0.000000:0",
+                     f"rmzc:{DEMO}:0.000000", f"rmzy:{DEMO}:0.000000:00000000"):
             self.assertIn("only reads it", self.page(data)[0])
         self.assertNotIn("input", self.state())
         self.tap(f"rmw:{DEMO}:5")
@@ -12858,7 +12960,7 @@ class PageTests(RoadmapCase):
             (f"use:{sid_of(1)}", "demo"), (f"hist:{sid_of(1)}", "\U0001f4dc"), ("sess:0", "Chats"),
             ("new", "New chat"), ("newproj", "New project"), ("projects", "Projects"), (f"p:{DEMO}", "demo"),
             (f"pp:{DEMO}:0", "demo"), ("lv:tasks", "Progress"), (f"rm:{DEMO}", "Tasks"), (f"rmb:{DEMO}", "Versions"),
-            (f"rmg:{DEMO}", "Tasks"), (version, "0.9"),
+            (f"rmg:{DEMO}", "Tasks"), (version, "0.9"), (f"rmz:{DEMO}:{ref}", "Delete several"),
             (f"rmt:{DEMO}:1", "Feature"), (f"rmv:{DEMO}:1", "which version"), (f"rmk:{DEMO}:1", "Delete task"),
             (f"rmf:{DEMO}:1", "Already done"), (f"rmc:{DEMO}:{ref}", "Close version"),
             ("lv:settings", "Settings"), (f"sg:{DEMO}", "settings"),
@@ -14064,6 +14166,73 @@ class KnowledgeTests(SettingsCase):
         self.assertIn("Nothing is deleted.", self.last("Now: off")["text"])
         self.tap("sv:-:knowledge:on")
         self.said("✅ Saved: Knowledge: on")
+
+
+class KnowledgeDefaultTests(SettingsCase):
+    """The bot with its real defaults."""
+    compiled = SHIPPED
+    env = KnowledgeTests.env
+    noted, assert_untouched = KnowledgeTests.noted, KnowledgeTests.assert_untouched
+
+    def setUp(self):
+        super().setUp()
+        code = self.tmp / "code"
+        code.mkdir()
+        for name in ("bot.py", "updates.py", "box.py"):
+            shutil.copy(BOT.parent / name, code / name)
+        (code / "kb.py").write_text(FAKE_KB)
+        self.bot_file = code / "bot.py"
+        self.folder = self.tmp / "state" / "kb"
+
+    def test_a_fresh_state_has_it_on(self):
+        self.start()
+        self.wait(lambda: self.noted("start"), "service")
+        call = self.run_prompt("plain")
+        self.assertIn("<knowledge-rules>", call["prompt"])
+        self.assertIn("--mcp-config", call["args"])
+        self.tap("so:-:knowledge")
+        self.last("Now: on")
+
+    def assert_stays_off(self, state):
+        self.start(state)
+        for n in range(2):
+            if n:
+                self.restart()
+            self.assert_untouched(self.run_prompt(f"plain {n}"))
+            self.assertFalse(self.folder.exists())
+
+    def test_common_off_stays_off(self):
+        self.start(old_state())
+        self.tap("sv:-:knowledge:off")
+        self.said("\u2705 Saved: Knowledge: off")
+        self.kill()
+        (self.folder / "fake.log").unlink(missing_ok=True)
+        shutil.rmtree(self.folder, True)    # of the time before the tap
+        self.tg.calls.clear()
+        self.assert_stays_off(None)
+
+    def test_project_off_stays_off(self):
+        self.assert_stays_off(old_state(config={"common": {"values": {"knowledge": "off"}},
+                                                "projects": {"demo": {"values": {"knowledge": "off"}}}}))
+
+    def test_project_off_beats_the_default(self):
+        self.start(old_state(config={"projects": {"demo": {"values": {"knowledge": "off"}}}}))
+        self.wait(lambda: self.noted("start"), "service")    # on for all other projects
+        for n in range(2):
+            if n:
+                self.restart()
+            self.assert_untouched(self.run_prompt(f"plain {n}"))
+
+    def test_without_kb_py_nothing_happens(self):
+        (self.tmp / "code" / "kb.py").unlink()
+        self.start()
+        self.assert_untouched(self.run_prompt("plain"))
+        self.assertFalse(self.folder.exists())
+        self.tap("sg:-:habits")
+        self.wait(lambda: "Knowledge: not installed yet" in str(self.tg.calls), "button")
+        self.tap("settings")
+        self.assertNotIn("knowledge", self.last("Settings")["text"].lower())
+        self.assertNotIn("Traceback", (self.tmp / "bot.log").read_text())
 
 
 class KnowledgeMissingTests(SettingsCase):

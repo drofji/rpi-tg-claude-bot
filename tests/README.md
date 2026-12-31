@@ -106,7 +106,9 @@ python3 -m unittest discover -s tests
   (replacement by a running bot), `KeyRenewTests` (hold times, gap, old message)
   and `KeyLeftoverTests` (stop before the deletion, working chats only, a silent
   chat on the Progress page).
-- Knowledge base: `KnowledgeTests`, `KnowledgeMissingTests` and
+- Knowledge base: the other tests run with the setting off unless they set it
+  (`CODE` and `InProcess` change the default); `KnowledgeDefaultTests` uses the
+  bot as shipped (`SHIPPED`). `KnowledgeTests`, `KnowledgeMissingTests` and
   `KnowledgeUnitTests` (runs and service), on a copy of `bot.py` beside a small
   fake `kb.py` (`die` and `broken` in its folder crash it or keep it from
   starting). What the bot notes and shows is tested against `fake_kb.py`, which
