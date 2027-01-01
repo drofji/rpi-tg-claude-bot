@@ -1547,7 +1547,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.39.1"
+__version__ = "0.39.2"
 REQUIRES_SYSTEM = 2
 
 
@@ -1935,9 +1935,9 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.39.1**
+WHATS_NEW = """**What's new in 0.39.2**
+Progress and tasks agree with Chats.
 Chats: one icon for each state.
-The top says who goes on by itself.
 Solved chats leave after 30 minutes.
 Chats, Closed: tap to bring one back.
 A new chat offers free tasks.
@@ -10969,36 +10969,20 @@ def project_progress(names):
         except (RoadmapError, OSError) as e:
             entry["error"] = user_words(redact(e))
         found.append(entry)
+    sides = sides_of({entry["name"]: data for entry, data, _ in read if not entry["foreign"]})
     with lock:
-        listed = {sid for sid, _ in grouped_sessions()}
-        chats, checks = collections.defaultdict(set), collections.defaultdict(list)
-        for sid, s in state["sessions"].items():
-            binding = task_binding(sid)
-            if binding:
-                chats[s["project"], binding["id"]].add(sid)
-        for c in state["checks"].values():
-            checks[c["uid"], c["id"]].append(c)
-        asking = {i["sid"] for i in requests.values()} | set(state["interrupted"]) \
-            | {sid for sid, e in state["replies"].items() if e.get("labels")}
-        queued = {sid for sid in state["sessions"] if is_waiting(sid)}
-        working = set(running) - queued
-        queued |= {j["sid"] for j in state["jobs"] if j["kind"] in ("limit", "update")}
-        silent = {sid for sid, p in progresses.items() if p.late or p.alert}    # "No signal"
-        for entry, data, git in read:
-            colours = []
-            for task in data["tasks"]:
-                of = [] if entry["foreign"] else checks.get((data["uid"], task["id"]), [])
-                check = next((c for c in of if c["phase"] != "done"), of[-1] if of else None)
-                sids = set() if entry["foreign"] else set(chats.get((entry["name"], task["id"]), ()))
-                sids |= {check[k] for k in ("sid", "checker", "by") if check and check.get(k)}
-                asks = bool(sids & asking)
-                where = None if entry["foreign"] else stage(
-                    task["status"], None, check, git=git, device=None, busy=False, asking=asks, until=None)
-                colours.append(task_colour(
-                    task["status"], where, check, asking=asks or bool(sids & silent), working=bool(sids & working),
-                    queued=bool(sids & queued), listed=bool(sids & listed),
-                    complete=not entry["foreign"] and roadmap_complete(task)))
-            entry["counts"] = collections.Counter(c for c in colours if c)
+        checks = task_checks()
+    for entry, data, git in read:
+        foreign, colours = entry["foreign"], []
+        for task in data["tasks"]:
+            side = sides.get((entry["name"], task["id"]))
+            where = None
+            if task["status"] == "done" and not foreign:    # its commit may still be open
+                where = stage("done", None, checks.get((data["uid"], task["id"])), git=git, device=None,
+                              busy=False, asking=side == "you", until=None)
+            colours.append(task_colour(task["status"], where, side=side, foreign=foreign,
+                                       complete=not foreign and roadmap_complete(task)))
+        entry["counts"] = collections.Counter(c for c in colours if c)
     return found
 
 
@@ -12447,6 +12431,78 @@ def paginate(items, page, callback, names=("‹ Back", "More ›"), size=None):
     return items[page * size:(page + 1) * size], [nav] if nav else [], count, page
 
 
+def chat_item(sid, s, tasks, commits, moves, installs, why=True):
+    """(sid, session, state, task status, why it waits) of a chat. Call with the lock held."""
+    return (sid, s, session_state(sid, tasks), task_status(sid, tasks),
+            why_waits(wait_facts(sid, tasks, commits, moves=moves, installs=installs)) if why else None)
+
+
+def task_sides(lists):
+    """{(project, task id): group of LOOKS} of the tasks that have a chat, closed and checker chats too:
+    what the page Chats says about it, of several chats the first of you, works, auto, rest. lists:
+    {project: task list as read}. Never under the lock."""
+    with lock:
+        sids = [sid for sid, s in state["sessions"].items() if s["project"] in lists and task_binding(sid)]
+    if not sids:
+        return {}
+    moves, commits, installs = chat_moves(sids, lists), commit_holds(set(lists)), update_waiting()
+    tasks = {name: {t["id"]: t["status"] for t in data["tasks"]} for name, data in lists.items()}
+    order, out = ("you", "works", "auto", "rest"), {}
+    with lock:
+        for sid in sids:
+            s, binding = state["sessions"].get(sid), task_binding(sid)
+            if not s or not binding:
+                continue
+            group = LOOKS[chat_kind(*chat_item(sid, s, tasks, commits, moves, installs))].group
+            found = (s["project"], binding["id"])
+            out[found] = min(group, out.get(found, group), key=order.index)
+    return out
+
+
+def task_checks():
+    """{(roadmap uid, task id): its open check, else its last one}. Call with the lock held."""
+    out = {}
+    for c in state["checks"].values():
+        found = out.get((c["uid"], c["id"]))
+        if not found or found["phase"] == "done":
+            out[c["uid"], c["id"]] = dict(c)
+    return out
+
+
+def check_side(check):
+    """The group of a task by its check, for one without a chat; None if the check says nothing. Pure."""
+    phase = (check or {}).get("phase")
+    if phase in ("user", "stuck"):
+        return "you"
+    if phase == "commit":
+        return "auto" if check.get("by") or check.get("granted") else "you"
+    return {"reported": "auto", "verify": "works", "back": "auto"}.get(phase)
+
+
+def sides_of(lists):
+    """{(project, task id): "you", "works", "auto", "rest" or None} of all tasks of these lists, for
+    Progress and the task lists: by its chat, else its check, else whether it was left without a chat.
+    Never under the lock."""
+    chats = task_sides(lists)
+    with lock:
+        checks = task_checks()
+        offered = dict(state.get("roadmap_offered", {}))
+        bound = {(s["project"], b["id"]) for sid, s in state["sessions"].items()
+                 for b in [task_binding(sid)] if b}
+    out = {}
+    for name, data in lists.items():
+        with_chat = {number for project, number in bound if project == name}
+        with_check = {number for uid, number in checks if uid == data["uid"]}
+        for task in data["tasks"]:
+            side, check = chats.get((name, task["id"])), check_side(checks.get((data["uid"], task["id"])))
+            if not side or side == "rest" and check == "you":    # only the chat of its check is left
+                side = check
+            if not side and chat_gone(task, with_chat, with_check):    # like "No chat" in Needs you
+                side = "you" if still_open(offered, data, task["id"]) else "rest"
+            out[name, task["id"]] = side
+    return out
+
+
 def chat_list(project=None, why=True, steps=None):
     """The listed chats as (sid, session, state, task status, why it waits): grouped by project, the most
     recently used first; in each what works, what needs the user, what goes on by itself, the rest.
@@ -12461,8 +12517,7 @@ def chat_list(project=None, why=True, steps=None):
     if steps is not None:
         steps.update({sid: move[4] for sid, move in moves.items()})
     with lock:
-        found = [(sid, x, session_state(sid, tasks), task_status(sid, tasks),
-                  why_waits(wait_facts(sid, tasks, commits, moves=moves, installs=installs)) if why else None)
+        found = [chat_item(sid, x, tasks, commits, moves, installs, why)
                  for sid, x in items if sid in state["sessions"]]
         order = list(dict.fromkeys(x["project"] for _, x in items))
         return sorted(found, key=lambda x: list_order(order.index(x[1]["project"]), LOOKS[chat_kind(*x)].group,
@@ -14273,11 +14328,14 @@ def task_overview(project, data, loaded):
         return []
     maybe = {t["id"] for t in leftovers(project, data)}
     approved = approvals_load(APPROVALS_FILE).get(data["uid"], {}) if loaded else {}
+    foreign = "uid" not in data
+    sides = {} if foreign else sides_of({project: data})
     found = []
     for t in data["tasks"]:
         where = stage_in(project, loaded, t["id"])
         ok = not loaded or t["status"] == "planned" and approved.get(str(t["id"])) == roadmap_digest(t)
-        found.append((t, where, task_group(t["status"], where, ok, t["id"] in maybe), t["id"] in maybe))
+        group = task_group(t["status"], where, ok, t["id"] in maybe, sides.get((project, t["id"])), foreign)
+        found.append((t, where, group, t["id"] in maybe))
 
     def order(entry):
         task, _, group, _ = entry
@@ -14300,11 +14358,25 @@ def task_entries(data, shown, foreign):
 
 
 def task_counts(overview):
-    """"Needs you 1", "Working 2", "Next #3"."""
+    """"Needs you 1", "Working 2", "Queued 1" if any, "Next #3"."""
     groups = [group for _, _, group, _ in overview]
     out = [f"Needs you {groups.count('waits')}", f"Working {groups.count('working')}"]
+    if "queued" in groups:
+        out.append(f"Queued {groups.count('queued')}")
     ready = [t["id"] for t, _, group, _ in overview if group == "ready"]
     return out + ([f"Next #{ready[0]}"] if ready else [])
+
+
+def count_lines(overview, page):
+    """task_counts() and the page count of paginate() in lines that do not wrap: else without "Next",
+    else with the page count below."""
+    parts = task_counts(overview)
+    line = " \u00b7 ".join(parts)
+    if wrapped(line + page) > 1 and parts[-1].startswith("Next "):
+        line = " \u00b7 ".join(parts[:-1])
+    if page and wrapped(line + page) > 1:
+        return [line, page.strip()]
+    return [line + page]
 
 
 def done_of(tasks):
@@ -14342,7 +14414,7 @@ def roadmap_show(project, page=0, note=""):
             filled = done * 10 // total if total else 0
             lines_.append(f"**{bare(version_label(current))}** {'\u2593' * filled}{'\u2591' * (10 - filled)} "
                           f"{done} of {total} done")
-        lines_.append(" \u00b7 ".join(task_counts(overview)) + count)
+        lines_ += count_lines(overview, count)
         lines_.append("All versions: %d of %d done" % done_of(data["tasks"]))
     lines_ += task_entries(data, shown, foreign)
     rows = [roadmap_task_row(scope, t, maybe) for t, _, _, maybe in shown] + nav
@@ -16963,26 +17035,25 @@ def stage_line(found):
     return f"Stage {step} of {total}: {word}" + (f" \u00b7 {who}" if who else "")
 
 
-TASK_GROUPS = ("waits", "working", "ready", "idea", "done", "dropped")    # in the order of a list
+TASK_GROUPS = ("waits", "working", "queued", "inactive", "ready", "idea", "done", "dropped")    # in the order of a list
 
 
-def task_group(status, found, approved=False, maybe=False):
+def task_group(status, found, approved=False, maybe=False, side=None, foreign=False):
     """One of TASK_GROUPS. found: stage() of the task or None; approved: the user approved its plan;
-    maybe: maybe_done()."""
+    maybe: maybe_done(); side: of sides_of(); foreign: from a tracker of the project."""
     if status == "dropped":
         return "dropped"
-    word, who = (found[2], found[3]) if found else ("", "")
     if maybe:
         return "waits"
     if status == "done":    # an update that waits does not reopen every done task
-        return "waits" if who == "your turn" and word == "commit" else "done"
-    if who == "Claude" or who.startswith("waits"):
-        return "working"
-    if status == "planned":
+        return "waits" if found and found[2:] == ("commit", "your turn") else "done"
+    if status == "planned" and side in (None, "rest"):
         return "ready" if approved else "waits"
-    if who == "your turn":
-        return "waits"
-    return "working" if status == "in_progress" else "idea"
+    if side in ("you", "works", "auto"):
+        return {"you": "waits", "works": "working", "auto": "queued"}[side]
+    if status == "in_progress":
+        return "working" if foreign else "inactive"
+    return "idea"
 
 
 BAR = (("green", "\U0001f7e9"), ("blue", "\U0001f7e6"), ("yellow", "\U0001f7e8"),
@@ -16990,27 +17061,18 @@ BAR = (("green", "\U0001f7e9"), ("blue", "\U0001f7e6"), ("yellow", "\U0001f7e8")
 BAR_WORDS = {"blue": "working", "yellow": "queued", "orange": "need you", "white": "inactive"}
 
 
-def task_colour(status, found, check=None, *, asking=False, working=False, queued=False, complete=False,
-                listed=False):
-    """The colour of a task in the progress bar, the first that matches; None for a dropped one.
-    found: stage() of the task or None; check: its entry. asking, working, queued: its chat waits for
-    the user (or gives no signal), works now, waits for its turn. complete: its plan is. listed: it has a listed chat."""
+def task_colour(status, found, *, side=None, complete=False, foreign=False):
+    """The colour of a task in the progress bar; None for a dropped one. found: stage() of a done task or
+    None; side: of sides_of(); complete: its plan is; foreign: from a tracker of the project."""
     if status == "dropped":
         return None
     if status == "done":
         return "orange" if task_group(status, found) == "waits" else "green"
-    step, by = (check or {}).get("phase"), (check or {}).get("by")
-    if asking or step in ("user", "stuck") or step == "commit" and not by and not check.get("granted"):
+    if status == "planned" and complete and side in (None, "rest"):    # to approve or to start
         return "orange"
-    if step == "commit" and not by:    # the user has tapped, it waits for its time
-        return "yellow"
-    if working or step in ("reported", "verify", "back", "commit"):
-        return "blue"
-    if queued:
-        return "yellow"
-    if status == "planned" and complete:    # to approve or to start
-        return "orange"
-    return "blue" if status == "in_progress" or status == "planning" and listed else "white"
+    if side:
+        return {"you": "orange", "works": "blue", "auto": "yellow", "rest": "white"}[side]
+    return "blue" if foreign and status == "in_progress" else "white"
 
 
 def bar_cells(counts, size=10):
@@ -17037,6 +17099,8 @@ def open_counts(counts):
     line = " ".join(f"{square} {words}" for square, words in found)
     if units(line) + len(found) > LINE:    # a square is wider than it counts
         line = ", ".join(words for _, words in found)
+    if units(line) > LINE:    # all four
+        line = line.replace("working", "work").replace("inactive", "idle")
     return [line] if found else []
 
 
@@ -18867,16 +18931,17 @@ TURN_MUST = ("user", "ask", "stuck", "failed", "old", "off")    # the user has t
 SHORT_PAUSES = ("update", "autopilot", "commit", "messages")    # over soon, not worth a row or a line
 
 
-def chat_moves(sids):
+def chat_moves(sids, lists=None):
     """{chat of a task: (kind, what the user has to do, when it goes on, why it rests, "step 3 of 5")} for
-    why_waits(); kind "": only the step. Reads each task list once: never under the lock."""
+    why_waits(); kind "": only the step. Reads each task list once: never under the lock. lists:
+    {project: task list} that is read already."""
     with lock:
         bound = {sid: (state["sessions"][sid]["project"], dict(task_binding(sid))) for sid in sids
                  if sid in state["sessions"] and task_binding(sid)}
     if not bound:
         return {}
-    lists = {}
-    for name in {project for project, _ in bound.values()}:
+    lists = dict(lists or {})
+    for name in {project for project, _ in bound.values()} - set(lists):
         try:
             lists[name] = roadmap_load(PROJECTS / name)
         except (RoadmapError, OSError):

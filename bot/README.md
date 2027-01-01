@@ -465,8 +465,11 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   (More and back), `pj:ID:l:0` (choose an offer), `ap:l:PAGE`. `lv:*` buttons of
   earlier versions open the matching page; lists have 6 entries a page.
 - Progress (`show_tasks`, page `tasks`): `project_progress` reads all task lists
-  first, then the state under one lock; `task_colour`, `bar_cells`, `open_counts`
-  and `percent` are pure.
+  first, then the state. `sides_of` says for each task whether you, Claude or
+  nobody moves next (chat by `task_sides`, as on Chats; else `check_side`; else
+  left without a chat); the task lists use it too (`task_group`, `count_lines`
+  over `task_counts`). `task_colour`, `task_group`, `check_side`, `bar_cells`,
+  `open_counts` and `percent` are pure.
 - Cards: after a run `next_card` sends at most one (plan, offer, idea, finished
   version); the rest stays unmarked and is listed in Needs you. An offer is
   final once marked `shown`. An open task check is its own card.

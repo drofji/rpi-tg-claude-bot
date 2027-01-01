@@ -124,7 +124,8 @@ python3 -m unittest discover -s tests
 - `StageTableTests` (step line), `NeedsCountTests` (what is counted),
   `AskAgainTests` (question sent again) and `RefreshTests` (menu updates itself;
   `REFRESH_*` shortened).
-- Progress page: `ProgressPurePageTests` (bar, percent, colours, in process) and
+- Progress page: `ProgressPurePageTests` (bar, percent, colours, count line, in
+  process), `ProgressStateTests` (each chat state as on Chats, in process) and
   `ProgressPageTests`.
 - Keyboard numbers: `KeyPureTests` (labels, colours, text), `KeyNumberTests`
   (replacement by a running bot), `KeyRenewTests` (hold times, gap, old message)

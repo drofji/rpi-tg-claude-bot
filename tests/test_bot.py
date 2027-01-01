@@ -6726,9 +6726,10 @@ class KeyLeftoverTests(InProcess, unittest.TestCase):
         bot.running[SID] = None
         progress = bot.progresses[SID] = bot.Progress()
         self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"blue": 1})
-        for name, value in (("late", ("restart", 0)), ("alert", 5)):
+        # A late one still counts as working, as on Chats.
+        for name, value, colour in (("late", ("restart", 0), "blue"), ("alert", 5, "orange")):
             setattr(progress, name, value)
-            self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {"orange": 1}, name)
+            self.assertEqual(bot.project_progress(["demo"])[0]["counts"], {colour: 1}, name)
             setattr(progress, name, None)
 
 
@@ -7997,8 +7998,8 @@ class TaskPageTests(RoadmapCase):
         text, buttons = self.page(f"rm:{DEMO}")
         self.assertIn("1 of 7 done", text)
         self.assertIn("All versions: 1 of 7 done", text)
-        self.assertIn("Needs you 1 \u00b7 Working 1", text)
-        self.assertEqual([d.split(":")[2] for d in buttons if d.startswith("rmt:")], ["5", "4", "1", "6", "7"])
+        self.assertIn("Needs you 2 \u00b7 Working 0", text)
+        self.assertEqual([d.split(":")[2] for d in buttons if d.startswith("rmt:")], ["4", "5", "1", "6", "7"])
         self.assertIn("step 2 of 3", text)
         self.assertIn(f"rmb:{DEMO}", buttons)
         self.assertFalse([d for d in buttons if d.startswith("rml:")])
@@ -8146,12 +8147,15 @@ class TaskPureTests(InProcess, unittest.TestCase):
                 (("dropped", None), "dropped"), (("done", found("done", "")), "done"),
                 (("done", found("install", "your turn")), "done"),
                 (("done", found("commit", "your turn")), "waits"), (("idea", found("plan", "")), "idea"),
-                (("idea", None, False, True), "waits"), (("planning", found("plan", "Claude")), "working"),
+                (("idea", None, False, True), "waits"), (("planning", found("plan", "")), "idea"),
+                (("planning", None, False, False, "works"), "working"),
                 (("planned", found("plan", "your turn")), "waits"),
                 (("planned", found("plan", "your turn"), True), "ready"), (("planned", None, True), "ready"),
-                (("in_progress", found("work", "")), "working"),
-                (("in_progress", found("check", "your turn")), "waits"),
-                (("in_progress", found("commit", "waits until 17:00")), "working")):
+                (("planned", None, True, False, "rest"), "ready"), (("planned", None, True, False, "you"), "waits"),
+                (("in_progress", found("work", "")), "inactive"),
+                (("in_progress", None, False, False, None, True), "working"),
+                (("in_progress", None, False, False, "you"), "waits"),
+                (("in_progress", None, False, False, "auto"), "queued")):
             self.assertEqual(self.bot.task_group(*args), wanted, args)
 
     def test_lines(self):
@@ -8373,36 +8377,59 @@ class ProgressPurePageTests(InProcess, unittest.TestCase):
         self.assertEqual(line({"green": 5, "blue": 4, "orange": 1}), [f"{blue} 4 working {orange} 1 needs you"])
         self.assertEqual(line({"yellow": 3, "white": 2}), [f"{yellow} 3 queued {white} 2 inactive"])
         self.assertEqual(line({"blue": 4, "yellow": 3, "orange": 2, "white": 1}),
-                         ["4 working, 3 queued, 2 need you, 1 inactive"])
+                         ["4 work, 3 queued, 2 need you, 1 idle"])
         self.assertEqual([percent(*x) for x in ((0, 0), (0, 5), (1, 1000), (999, 1000), (7, 7), (10, 17))],
                          [0, 0, 1, 99, 100, 58])
 
     def test_colours_and_precedence(self):
-        def colour(status, check=None, **facts):
-            asking = facts.get("asking", False)
-            found = self.bot.stage(status, None, check, git=True, device=None, busy=False, asking=asking,
-                                   until=None)
-            return self.bot.task_colour(status, found, check, **facts)
-        every = {"asking": True, "working": True, "queued": True, "complete": True, "listed": True}
-        self.assertIsNone(colour("dropped", **every))
-        self.assertEqual(colour("done", working=True, queued=True), "green")
-        self.assertEqual(colour("done", {"phase": "commit", "by": "s1"}), "green")
-        self.assertEqual(colour("done", {"phase": "commit"}), "orange")
-        self.assertEqual(colour("in_progress", **every), "orange")
-        for step in ("user", "stuck", "commit"):
-            self.assertEqual(colour("in_progress", {"phase": step}, working=True), "orange", step)
-        self.assertEqual(colour("in_progress", {"phase": "commit", "granted": {"at": 1}}), "yellow")
-        for step in ("reported", "verify", "back"):
-            self.assertEqual(colour("in_progress", {"phase": step}, queued=True), "blue", step)
-        self.assertEqual(colour("in_progress", {"phase": "commit", "by": "s1"}), "blue")
-        self.assertEqual(colour("planned", working=True, complete=True), "blue")
-        self.assertEqual(colour("in_progress", queued=True), "yellow")
-        self.assertEqual(colour("planned", complete=True), "orange")
-        self.assertEqual(colour("planned", complete=True, queued=True), "yellow")
-        self.assertEqual(colour("in_progress"), "blue")
-        self.assertEqual(colour("planning", listed=True), "blue")
-        for status in ("planning", "planned", "idea"):
-            self.assertEqual(colour(status), "white", status)
+        colour = self.bot.task_colour
+        self.assertIsNone(colour("dropped", None, side="you", complete=True))
+        self.assertEqual(colour("done", None, side="works"), "green")
+        done = lambda **check: self.bot.stage("done", None, {"phase": "commit", **check}, git=True,
+                                              device=None, busy=False, asking=False, until=None)
+        self.assertEqual(colour("done", done(by="s1")), "green")
+        self.assertEqual(colour("done", done()), "orange")
+        self.assertEqual(colour("planned", None, complete=True), "orange")
+        self.assertEqual(colour("planned", None, side="rest", complete=True), "orange")
+        self.assertEqual(colour("planned", None, side="works", complete=True), "blue")
+        self.assertEqual(colour("planned", None, side="auto", complete=True), "yellow")
+        self.assertEqual(colour("in_progress", None, foreign=True), "blue")
+        for status in ("in_progress", "planning", "planned", "idea"):
+            self.assertEqual(colour(status, None), "white", status)
+
+    def test_every_chat_state(self):
+        wanted = {"you": ("orange", "waits"), "works": ("blue", "working"), "auto": ("yellow", "queued"),
+                  "rest": ("white", "inactive")}
+        self.assertEqual({look.group for look in self.bot.LOOKS.values()}, set(wanted))
+        for kind, look in self.bot.LOOKS.items():
+            found = (self.bot.task_colour("in_progress", None, side=look.group),
+                     self.bot.task_group("in_progress", None, side=look.group))
+            self.assertEqual(found, wanted[look.group], kind)
+
+    def test_a_check_without_a_chat(self):
+        for check, side in ((None, None), ({"phase": "done"}, None), ({"phase": "user"}, "you"),
+                            ({"phase": "stuck"}, "you"), ({"phase": "commit", "granted": False}, "you"),
+                            ({"phase": "commit", "granted": {"at": 1}}, "auto"),
+                            ({"phase": "commit", "by": "s1"}, "auto"), ({"phase": "reported"}, "auto"),
+                            ({"phase": "verify"}, "works"), ({"phase": "back"}, "auto")):
+            self.assertEqual(self.bot.check_side(check), side, check)
+
+    def test_the_count_line(self):
+        def lines(waits, working, queued, ready=None, page=""):
+            groups = ["waits"] * waits + ["working"] * working + ["queued"] * queued
+            overview = [({"id": 1}, None, group, False) for group in groups]
+            if ready:
+                overview.append(({"id": ready}, None, "ready", False))
+            found = self.bot.count_lines(overview, page)
+            for line in found:
+                self.assertEqual(self.bot.wrapped(line), 1, line)
+            return found
+        dot = " \u00b7 "
+        self.assertEqual(lines(1, 2, 0, 3), [f"Needs you 1{dot}Working 2{dot}Next #3"])
+        self.assertEqual(lines(1, 0, 1), [f"Needs you 1{dot}Working 0{dot}Queued 1"])
+        self.assertEqual(lines(10, 12, 11, 25, " (1/2)"),
+                         [f"Needs you 10{dot}Working 12{dot}Queued 11", "(1/2)"])
+        self.assertEqual(lines(10, 2, 0, 25, " (1/2)"), [f"Needs you 10{dot}Working 2 (1/2)"])
 
 
 class ProgressPageTests(RoadmapCase):
@@ -8419,8 +8446,8 @@ class ProgressPageTests(RoadmapCase):
         self.begin()
         text, buttons = self.page("lv:tasks")
         for part in ("\U0001f5fa <b>Progress</b>", "<b>demo</b> \u00b7 40 %\n",
-                     "\U0001f7e9" * 4 + "\U0001f7e6" * 2 + "\U0001f7e7" * 2 + "\u2b1c" * 2
-                     + "\n1 working, 1 needs you, 1 inactive"):
+                     "\U0001f7e9" * 4 + "\U0001f7e7" * 4 + "\u2b1c" * 2
+                     + "\n\U0001f7e7 2 need you \u2b1c 1 inactive"):
             self.assertIn(part, text)
         self.assertNotIn("done", text)
         self.assertEqual(buttons[0], f"rm:{DEMO}")
@@ -8460,7 +8487,7 @@ class ProgressPageTests(RoadmapCase):
         self.begin()
         text = self.page("lv:tasks")[0]
         self.assertNotIn("expandable", text)
-        self.assertEqual(text.count("30 working, 30 need you, 30 inactive"), 3)
+        self.assertEqual(text.count("\U0001f7e7 60 need you \u2b1c 30 inactive"), 3)
 
     def test_foreign_tracker(self):
         folder = self.demo / ".claude"
@@ -8478,11 +8505,11 @@ class ProgressPageTests(RoadmapCase):
         (self.demo / ".claude").mkdir()
         self.file.write_text(json.dumps(roadmap_of([("in_progress", 1)])))
         state = old_state(whatsnew=VERSION)
-        state["sessions"][SID]["task"] = {"id": 1, "phase": "work"}
+        state["sessions"][SID]["task"] = {"id": 1, "phase": "work", "turn": {"ended": 1, "halt": "stop"}}
         self.start(state)
         self.message("/menu")
         self.sync()
-        self.assertIn("1 working", self.page("lv:tasks")[0])
+        self.assertIn("1 inactive", self.page("lv:tasks")[0])
         self.message("needperm")
         self.wait(lambda: any("rm -rf build" in t for t in self.tg.texts()), "request")
         self.press("lv:tasks")    # the work message keeps changing, so look for the page itself
@@ -13184,7 +13211,7 @@ class PilotPageTests(InProcess, unittest.TestCase):
                 mock.patch.object(bot, "send_keyboard", lambda: True):
             bot.welcome()
         said += sent
-        self.assertIn("What's new in 0.39.1", sent[0])
+        self.assertIn("What's new in 0.39.2", sent[0])
         for text in said:
             for word in ("develop", "review", bot.SUGGEST_ALSO, "This bot"):
                 self.assertNotIn(word.lower(), text.lower())
@@ -14706,6 +14733,180 @@ class ChatPageTests(InProcess, unittest.TestCase):
         self.assertEqual(self.bot.chats_view()[2], first)
         del self.bot.running[sid]
         self.assertNotEqual(self.bot.chats_view()[2], first)
+
+
+class ProgressStateTests(InProcess, unittest.TestCase):
+    """In process: Progress and the task list say what the page Chats says about the chat of a task."""
+
+    NAME = ChatPageTests.NAME
+    at, chat = ChatPageTests.at, ChatPageTests.chat
+    limited, works = ChatPageTests.limited, ChatPageTests.works
+    WANTED = {"you": ("orange", "waits"), "works": ("blue", "working"), "auto": ("yellow", "queued"),
+              "rest": ("white", "inactive")}
+
+    def setUp(self):
+        super().setUp()
+        bot = self.bot
+        (bot.PROJECTS / self.NAME).mkdir(parents=True)
+        bot.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        self.now, self.used = time.mktime((2026, 12, 31, 14, 0, 0, 0, 0, -1)), 100
+        clock = mock.patch.object(bot.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def fresh(self):
+        bot = self.bot
+        for found in (bot.running, bot.progresses, bot.waiters, bot.requests, bot.state["sessions"],
+                      bot.state["checks"], bot.state["replies"], bot.state["interrupted"], bot.state["jobs"]):
+            found.clear()
+        bot.state.update(config={"common": {"values": {}}, "projects": {}}, usage={}, limit_pause={},
+                         roadmap_offered={})
+        bot.state["pilot"]["paused"] = ""
+        (bot.PROJECTS / self.NAME / ".claude" / "ROADMAP.json").unlink(missing_ok=True)
+
+    def task_chat(self, **extra):
+        return self.chat("T", number=1, **{"turn": {"ended": 1}, **extra})
+
+    def seen(self):
+        """(colours of Progress, groups of the task list)."""
+        bot = self.bot
+        entry = bot.project_progress([self.NAME])[0]
+        _, data, loaded = bot.load_tasks(self.NAME)
+        return dict(entry["counts"]), [x[2] for x in bot.task_overview(self.NAME, data, loaded)]
+
+    def check(self, sid, **fields):
+        uid = self.bot.roadmap_load(self.bot.PROJECTS / self.NAME)["uid"]
+        self.bot.state["checks"]["c"] = {"uid": uid, "id": 1, "sid": sid, "project": self.NAME, "title": "T",
+                                         "granted": False, **fields}
+
+    def test_each_state_as_on_chats(self):
+        bot = self.bot
+
+        def put(name, value):
+            return lambda sid: bot.state[name].__setitem__(sid, value)
+
+        def request(sid):
+            bot.requests["r"] = {"sid": sid, "kind": "permission", "waiting": False}
+
+        def job(kind):
+            return lambda sid: bot.state["jobs"].append(
+                {"id": "j", "sid": sid, "at": self.now + 600, "prompt": "x", "kind": kind})
+
+        def signal(name):
+            def do(sid):
+                self.works(sid, 3)
+                setattr(bot.progresses[sid], name, True)
+            return do
+
+        def pilot(sid):
+            bot.state["sessions"][sid]["pilot"] = True
+            bot.state["pilot"]["paused"] = "you"
+
+        def off(sid):
+            bot.state["config"]["common"]["values"]["goeson"] = "off"
+
+        def check(**fields):
+            return lambda sid: self.check(sid, **fields)
+        nothing = lambda sid: None
+        cases = (
+            ("interrupted", {}, put("interrupted", []), "you"),
+            ("tried twice", {"turn": {"ended": 1, "n": bot.GO_MOST}}, nothing, "you"),
+            ("failed", {"turn": {"ended": 1, "halt": "error"}}, nothing, "you"),
+            ("stopped", {"turn": {"ended": 1, "halt": "stop"}}, nothing, "rest"),
+            ("old", {"turn": {}}, nothing, "you"),
+            ("go on off", {}, off, "you"),
+            ("your part", {"turn": {"ended": 1, "wait": {"kind": "user", "text": "x"}}}, nothing, "you"),
+            ("question", {}, put("replies", {"message_id": 1, "labels": [], "rows": []}), "you"),
+            ("permission", {}, request, "you"),
+            ("limit", {}, job("limit"), "auto"),
+            ("place", {}, lambda sid: bot.waiters.__setitem__(sid, {"step": 1, "since": self.now}), "auto"),
+            ("commit granted", {}, check(phase="commit", granted={"at": 1}), "auto"),
+            ("commit tap", {}, check(phase="commit"), "you"),
+            ("bot update", {}, job("update"), "auto"),
+            ("check runs", {}, check(phase="verify"), "works"),
+            ("check reported", {}, check(phase="reported"), "auto"),
+            ("running", {}, lambda sid: self.works(sid, 3), "works"),
+            ("no signal", {}, signal("alert"), "you"),
+            ("late", {}, signal("late"), "works"),
+            ("autopilot paused", {}, pilot, "rest"),
+        )
+        for name, extra, prepare, group in cases:
+            with self.subTest(name):
+                self.fresh()
+                sid = self.task_chat(**extra)
+                prepare(sid)
+                item = bot.chat_list()[0]
+                self.assertEqual(bot.LOOKS[bot.chat_kind(*item)].group, group)
+                colour, listed = self.WANTED[group]
+                self.assertEqual(self.seen(), ({colour: 1}, [listed]))
+
+    def test_a_locked_commit_and_a_plan(self):
+        self.fresh()
+        self.check(self.task_chat(), phase="commit", granted={"at": 1})
+        with mock.patch.object(self.bot, "commit_blocked", lambda name: "hours"), \
+                mock.patch.object(self.bot, "commit_until", lambda name: "17:00"):
+            self.assertEqual(self.bot.chat_list()[0][4].kind, "locked")
+            self.assertEqual(self.seen(), ({"yellow": 1}, ["queued"]))
+        self.fresh()
+        self.task_chat(phase="plan", status="planned")
+        self.assertEqual(self.bot.chat_list()[0][4].kind, "plan")
+        self.assertEqual(self.seen(), ({"orange": 1}, ["waits"]))
+
+    def test_without_a_chat(self):
+        bot = self.bot
+        self.fresh()
+        self.task_chat()
+        bot.state["sessions"].clear()
+        self.assertEqual(self.seen(), ({"orange": 1}, ["waits"]))
+        uid = bot.roadmap_load(bot.PROJECTS / self.NAME)["uid"]
+        bot.state["roadmap_offered"] = {f"{uid}:1:open": int(self.now)}
+        self.assertEqual(self.seen(), ({"white": 1}, ["inactive"]))
+
+    def test_the_chat_that_waits_wins(self):
+        self.fresh()
+        self.works(self.task_chat(), 3)
+        older = self.task_chat()
+        self.bot.state["replies"][older] = {"message_id": 1, "labels": [], "rows": []}
+        self.assertEqual(self.seen(), ({"orange": 1}, ["waits"]))
+
+    def test_unreadable_and_foreign(self):
+        self.fresh()
+        self.task_chat()
+        path = self.bot.PROJECTS / self.NAME / ".claude"
+        (path / "ROADMAP.json").write_text("{")
+        self.assertTrue(self.bot.project_progress([self.NAME])[0]["error"])
+        (path / "issues.json").write_text(json.dumps({"issues": [{"id": 1, "title": "b",
+                                                                 "status": "in_progress"}]}))
+        (path / "issues.py").write_text("")
+        self.assertEqual(self.seen(), ({"blue": 1}, ["working"]))
+
+    def test_the_task_list_is_read_once(self):
+        self.fresh()
+        self.task_chat()
+        real, read = self.bot.roadmap_load, []
+        with mock.patch.object(self.bot, "roadmap_load", lambda path: read.append(path) or real(path)):
+            self.bot.project_progress([self.NAME])
+        self.assertEqual(len(read), 1, read)
+
+    def test_only_the_chat_of_its_check_is_left(self):
+        self.fresh()
+        checker = self.task_chat(phase="check")
+        self.check("gone", phase="stuck", checker=checker)
+        self.assertEqual(self.seen(), ({"orange": 1}, ["waits"]))
+
+    def test_three_projects_with_all_colours_fit(self):
+        bot, names, pages = self.bot, [self.NAME, "second-project-with-a-long-name-indeed", "third"], []
+        statuses = [("done", 0), ("in_progress", 0), ("in_progress", 0), ("in_progress", 0), ("idea", 0)] * 30
+        for name in names:
+            (bot.PROJECTS / name / ".claude").mkdir(parents=True, exist_ok=True)
+            (bot.PROJECTS / name / ".claude" / "ROADMAP.json").write_text(json.dumps(roadmap_of(statuses)))
+        sides = {(name, n + 1): (None, "you", "works", "auto", None)[n % 5] for name in names for n in range(150)}
+        with mock.patch.object(bot, "sides_of", lambda lists: sides), \
+                mock.patch.object(bot, "show", lambda text, rows, **k: pages.append(text)):
+            bot.show_tasks()
+        self.assertEqual(pages[0].count("30 work, 30 queued, 30 need you, 30 idle"), 3, pages[0])
+        self.assertNotIn(bot.FOLD, pages[0])
+        self.assertLessEqual(bot.height(pages[0]), 10)
 
 
 class CommitShownTests(InProcess, unittest.TestCase):

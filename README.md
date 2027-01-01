@@ -508,9 +508,12 @@ The checks are simple file name rules and can miss things.
 The `🗺 Progress` button (keyboard and menu) opens **Progress**: every project with a
 task list, 3 on a page, the most recently used first, finished ones last. Each
 shows its percent done and a bar of 10 squares over all versions, without
-dropped tasks: green done, blue working, yellow queued (waits for its turn),
-orange needs you (an answer, a plan to approve or start, a commit, or a chat without a
-signal), white inactive. The line below the bar counts the open tasks by colour. The button below opens the project's
+dropped tasks: green done, blue working, yellow goes on by itself (waits for its
+turn, a limit, a check or a commit time), orange needs you (an answer, a Continue
+tap, a plan to approve or start, a commit, a chat without a signal, or a task left
+without a chat), white inactive. A task says the same as its chat on the page
+Chats; of several chats the one that needs you counts first. The line below the
+bar counts the open tasks by colour. The button below opens the project's
 tasks and names its open version. Projects with their own tracker are counted
 by status only.
 
@@ -533,8 +536,10 @@ work. If Git does not ignore the file, the screen warns and offers to fix
   any later change of title, text or plan voids it.
 - `✅ End planning` unlocks the chat without approving anything.
 - The page lists the tasks of all versions: what needs you first, then what is
-  being worked on, ready, ideas and done, each with its step and date. It shows
-  how far the current version and all versions are. `🗂 Versions` has all
+  being worked on, queued (goes on by itself), inactive, ready, ideas and done,
+  each with its step and date. The state comes from the chat of the task, as on
+  the page Chats; above the list it counts what needs you, works and is queued.
+  It shows how far the current version and all versions are. `🗂 Versions` has all
   versions in numeric order (0.9 before 0.10), also the closed ones.
 - A task page shows everything about a task, also of done or dropped tasks and
   closed versions: stage, plan step, dates, and folded away the plan, notes and
