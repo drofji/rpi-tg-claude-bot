@@ -1547,7 +1547,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.39.0"
+__version__ = "0.39.1"
 REQUIRES_SYSTEM = 2
 
 
@@ -1935,7 +1935,7 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.39.0**
+WHATS_NEW = """**What's new in 0.39.1**
 Chats: one icon for each state.
 The top says who goes on by itself.
 Solved chats leave after 30 minutes.
@@ -12027,6 +12027,7 @@ LOOKS = {kind: Look(icon, word, group) for kinds, icon, word, group in (
     ("working", "\u23f3", "working", "works"), ("planning", "\U0001f4dd", "planning", "works"),
     ("check", "\U0001f9ea", "check", "works"), ("checksoon", "\U0001f9ea", "check", "auto"),
     ("background", "\U0001f300", "background", "works"), ("user", "\u2753", "answer", "you"),
+    ("permission", "\U0001f510", "permission", "you"),
     ("waits", "\U0001f64b", "your part", "you"), ("look", "\U0001f440", "look at it", "you"),
     ("plan", "\U0001f4cb", "plan OK", "you"), ("tap", "\U0001f4be", "commit", "you"),
     ("commit", "\U0001f4be", "commit", "auto"), ("locked", "\U0001f512", "commit locked", "auto"),
@@ -12117,6 +12118,10 @@ def why_waits(f):
             return Why("install", "Waits for you to install the update", None, "install update")
         return Why("update", words, None, "bot update")
     if f["asking"]:
+        if f.get("asks") == "permission":
+            return Why("permission", "Waiting for your permission", None, "permission")
+        if f.get("asks") == "plan":
+            return Why("plan", "Waiting for your OK to the plan", None, "plan OK")
         return yours("Waiting for your answer", "your answer")
     if f["place"]:
         found = re.search(r"place (\d+)", f["place"])
@@ -12248,8 +12253,11 @@ def wait_facts(sid, tasks, commits, deep=True, moves={}, installs=False):
     if s.get("pilot") and (binding or {}).get("phase") != "check":
         pilot = "pilotoff" if state["pilot"]["paused"] else "pilot"
     move = moves.get(sid)
+    # The request on the screen first, the others wait behind it.
+    asked = sorted((i for i in requests.values() if i["sid"] == sid), key=lambda i: bool(i.get("waiting")))
     return {
-        "asking": any(i["sid"] == sid for i in requests.values()),
+        "asking": bool(asked),
+        "asks": asked[0].get("kind") if asked else None,
         "place": place,
         "running": sid in running or sid in lanes or bool(queues.get(sid)),
         "turn": progress.turn if progress else True,

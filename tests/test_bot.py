@@ -5314,7 +5314,7 @@ class SessionViewTests(RequestCase):
         first = self.ask_for("askperm", "Run this command?")
         old = first["message_id_sent"]
         view = self.open(self.state()["current"])
-        self.assertIn("❓ Waiting for your answer", view["text"])
+        self.assertIn("\U0001f510 Waiting for your permission", view["text"])
         again = self.wait(lambda: next((p for p in self.tg.of("sendMessage") if "Run this command?" in p["text"]),
                                        None), "shown again")
         self.wait(lambda: self.tg.chat[old]["deleted"], "old one gone")
@@ -5322,7 +5322,7 @@ class SessionViewTests(RequestCase):
         self.press("sessions")
         labels = [b["text"] for row in self.last("needs you")["reply_markup"]["inline_keyboard"]
                   for b in row]
-        self.assertTrue(any(t.startswith("❓ ") for t in labels), labels)
+        self.assertTrue(any(t.startswith("\U0001f510 ") for t in labels), labels)
         self.answer(again, "✅ Allow")
         self.answer(first, "❌ Deny")
         self.assertEqual(self.reply()["behavior"], "allow")
@@ -13184,7 +13184,7 @@ class PilotPageTests(InProcess, unittest.TestCase):
                 mock.patch.object(bot, "send_keyboard", lambda: True):
             bot.welcome()
         said += sent
-        self.assertIn("What's new in 0.39.0", sent[0])
+        self.assertIn("What's new in 0.39.1", sent[0])
         for text in said:
             for word in ("develop", "review", bot.SUGGEST_ALSO, "This bot"):
                 self.assertNotIn(word.lower(), text.lower())
@@ -14219,6 +14219,10 @@ class WhyWaitsTests(InProcess, unittest.TestCase):
         checker = self.bot.Why
         rows = (
             ({"asking": True}, ("user", "Waiting for your answer", None, "your answer")),
+            ({"asking": True, "asks": "question"}, ("user", "Waiting for your answer", None, "your answer")),
+            ({"asking": True, "asks": "permission"},
+             ("permission", "Waiting for your permission", None, "permission")),
+            ({"asking": True, "asks": "plan"}, ("plan", "Waiting for your OK to the plan", None, "plan OK")),
             ({"place": "Waiting until another task is done, place 2"},
              ("place", "Waiting until another task is done, place 2", None, "place 2")),
             ({"place": "Waiting"}, ("place", "Waiting", None, "waits")),
@@ -14313,7 +14317,7 @@ class WhyWaitsTests(InProcess, unittest.TestCase):
         with mock.patch.object(bot, "waiting_note", lambda *a: "Waiting until another task is done, place 1"):
             kinds = {name: bot.chat_why(sid).kind for name, sid in sids.items()}
             self.assertEqual(bot.chat_why(work).short, "check waits")
-        self.assertEqual(kinds, {"request": "user", "limit": "limit", "reply": "user",
+        self.assertEqual(kinds, {"request": "permission", "limit": "limit", "reply": "user",
                                  "interrupted": "interrupted", "handoff": "user", "commit": "locked"})
         self.assertEqual(bot.chat_why(sids["commit"]).until, "17:00")
 
@@ -14627,6 +14631,23 @@ class ChatPageTests(InProcess, unittest.TestCase):
         self.assertIn("(weekly limit 85%), or tap Continue", self.page()[0])
         (bot.PROJECTS / self.NAME / ".claude" / "ROADMAP.json").write_text("{")
         self.assertIn("\u26a0\ufe0f #1 Old one: the task list cannot be read", self.page()[0])
+
+    def test_a_permission_is_not_a_question(self):
+        bot, sid = self.bot, self.chat("Asks")
+        ask = lambda kind, waiting: {"sid": sid, "kind": kind, "waiting": waiting}
+        rows = (("permission", "\U0001f510", "waiting for your permission"),
+                ("question", "\u2753", "waiting for your answer"),
+                ("plan", "\U0001f4cb", "waiting for your OK to the plan"))
+        for kind, icon, words in rows:
+            other = "question" if kind != "question" else "permission"
+            # The one on the screen counts, not the first that came.
+            with mock.patch.dict(bot.requests, {"a": ask(other, True), "b": ask(kind, False)}, clear=True):
+                text, labels = self.page()
+                self.assertIn(f"{icon} Asks: {words}", text)
+                self.assertTrue(any(label.startswith(icon) for label in labels), labels)
+                self.assertIn(f"{icon} {words.capitalize()}".replace("ok to", "OK to"),
+                              bot.session_status(sid, self.now))
+                self.assertIn("\U0001f514 1 needs you", text)
 
     def test_two_chats_of_a_task_and_the_autopilot(self):
         bot = self.bot

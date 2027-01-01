@@ -318,10 +318,11 @@ grouped by project; in each those that work come first, then those that need
 you, those that go on by themselves, the rest.
 
 - Working: `⏳` works, `📝` plans, `🧪` a task check, `🌀` work in the background.
-- Needs you, does not start by itself: `❓` your answer, `🙋` something only you
-  can do, `👀` look at a result, `📋` your OK to a plan, `💾` your commit tap,
-  `🔌` interrupted, `▶️` tap Continue (from before the update, or "Go on by
-  itself" is off), `⚠️` trouble (failed, tried twice, no signal).
+- Needs you, does not start by itself: `❓` your answer, `🔐` your permission,
+  `🙋` something only you can do, `👀` look at a result, `📋` your OK to a plan,
+  `💾` your commit tap, `🔌` interrupted, `▶️` tap Continue (from before the
+  update, or "Go on by itself" is off), `⚠️` trouble (failed, tried twice, no
+  signal).
 - Goes on by itself: `⏸` after the usage limit, `🚦` when a place is free, `🔜`
   soon, `🔒` commit at the end of the locked hours, `⏰` a message for later, `🔄`
   after the bot update, `🌙` the autopilot.
