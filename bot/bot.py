@@ -790,6 +790,12 @@ def maybe_done(task, chats, checks):
     return moves >= 2 or task["status"] == "idea" and bool(task.get("notes"))
 
 
+def chat_gone(task, chats, checks):
+    """Is a task in progress left without a chat and without a check? chats and checks: numbers of the
+    tasks that have one."""
+    return task.get("status") == "in_progress" and task.get("id") not in chats and task.get("id") not in checks
+
+
 def roadmap_tasks(data, version, states=ROADMAP_OPEN):
     return [t for t in data["tasks"] if t["version"] == version and t["status"] in states]
 
@@ -1078,13 +1084,13 @@ def roadmap_done(project, task_id, result=""):
     return roadmap_change(project, task_id, change)
 
 
-def roadmap_outside(project, task_id, digest):
+def roadmap_outside(project, task_id, digest, states=None):
     """An open task whose work happened outside the roadmap: done, for the user only.
     digest: what the user confirmed."""
     def change(data, task):
         if roadmap_delete_digest(task) != digest:
             raise RoadmapError("the task has changed in the meantime")
-        roadmap_to(task, "done", ROADMAP_UNSTARTED)
+        roadmap_to(task, "done", states or ROADMAP_UNSTARTED)
         task["result"], task["outside"] = OUTSIDE_RESULT, True
         roadmap_touch(task, OUTSIDE_RESULT)
     return roadmap_change(project, task_id, change)
@@ -1238,6 +1244,16 @@ def foreign_release_check(project, version, run):
     return code, out.decode("utf-8", "replace")
 
 
+FOREIGN_COPY = "this is another copy of the bot, not the one that runs this chat; use the command from your instructions"
+
+
+def foreign_copy(environ):
+    """Is this another copy than the bot of this run, say a clone that is being developed? BOT_TOOL is
+    the real path of that bot. Such a copy is refused: it would search upwards and find the real task list."""
+    path = environ.get("BOT_TOOL")
+    return bool(path) and os.path.realpath(path) != os.path.realpath(__file__)
+
+
 def roadmap_command():
     """How Claude calls the tool. abspath, not realpath: it stays valid after an update."""
     return f"/usr/bin/python3 -I {shlex.quote(os.path.abspath(__file__))} --roadmap"
@@ -1290,8 +1306,18 @@ def roadmap_ask(environ, message):
     return bot_ask(environ, message)
 
 
+def roadmap_tell(environ, task_id, plan):
+    """Tell the bot which chat wrote a task. Without an answer nothing is lost."""
+    path, key_ = environ.get("BOT_SOCKET"), environ.get("BOT_KEY")
+    if path and key_:
+        data = json.dumps({"op": "task-about", "id": task_id, "plan": plan, "key": key_})
+        termbot_call(path, data.encode() + b"\n", 5.0)
+
+
 def roadmap_run(args, environ):
     """One command of the tool; returns the exit code."""
+    if foreign_copy(environ):
+        raise RoadmapError(FOREIGN_COPY)
     command, rest = (args[0], args[1:]) if args else ("", [])
     fits = {"list": lambda n: n <= 3, "show": lambda n: n == 1, "close-check": lambda n: n == 1,
             "add": lambda n: n == 0, "plan": lambda n: n == 1, "set": lambda n: n >= 2, "start": lambda n: n == 1,
@@ -1380,6 +1406,8 @@ def roadmap_run(args, environ):
         else:
             roadmap_find(data, rest[0])
             task = roadmap_move(project, rest[0], rest[1])
+        if command in ("add", "plan"):
+            roadmap_tell(environ, task["id"], command == "plan")
         print(roadmap_line(task))
         if command == "note" and environ.get("ROADMAP_TERMS") and not task_labels(task)[0]:
             print(terms_line(task["id"]))
@@ -1449,6 +1477,9 @@ def termbot_call(path, data, timeout):
 
 def bot_ask(environ, message):
     """Send one request of a running task to the bot and print its answer; the exit code."""
+    if foreign_copy(environ):
+        print(FOREIGN_COPY)
+        return 1
     path, key_ = environ.get("BOT_SOCKET"), environ.get("BOT_KEY")
     if not path or not key_:
         print("not active in this run; write it in your answer")
@@ -1516,7 +1547,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.35.0"
+__version__ = "0.39.0"
 REQUIRES_SYSTEM = 2
 
 
@@ -1539,6 +1570,7 @@ CONTEXT_FILE = STATE_DIR / "context.json"    # which session a message belongs t
 RUNS_FILE = STATE_DIR / "runs.jsonl"    # one line per run, numbers only
 TERMBOT_SOCKET = os.environ.get("TERMBOT_SOCKET") or "/run/termbot-approval.sock"    # the term bot
 BOT_SOCKET = str(STATE_DIR / "bot.sock")    # our own, for the tools in Claude's shell
+BOT_PATH = os.path.realpath(__file__)    # a tool of another copy refuses to work for a run of this one
 KB_FILE = Path(os.path.realpath(__file__)).parent / "kb.py"    # the knowledge service, a program of its own
 KB_DIR = STATE_DIR / "kb"
 KB_ADMIN, KB_RUN = str(KB_DIR / "admin.sock"), str(KB_DIR / "run.sock")    # for the bot, for Claude's tools
@@ -1602,6 +1634,8 @@ HELD = -1.0                # what a run returns that did not start because of th
 MENU_GRACE = number("MENU_GRACE", 60.0)          # a menu used this recently stays after an answer
 TAP_GUARD = number("TAP_GUARD", 1.0)              # a new request in the same message ignores taps this long
 COMMIT_DELAY = number("COMMIT_DELAY", 120.0)    # a waiting commit starts this long after the lock ended
+GO_MOST = 2    # how often a chat goes on by itself without a finished step
+GO_EVERY = number("GO_EVERY", 60)    # look this often for chats that can go on
 # The open menu and "Needs you" follow what waits, by editing only.
 REFRESH_SETTLE = number("REFRESH_SETTLE", 1.0)    # wait after a change, so that several become one edit
 REFRESH_GAP = number("REFRESH_GAP", 3.0)          # least time between two such edits
@@ -1609,10 +1643,10 @@ REFRESH_QUIET = number("REFRESH_QUIET", 5.0)      # no edit this soon after a ta
 REFRESH_TICK = number("REFRESH_TICK", 10.0)       # look again: roadmap and update files change without a save
 # The numbers on the keyboard: its message is replaced, as Telegram cannot edit a reply keyboard.
 KEYS_SETTLE = number("KEYS_SETTLE", 20.0)   # a new "Needs you" number must hold this long
-KEYS_CHATS = number("KEYS_CHATS", 20.0)     # "no chat works" or "one does again" must hold this long
+KEYS_CHATS = number("KEYS_CHATS", 20.0)     # a new number of working or listed chats must hold this long
 KEYS_GAP = number("KEYS_GAP", 30.0)         # least time between two replacements
 KEYS_COUNT = number("KEYS_COUNT", 10.0)     # count at most this often
-KEYS_SOON = number("KEYS_SOON", 2.0)        # instead of the others, once fewer things need the user
+KEYS_SOON = number("KEYS_SOON", 2.0)        # instead of the others, once fewer things need the user or chats are listed
 ALLOWED = int(os.environ["ALLOWED_USER"])
 TOKEN = (Path(os.environ["CREDENTIALS_DIRECTORY"]) / "token").read_text("utf-8-sig").strip()
 
@@ -1624,7 +1658,7 @@ PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_
                "REFRESH_SETTLE", "REFRESH_GAP", "PASS_GRACE", "REFRESH_QUIET", "REFRESH_TICK", "COMMIT_DELAY",
                "HANG_FACTOR", "WATCH_TICK", "LOCK_WAIT", "AUDIT_EVERY",
                "KEYS_SETTLE", "KEYS_CHATS", "KEYS_GAP", "KEYS_COUNT", "KEYS_SOON", "KB_TICK", "KB_FACTOR",
-               "BOX_WAIT")
+               "BOX_WAIT", "GO_EVERY")
 
 MODES = {
     "auto": ("🤖 Auto", "Claude works on its own. Risky actions are checked."),
@@ -1661,7 +1695,9 @@ KEYBOARD = 3
 CARRIER_AGE = 40 * 3600
 KEYS = (("\U0001f4ac Chats", "\U0001f514 Needs you"), ("\u2795 New", "\U0001f5fa Progress", "\u2630 Menu"))
 # A button with a number, whether it is the current one or not.
-NUMBERED = re.compile(r"(\U0001f514 Needs you|\U0001f4ac Chats) \(([0-9]{1,2}|99\+)\)")
+# "Needs you (3)", "Chats (2/4)", and "Chats (2)" of earlier versions.
+NUMBERED = re.compile(r"(\U0001f514 Needs you(?= \([^/]*$)|\U0001f4ac Chats)"
+                      r" \((?:[0-9]{1,2}|99\+)(?:/(?:[0-9]{1,2}|99\+))?\)")
 GREETING = "Hi. Just write what Claude should do."
 # Reply buttons only send their text. These always mean the same; the others are noted in state["keys"].
 BUTTONS = {
@@ -1710,13 +1746,13 @@ WORKERS, WORKER_EFFORTS = {**MODELS, **LIKE_MAIN}, {**EFFORTS, **LIKE_MAIN}
 YES_NO = {"yes": "yes", "no": "no"}
 ROUTE_MODELS = {"haiku": "Simplest model (Haiku)", "sonnet": "Sonnet", "off": "Off, always the active one"}
 ROUTE_DEFAULT = os.environ.get("ROUTE_MODEL") if os.environ.get("ROUTE_MODEL") in ROUTE_MODELS else "haiku"
-COMMON_ONLY = {"routemodel", "review"}    # settings a project cannot have of its own
+COMMON_ONLY = {"routemodel", "review", "develop"}    # settings a project cannot have of its own
 PROJECT_ONLY = {"autopilot"}    # settings that are never common: off unless a project switches it on
-PILOT_NEVER = {"rpi-tg-claude-bot"}    # the autopilot never works on the bot itself
+PILOT_NEVER = {"rpi-tg-claude-bot"}    # the autopilot works on the bot only for who develops it
 GROUPS = {"claude": "🤖 Model & style", "work": "👥 Helpers", "habits": "📝 Working habits", "git": "🌿 Git",
           "perm": "🔐 Permissions", "sess": "🧹 Chats"}
-SUBGROUPS = {"more": "work", "long": "sess"}    # a page behind a button of a group
-SUBNAMES = {"more": "more", "long": "long tasks"}
+SUBGROUPS = {"more": "work", "long": "sess", "dev": "sess"}    # a page behind a button of a group
+SUBNAMES = {"more": "more", "long": "long tasks", "dev": "this bot"}
 SETTINGS = {    # name: (title, group, {value: label}, default); every one can differ per project
     "mode": ("Work mode", "claude", {k: v[0] for k, v in MODES.items()}, "auto"),
     "model": ("Main model", "claude", MODELS, "opus"),
@@ -1753,10 +1789,12 @@ SETTINGS = {    # name: (title, group, {value: label}, default); every one can d
     "fold": ("Long answers", "sess", {"folded": "folded", "full": "full"}, "folded"),
     "handoff": ("Work for other projects", "sess", {"on": "on", "off": "off"}, "on"),
     "routemodel": ("Choosing the chat", "sess", ROUTE_MODELS, ROUTE_DEFAULT),
-    "review": ("Weekly self-review", "sess", {"off": "off", "weekly": "weekly"}, "off"),
+    "develop": ("I develop this bot", "dev", {"on": "on", "off": "off"}, "off"),
+    "review": ("Weekly self-review", "dev", {"off": "off", "weekly": "weekly"}, "off"),
     "silence": ("Chat without a signal", "long", {"restart": "restart it", "tell": "only tell me"}, "restart"),
     "tasktime": ("Longest task time", "long",
                  {"off": "no limit", "30m": "30 min", "1h": "1 h", "3h": "3 h", "6h": "6 h"}, "off"),
+    "goeson": ("Go on by itself", "long", {"on": "on", "off": "off"}, "on"),
 }
 _EFFORT_HELP = {"low": "quick, uses little of the limit", "max": "thinks longest, uses the most"}
 _MODEL_HELP = {"opus": "strongest, uses more of the limit", "sonnet": "good and cheaper",
@@ -1769,6 +1807,9 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
                    "That is one short call, about 3 s. It gets your text and short notes on chats.",
                    {"haiku": "cheapest; if it fails, Sonnet", "sonnet": "if it fails, Haiku",
                     "off": "no model, no extra call"}),
+    "develop": ("Only for who changes this bot. It allows ideas about the bot, the weekly review "
+                "and the autopilot on its folder.",
+                {"on": "all three are possible", "off": "none of them"}),
     "review": ("Once a week Sonnet reads the statistics numbers, no texts or names. "
                "It may suggest ideas for the bot. Nothing starts without your tap.",
                {"weekly": "at most 2 ideas", "off": "no review"}),
@@ -1807,13 +1848,16 @@ HELP_OF = {    # name: (what the setting does, {value: what that option does})
     "answer": ("How long a question waits for you before it counts as no.", {}),
     "termbot": ("Commands only you may run also go to the term bot. You approve them there.",
                 {"on": "sent when the term bot is there", "off": "only written in the chat"}),
-    "cleanup": ("Chats without a task leave the list after 2 hours, all are deleted after 12 hours "
-                "without use.", {}),
+    "cleanup": ("Solved chats leave the list after 30 minutes, others without a task after 2 hours. "
+                "12 hours later they are deleted. Chats that work or wait for you stay.", {}),
     "queue": ("Messages sent while Claude works wait until the task ends. All at once: Claude gets them together. "
               "Later ones count more. One by one: each gets its own answer.", {}),
     "fold": ("Over 10 lines, an answer shows its start. Tap for the rest.",
              {"folded": "short, tap to read more", "full": "everything is open"}),
     "tasktime": ("A task running longer than this is stopped.", {}),
+    "goeson": ("A chat with an unfinished task goes on by itself, at most twice without a finished step. "
+               "This uses your limit.",
+               {"on": "goes on without a message from you", "off": "you get Continue in Needs you"}),
     "silence": ("No signal from Claude for 20 min, or 30 min with an open command or helper. A command that uses "
                 "the processor counts as alive.",
                 {"restart": "restarts and goes on, at most twice",
@@ -1883,6 +1927,7 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                   "Buttons below: Chats, Needs you,", "New, Progress, Menu.", "Details under an answer: steps, files.",
                   *("\ue000" + x for x in (    # the folded rest
                       "If the bot is not sure, it asks where your message belongs.",
+                      "Take #12 into work: this chat gets the task.",
                       "A lost keyboard comes back with /start.", "Wrong chat moves a message to another chat.",
                       "Reply to an old message to write to its chat.",
                       "Claude asks for permission with buttons.", "Stop ends a running task.",
@@ -1890,13 +1935,15 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.35.0**
-Long work shows its step and its time.
-You write while a chat is busy:
-Answer now interrupts, then it goes on.
-Pass it on now tells Claude at once.
-Ask what are you doing: I answer.
-The chat list says why a chat waits."""
+WHATS_NEW = """**What's new in 0.39.0**
+Chats: one icon for each state.
+The top says who goes on by itself.
+Solved chats leave after 30 minutes.
+Chats, Closed: tap to bring one back.
+A new chat offers free tasks.
+Or say: take #12 into work.
+Answer now interrupts, then it goes on."""
+WHATS_NEW_DEVELOP = "Changing this bot? Settings, Chats, This bot."    # only with the sources
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
 CONTINUE = "Continue the last task exactly where you left off."
@@ -1924,6 +1971,9 @@ MOVE_EVERY = 2.0    # least time between two moves of a progress message
 PASS_GRACE = number("PASS_GRACE", 15.0)    # after a message was passed on, stdin stays open at least this long
 REPLY_MARKER = re.compile(r"\[\[reply:(.*)\]\]")    # Claude's last line, see split_reply
 COMMIT_MARKER = "[[commit]]"    # Claude asks for a commit, see split_commit
+COMMIT_ASKED = re.compile(r"commit|push|\u043a\u043e\u043c\u043c\u0438\u0442|\u0437\u0430\u043f\u0443\u0448", re.I)
+WAIT_MARKER = re.compile(r"\[\[wait(?::(.*))?\]\]")    # Claude waits for the user, see split_wait
+DONE_MARKER = re.compile(r"\[\[done\]\]")    # everything asked for is done, see split_done
 REPLY_QUOTE = re.compile(r'\n\n\(Answer by button to: "[^\n]*"\)(?=\n|$)')
 REPLY_SHORT = 18    # longer labels get a row of their own
 YES_NO_ANSWERS = {"ru": ("\u0414\u0430", "\u041d\u0435\u0442"), "de": ("Ja", "Nein"), "en": ("Yes", "No")}
@@ -1971,7 +2021,7 @@ LONG_RULES = ("- Before work of probably more than 10 minutes write one line of 
               "The bot shows it; never mention it. Keep these steps as your to-do list while you work.")
 # Button colours by callback name, see button_style(). Red means "stops or destroys".
 COLOURS = {**dict.fromkeys(("rq:y", "rmu", "rms", "tk:y", "tk:yc", "tk:c", "ap:c", "ap:y", "pj:s", "pj:a", "su:y",
-                            "cont"), "success"),
+                            "cont", "go", "rmin"), "success"),
            **dict.fromkeys(("retry", "ib", "updyes", "guy", "wy", "iy", "ia", "rmcy", "rmcm", "rmfy", "rmp",
                             "tk:r", "hung", "pass"), "primary"),
            **dict.fromkeys(("stop", "delyes", "stdy", "wcy", "sry", "rd", "rmky", "rmzy", "iry", "idy"), "danger")}
@@ -2022,6 +2072,8 @@ series = {}       # session id -> requests settled since none of it was open, fo
 stop_notes = {}   # session id -> why the bot stopped it
 dropped = {}      # session id -> [messages, interrupted work] a stop took from a chat, see stopped_text()
 last_menu_tick = 0.0
+last_go_tick = -1e9          # look at once after the start
+go_round = threading.Lock()    # one look for chats that can go on at a time
 views = {}        # message id -> name of the view it shows
 menu_dirty = threading.Event()    # something that the open menu shows may have changed
 menu_draw = threading.RLock()     # held while a page is drawn; never take it while holding lock
@@ -2030,9 +2082,9 @@ usage_refresh = {"running": False, "tried": 0.0}
 saved_note = {}   # the last "Saved" message, edited while files follow each other
 chat_count = 0    # messages besides files and progress, to notice what came in between
 keys_at = time.monotonic()    # when the keyboard was sent last
-keys_chat = 0                 # chat_count then
-keys_seen = {"counted": float("-inf"), "counts": (0, 0), "needs": None, "since": 0.0,
-             "busy": None, "busy_since": 0.0,    # busy: does any chat work
+keys_seen = {"counted": float("-inf"), "counts": (0, 0, 0), "needs": None, "since": 0.0,
+             "total": None, "total_since": 0.0,    # total: chats in the list
+             "working": None, "working_since": 0.0,
              "failed": False}                    # the last replacement was not sent
 polled = False
 last_report = None
@@ -3688,6 +3740,16 @@ def footer(sid, tail=""):
     return QUIET + " \u00b7 ".join(filter(None, [s["project"], bare(title(sid)), tail])).replace("`", "'")
 
 
+def task_footer(sid, tail, steps=""):
+    """footer() of a chat whose task is named in the line above: how far it is instead of the chat's
+    automatic name; a name the user gave stays."""
+    s = state["sessions"].get(sid)
+    if not s:
+        return footer(sid, tail)
+    name = bare(title(sid)) if s.get("renamed") else ""
+    return QUIET + " \u00b7 ".join(filter(None, [steps, s["project"], name, tail])).replace("`", "'")
+
+
 def send_card(kind, ident, text, rows, about=None, sound=False):
     """Send a card and record its messages; in a tidy chat there is one per kind and ident.
     Returns the id of the message with the buttons, None if it waits in the outbox."""
@@ -3949,7 +4011,7 @@ for name, empty in (("offset", 0), ("project", None), ("current", None), ("mode"
                     ("routes", {}), ("moves", {}), ("routed", {}), ("opened", 0),
                     ("checks", {}), ("suggestions", {}), ("pilot", {}), ("week_use", {}), ("active_at", 0),
                     ("review", {}), ("limit_pause", {}), ("pages", []), ("nostyle", ""), ("cards", {}), ("memory", {}), ("nav", {}),
-                    ("kb", 0), ("kb_shown", [0, 0, True]), ("asks", {}), ("decided", {}), ("menu_files", []), ("first", ""),
+                    ("kb", 0), ("kb_shown", [0, 0, 0, True]), ("asks", {}), ("decided", {}), ("menu_files", []), ("first", ""),
                     ("carrier_old", []), ("carrier_at", 0), ("nostyle_keys", ""),
                     ("digests", {}), ("marks", {}),
                     ("audit_queue", []), ("audit_seen", {}), ("kb_since", {}), ("kb_asked", {}), ("kb_query", {}),
@@ -3967,8 +4029,11 @@ if not isinstance(state["keys"], dict):
     state["keys"] = {}
 if not isinstance(state["pages"], list):
     state["pages"] = []
-if not (isinstance(state["kb_shown"], list) and [type(x) for x in state["kb_shown"]] == [int, int, bool]):
-    state["kb_shown"] = [0, 0, True]    # (needs you, chats, tidy) on the keyboard
+# (needs you, working chats, listed chats, tidy) on the keyboard
+if isinstance(state["kb_shown"], list) and [type(x) for x in state["kb_shown"]] == [int, int, bool]:
+    state["kb_shown"].insert(2, -1)    # of an earlier version: the total is unknown, so it is replaced
+if not (isinstance(state["kb_shown"], list) and [type(x) for x in state["kb_shown"]] == [int, int, int, bool]):
+    state["kb_shown"] = [0, 0, 0, True]
 state["pages"] = [x for x in state["pages"] if type(x) is int][-50:]
 for name in ("nostyle", "nostyle_keys"):
     if not isinstance(state[name], str):
@@ -4380,9 +4445,21 @@ def show_stats(days=7):
          page=("stats", f"stats:{days}"))
 
 
+def review_target():
+    """The project that takes the ideas of a review: the bot's own, for who develops it; else None."""
+    if not develop_on():
+        return None
+    try:
+        name = own_project()
+    except OSError as e:
+        log("cannot look for the sources:", repr(e))
+        return None
+    return name if name and not shows_tracker(PROJECTS / name) else None
+
+
 def review_possible():
     """Is there a project that can take the ideas of a review?"""
-    return SUGGEST_ALSO in projects() and not shows_tracker(PROJECTS / SUGGEST_ALSO)
+    return review_target() is not None
 
 
 def review_due(now):
@@ -4405,7 +4482,8 @@ def review_idea_open():
 
 def run_review(now):
     """One call without tools on numbers only; what it finds waits for the user's tap.
-    "failed", or (ids of the ideas added, why the others were dropped)."""
+    "failed", "off" if nothing may be added any more, or (ids of the ideas added, why the others were
+    dropped)."""
     with lock:
         state["review"]["at"] = now    # also a failed one waits a week
         save()
@@ -4422,9 +4500,12 @@ def run_review(now):
     if not found:
         return "failed"
     ideas, added, dropped = found.get("ideas"), [], []
+    target = review_target()    # the call took a while: it may be switched off now
+    if not target:
+        return "off"
     for idea in ideas[:2] if isinstance(ideas, list) else []:
         try:
-            added.append(add_suggestion(SUGGEST_ALSO, idea.get("title"), idea.get("text", ""), source="review"))
+            added.append(add_suggestion(target, idea.get("title"), idea.get("text", ""), source="review"))
         except (RoadmapError, OSError, AttributeError) as e:
             log("review idea dropped:", e)
             dropped.append(str(e))
@@ -4459,6 +4540,8 @@ def review_refusal():
 
 def review_now():
     """The button: a review at once, whatever the weekly setting says. Always ends with an answer."""
+    if not develop_on():
+        return notice("This option is gone.")
     if not review_possible():
         return notice(f"Review needs the project {SUGGEST_ALSO}, without a tracker of its own.")
     if not review_busy.acquire(blocking=False):
@@ -4481,6 +4564,8 @@ def review_asked(waiting):
         result = run_review(time.time())
         if result == "failed":
             finish_notice(waiting, REVIEW_FAILED, sound=True)
+        elif result == "off":
+            finish_notice(waiting, "Review dropped: the bot's project takes no ideas now.")
         elif result[0]:
             with card_lock:    # this idea, also when an older one waits for its turn
                 send_idea(result[0][0], f"\n\n\U0001f514 {len(result[0]) - 1} more in Needs you"
@@ -4860,13 +4945,25 @@ def roadmap_settings(project, binding):
 def compile_rules(project, binding=None, term=False, pilot=False, know=False):
     """The --settings for a run, or None if there is nothing to enforce. binding: the task of the session."""
     repository = git_rules(project)    # runs git: before taking the lock
+    own = False    # unattended work on the bot itself
+    if pilot:
+        try:
+            own = is_bot(project)
+        except OSError as e:    # unknown: the stricter way
+            log("cannot look at the project:", repr(e))
+            own = True
     with lock:
         rules = [dict(r) for r, _ in effective_rules(project)]
         rules += work_rules(project, rules) + repository
         agents = agent_settings(project)
         offering = effective(project, "handoff") == "on" and not pilot
         if pilot:
-            rules += [{"action": "deny", "pattern": x, "hours": None} for x in PILOT_DENY]
+            denied_ = PILOT_DENY
+            if own:    # the live bot runs as the same user; system/ and install.sh are run as root
+                folder = str(PROJECTS / project).lstrip("/")
+                denied_ += tuple(f"Bash({x} *)" for x in ("pkill", "killall", "systemctl")) \
+                    + (f"Edit(//{folder}/system/**)", f"Edit(//{folder}/install.sh)")
+            rules += [{"action": "deny", "pattern": x, "hours": None} for x in denied_]
     permissions, hook = {}, []
     for rule in rules:
         action, pattern, hours = rule["action"], rule["pattern"], rule.get("hours")
@@ -4980,7 +5077,14 @@ def title(sid):
     s = state["sessions"].get(sid)
     if not s:
         return "none"
-    return NEW_TITLE if s["title"] in UNNAMED else s["title"]
+    if s["title"] in UNNAMED:
+        return NEW_TITLE
+    return s["title"] if s.get("renamed") else task_name(s["title"])
+
+
+def task_name(name):
+    """A chat name without the words the bot puts before a task title when it starts a chat."""
+    return re.sub(r"^(?:Start|Plan|Continue) task #\d+: (?=\S)", "", name)
 
 
 def label(sid):
@@ -5433,12 +5537,10 @@ def usage_windows():
             yield name, round(used * 100), reset
 
 
-def allowed_parallel(usage, now, most=None):
-    """(chats that may work at once, the limit that lowers it or ""). Unknown numbers limit nothing."""
-    most = MAX_PARALLEL if most is None else most
-    count, reason = None, ""
+def lowering(usage, now):
+    """(chats, reset or None, the limit) of every usage window that lowers the number of chats."""
     if not isinstance(usage, dict):
-        return most, ""
+        return
     for name, levels in LEVELS.items():    # the week first: it wins a tie
         window = usage.get(name)
         if not isinstance(window, dict):
@@ -5455,9 +5557,25 @@ def allowed_parallel(usage, now, most=None):
         if reset is None and not (is_number(at) and now - at < WINDOW_TIME[name]):
             continue
         found = next((n for share, n in levels if used > share), None)
-        if found is not None and (count is None or found < count):
-            count, reason = found, f"{WINDOWS[name][1].lower()} {round(used * 100, 1):g}%"
-    return (most, "") if count is None else (min(most, count), reason)
+        if found is not None:
+            yield found, reset, f"{WINDOWS[name][1].lower()} {round(used * 100, 1):g}%"
+
+
+def allowed_parallel(usage, now, most=None):
+    """(chats that may work at once, the limit that lowers it or ""). Unknown numbers limit nothing."""
+    most = MAX_PARALLEL if most is None else most
+    found = min(lowering(usage, now), key=lambda x: x[0], default=None)
+    return (min(most, found[0]), found[2]) if found else (most, "")
+
+
+def rest_end(usage, pauses, job_times, now, most):
+    """(when a chat that rests for the usage limit goes on, why): the time is None if it is not known.
+    pauses: resets of the windows that pause the bot; job_times: of the messages that wait for them. Pure."""
+    base = max([now, *(reset + LIMIT_DELAY for reset in pauses), *job_times])
+    held = [(reset, reason) for count, reset, reason in lowering(usage, base) if count < most]
+    if held:
+        return max(held, key=lambda x: float("inf") if x[0] is None else x[0])
+    return (base, "usage limit") if pauses or job_times else (None, "")
 
 
 def wait_order(found, first, now):
@@ -5815,11 +5933,13 @@ def question_rows(item):
 HINTS = ("Choose any, then tap Done.", "Tap an answer or just write it.", "Tap an answer.")
 
 
-def short_footer(sid, tail, project):
-    """footer() that always takes one line."""
-    found, size = footer(sid, tail), 24
+def short_footer(sid, tail, project, task=False):
+    """footer() that always takes one line. task: the task is named in the line above."""
+    found, size = (task_footer if task else footer)(sid, tail), 24
+    named = not task or (state["sessions"].get(sid) or {}).get("renamed")
     while height(found) > 1 and size > 1:
-        parts = [shorten(bare(project), 12).replace("`", "'"), shorten(bare(title(sid)), size).replace("`", "'"), tail]
+        name = shorten(bare(title(sid)), size).replace("`", "'") if named else ""
+        parts = list(filter(None, [shorten(bare(project), 12).replace("`", "'"), name, tail]))
         found, size = QUIET + " \u00b7 ".join(parts), size - 1
     return found
 
@@ -6791,7 +6911,7 @@ class Progress:
         self.overage = None    # it used paid credits: no new one before this time
         self.quiet = False    # the bot's own run of a check: only its card speaks
         self.stage = None     # where the task of the chat stands, see stage_of()
-        self.line = ""        # progress_line() of that task, cached with the stage
+        self.line = ""        # title_line() of that task, cached with the stage
         self.roadmap_calls, self.stale = set(), False    # renew both once such a call has finished
         self.lock = threading.Lock()
         self.start = time.time()
@@ -6820,7 +6940,8 @@ class Progress:
         # Signs of life, see pulse(); all times here are monotonic.
         self.signal, self.turn, self.background = time.monotonic(), True, False
         self.said = None    # (minutes, [steps], worked seconds when Claude said it), see take_long()
-        self.plan, self.short, self.usual = None, "", None    # of the task, see renew_stage()
+        self.plan, self.usual = None, None    # of the task, see renew_stage()
+        self.done, self.task = "", ""    # how far it is, and its number and full title
         self.step_key, self.step_from = None, 0.0    # the step that runs, and since when
         self.use_from = {}    # the first usage reading of each window in this run, see limit_pace()
         self.leaving = ""    # why the run is being ended
@@ -7042,8 +7163,7 @@ class Progress:
             found, minutes = self.step()
             stepped = bool(found) and not compact
             stage_ = ""
-            # "compact" shows progress.line: one step counter is enough.
-            if self.stage and not (compact and re.search(r"\bstep \d+ of \d+\b", self.line)):    # cached
+            if self.stage:    # cached
                 stage_ = stage_line((*self.stage[:3], "your turn") if self.open and self.stage[3] else self.stage)
 
             # The most important first: the last leaves the visible part first.
@@ -7103,7 +7223,7 @@ class Progress:
                 if detail == "detailed" and self.text:
                     more.append(tile("Claude", shorten(hide_secrets(self.text), 500)))
             said = list(dict.fromkeys(a["line"] for a in self.arrivals if a["line"] and a.get("say", True)))[-3:]
-            line = self.short if stepped else self.line
+            line = self.line
         if more:
             text = "\n".join(more)
             while units(text) > 3000:
@@ -7228,7 +7348,8 @@ def progress_params(sid, progress):
 
 def progress_text(sid, progress, body):
     s = state["sessions"].get(sid)
-    return fit(f"{body}\n{short_footer(sid, elapsed(time.time() - progress.start), s['project'] if s else '')}")
+    foot = short_footer(sid, elapsed(time.time() - progress.start), s['project'] if s else '', bool(progress.line))
+    return fit(f"{body}\n{foot}")
 
 
 def elapsed(seconds):
@@ -7419,7 +7540,8 @@ def pass_on(sid, prompt, announce, line, move, force, due, origin, job=None):
     with lock:
         if sid not in state["sessions"]:
             return
-    if not prompt.startswith(("/", TERM_PREFIX)) and prompt not in RESUMES:
+    updating = bool(job) and update_pending()
+    if not prompt.startswith(("/", TERM_PREFIX, GO_PREFIX)) and prompt not in RESUMES:
         note_context(sid, request=visible(prompt))
     with lock:
         if sid not in state["sessions"]:
@@ -7429,6 +7551,13 @@ def pass_on(sid, prompt, announce, line, move, force, due, origin, job=None):
             return    # started, stopped or removed meanwhile
         queued = sid in running
         s, run_ = state["sessions"][sid], state["pilot"]["run"]
+        # An order to go on never waits: go_on() decides anew later.
+        if entry and entry["kind"] == "go" and (queued or origin != "user" and go_pause(s["project"], updating)):
+            drop_go(entry)
+            save()
+            return
+        if (announce or origin == "user" or entry and entry["kind"] == "user") and not prompt.startswith("/"):
+            user_moved(sid, entry)
         mine = bool(s.get("pilot"))
         if mine and state["pilot"]["paused"] and not queued:    # the user's Pause wins
             if run_:
@@ -7551,7 +7680,7 @@ def next_batch(sid, waiting):
     def style(prompt):
         """None: a prompt that has to run alone."""
         found = BLOCK.search(prompt)
-        if prompt.startswith(("/", TERM_PREFIX)) or prompt in RESUMES or commit_sent(sid, prompt) \
+        if prompt.startswith(("/", TERM_PREFIX, GO_PREFIX)) or prompt in RESUMES or commit_sent(sid, prompt) \
                 or any(a["prompt"] == prompt and a.get("resumed") for a in arrivals.get(sid, [])):
             return None
         return found[0].strip() if found else ""
@@ -7650,6 +7779,9 @@ def work_through(sid, prompt, force):
         with lock:
             state["running"][sid] = prompt
             state["marks"][sid] = size
+            if not commit_sent(sid, prompt):    # the run after a commit tap keeps "over"
+                for name in ("over", "ask"):
+                    state["sessions"].get(sid, {}).pop(name, None)
             silent = pilot_marked(sid)    # an unattended run sends nothing
             save()
         try:
@@ -7665,6 +7797,8 @@ def work_through(sid, prompt, force):
                 hold_for_limit(sid, prompt, *until)
         except Exception as e:
             log("run failed:", repr(e))
+            with lock:
+                turn_of(sid)["halt"] = "error"
             try:
                 if silent:
                     pilot_over(sid, "error")
@@ -7696,6 +7830,11 @@ def work_through(sid, prompt, force):
                 if not arrivals[sid]:
                     del arrivals[sid]
                 again, later = None, False
+            turn = turn_of(sid)
+            if until != HELD:
+                turn["ended"] = time.time()
+            if sid in stopped and not queues.get(sid):    # what waits now was sent after the stop
+                turn["halt"] = "time" if sid in stop_notes else "stop"
             hung.pop(sid, None)
             state["now"].pop(sid, None)    # in the same save as the new order of the queue
             if not again or later:
@@ -7756,9 +7895,18 @@ def work_through(sid, prompt, force):
             except Exception as e:
                 log("task step failed:", repr(e))
             try:
+                take_wanted(sid)    # the work of the chat has ended
+            except Exception as e:
+                log("reserved task not started:", repr(e))
+            try:
                 sweep_sessions(sid)
             except Exception as e:
                 log("sweep failed:", repr(e))
+            if not cut and not silent:
+                try:
+                    go_on(sid)
+                except Exception as e:
+                    log("cannot go on:", repr(e))
         report()
         if silent and prompt is None:
             pilot_tick(now=True)
@@ -7850,7 +7998,7 @@ def run(sid, prompt, batch=(), force=False):
     is_command = prompt.startswith("/")
     with lock:
         if s["title"] in UNNAMED and not is_command:
-            s["title"] = " ".join(visible(prompt).split())[:40]
+            s["title"] = task_name(" ".join(visible(prompt).split()))[:40]
         s["updated"] = time.time()
         save()
         now = time.time()
@@ -8030,7 +8178,7 @@ def follow(sid, prompt, s, progress):
                 extra = {}    # added to child_env(), which box.py was started with
                 if not foreign:
                     extra.update(ROADMAP_DIR=str(PROJECTS / project), ROADMAP_APPROVALS=str(APPROVALS_FILE))
-                extra.update(BOT_SOCKET=BOT_SOCKET, BOT_KEY=run_key)
+                extra.update(BOT_SOCKET=BOT_SOCKET, BOT_KEY=run_key, BOT_TOOL=BOT_PATH)
                 if know:    # ROADMAP_TERMS: "note" asks for missing search words
                     extra.update(KB_SOCKET=KB_RUN, KB_KEY=run_key, ROADMAP_TERMS="ask")
                 tool_runs[run_key] = (sid, progress, term)
@@ -8183,7 +8331,7 @@ def follow(sid, prompt, s, progress):
                     result, sent = e, False
                     if tasks:
                         progress.note = "Background tasks are running …"
-                        post(result, "🔄 Still running in the background: " + task_names(n for _, n in tasks.values()))
+                        post(result, "\U0001f300 Still running in the background: " + task_names(n for _, n in tasks.values()))
                         sent = True
                 elif subtype == "compact_boundary":
                     compacted = e.get("compact_metadata") or {}
@@ -8279,6 +8427,9 @@ def follow(sid, prompt, s, progress):
     if waits:
         return until
     note = f"⚠️ Background work was ended: {task_names(ended)}" if ended else ""
+    if result is None or turn and proc.returncode:
+        with lock:
+            turn_of(sid)["halt"] = "error"
     if result is None:
         text = "\n".join(noise) or f"code {proc.returncode}"
         finish_message(sid, f"⚠️ Claude stopped before it finished.\n{output_block(text)}",
@@ -8410,7 +8561,7 @@ def keep_details(sid, message_id, last_part, base, progress, move=None, rid=None
         steps = progress.lines()
     facts = {"decisions": list(decisions), "files": files, "counts": counts, "steps": steps[-80:],
              "earlier": max(0, len(steps) - 80), "time": elapsed(time.time() - progress.start),
-             "limits": usage_line(), "saved": saved_}
+             "limits": usage_line(), "saved": saved_, "task": progress.task}
     with lock:
         kept_details[rid] = {"sid": sid, "id": message_id, "text": last_part, "base": base, "open": False,
                              "move": move, "facts": facts, "full": full}
@@ -8436,7 +8587,8 @@ def detail_lines(facts, budget=3000):
         files = files[:8] + [f"and {len(files) - 8} more"]
 
     def block():
-        out = ["**Decisions**", *decisions] if decisions else []
+        out = [f"**Task:** {facts['task']}"] if facts.get("task") else []
+        out += ["**Decisions**", *decisions] if decisions else []
         if files:
             out += ["**Files**", *(f.replace("`", "'").join("``") for f in files)]
         if saved_:
@@ -8588,7 +8740,9 @@ def message_with_details(sid, body, rows, progress, start, decisions, sound, ful
     One line stays free for what is added later, so that the stored text is the shown one."""
     renew_stage(sid, progress)    # the answer of a task chat says how far the task and the project are
     under = f"{QUIET}{progress.line}\n" if progress.line else ""
-    text = fit(f"{body}\n\n{under}{footer(sid, elapsed(time.time() - start))}", full, MAX_LINES - 1)
+    took = elapsed(time.time() - start)
+    foot = task_footer(sid, took, progress.done) if progress.line else footer(sid, took)
+    text = fit(f"{body}\n\n{under}{foot}", full, MAX_LINES - 1)
     rid = uuid.uuid4().hex[:12]
     rows = rows + [[("\U0001f50e Details", f"dt:{rid}")]]
     last = (list(chunks(text, 3000)) or [text])[-1]
@@ -8629,10 +8783,24 @@ def finish_message(sid, text, rows, progress, start, sound=False):
     return msg
 
 
+def solved(project, progress):
+    """Is nothing left to commit after a run? Runs git: never under lock."""
+    try:
+        if not progress.files or not commit_step(project):
+            return True
+        info = git_info(project)
+    except OSError as e:    # the answer goes out all the same
+        log("cannot look at Git:", repr(e))
+        return False
+    return bool(info) and not [p for p in info["paths"] if p not in ROADMAP_FILES]
+
+
 def deliver(sid, prompt, result, compacted, progress, start, note=""):
     """Send one answer of a run."""
     text = result.get("result") or "\n".join(map(str, result.get("errors") or []))
     text = take_long(str(text))[0]
+    text, words = split_wait(str(text))
+    text, finished = split_done(text)
     text, commit = split_commit(text)
     if progress.pilot or progress.quiet:
         with progress.lock:    # no answer is shown that would take the receipt away
@@ -8651,6 +8819,7 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
     denied = {str(d.get("tool_name")) for d in result.get("permission_denials") or []}
     denied -= {"AskUserQuestion", "ExitPlanMode"}    # the user saw these
     with progress.lock:    # requests nobody answered in time
+        unanswered = bool(progress.unanswered)
         denied, progress.unanswered = denied | progress.unanswered, set()
     error = bool(result.get("is_error"))
     if error:
@@ -8673,17 +8842,61 @@ def deliver(sid, prompt, result, compacted, progress, start, note=""):
     appendix = term_appendix(progress, answer)    # after fold: commands stay open and tappable
     decisions, shrunk = progress.take_decisions()
     progress.move = False
+    work = (task_binding(sid) or {}).get("phase") == "work"
+    update = words == "update" and project == SUGGEST_ALSO
+    needs = words if work and words and not (error or update) else None
+    commit = commit and not needs    # one thing to ask: the work is not ready while it waits for the user
     notes = "\n".join(filter(None, [
-        note, "🚫 Not allowed: " + ", ".join(sorted(denied)) if denied else "", *limit_warnings()]))
+        note, "🚫 Not allowed: " + ", ".join(sorted(denied)) if denied else "", *limit_warnings(),
+        f"\U0001f64b Waits for you: {needs}" if needs else ""]))
     body = "\n\n".join(filter(None, [text, notes, appendix]))
-    rid_rows = []
+    rid_rows, said = [], labels
     if s and not offering and not error and effective(project, "buttons") == "yes" \
             and not (compacted is not None and prompt.startswith("/compact")):
         labels = labels or ([] if commit else yes_no(answer))
         if labels:    # the rows below the answer buttons are set once the details have their id
             token = offer_reply(sid, answer, labels, [])
             rid_rows = reply_rows(token, labels) if token else []
-    msg, ids, base = message_with_details(sid, body, rid_rows + rows, progress, start, decisions, True, full)
+    wait = None    # what the newest answer says about whose turn it is
+    asked = not token and bool(said or unanswered or asks_plainly(answer))
+    if commit and not (asked and not COMMIT_ASKED.search(last_paragraph(answer))):
+        wait = {"kind": "commit"}    # its card also answers "shall I commit?"
+    elif update:
+        wait = {"kind": "update", "build": bot_build()}
+    elif words:
+        wait = {"kind": "user", "text": words}
+    elif asked:
+        wait = {"kind": "ask"}
+    wait = None if error else wait
+    asks = bool(wait) and wait["kind"] in ("ask", "user")
+    # A commit line without a question also says that the work is finished; its card holds the chat until then.
+    over = bool(s) and (finished or commit) and not (error or denied or offering or token or asks or unanswered) \
+        and not task_binding(sid) and (commit or solved(project, progress))
+    with lock:
+        chat = state["sessions"].get(sid)
+        if chat and not prompt.startswith("/"):
+            for name, value in (("over", over), ("ask", asks)):
+                chat.pop(name, None)
+                if value:
+                    chat[name] = True
+            save()
+        turn = turn_of(sid)
+        if not prompt.startswith("/"):
+            turn.pop("wait", None)
+            if wait:
+                turn["wait"] = wait
+            if error:
+                turn["halt"] = "error"
+            elif turn.get("halt") != "stop":    # an earlier run failed, this one answered
+                turn.pop("halt", None)
+            save()
+        often = turn.get("n", 0)
+    if needs and not token:
+        rows.append([("\u2705 Done, go on", f"go:{sid}")])
+    # A chat that goes on by itself does not ring, unless there is something for the user.
+    loud = not prompt.startswith(GO_PREFIX) or prompt.startswith(GO_TAPPED) or error or token or wait \
+        or often >= GO_MOST
+    msg, ids, base = message_with_details(sid, body, rid_rows + rows, progress, start, decisions, bool(loud), full)
     note_context(sid, answer=answer, answer_ids=ids)
     if token:
         with lock:
@@ -8719,6 +8932,10 @@ TERM_ERRORS = {"bad_request": "the term bot did not accept it", "disabled": "int
 TERM_STATES = ("pending", "running", "done", "failed", "rejected", "expired")
 TERM_AUTO = 3    # results in a row that may start Claude before the user has to write
 TERM_GIVE_UP = 86400
+GO_PREFIX = "[Automatic message of the bot, not from the user]\n"    # a chat that goes on, see go_on()
+GO_TAPPED = GO_PREFIX + "The user tapped"
+GO_LEADS = {"commit": "The commit you waited for is done.",
+            "left": "The user left the changes uncommitted. Do not ask for the same commit again."}
 TERM_PREFIX = "[Term bot result]\n"
 TERM_RESULT = re.compile(re.escape(TERM_PREFIX) + r'Request "(.*)": (done|failed|rejected|expired|result unknown), '
                          r"exit codes ([^.\n]*)\.[^\n]*")
@@ -9392,6 +9609,8 @@ def split_reply(text):
 def split_commit(text):
     """(text without a closing [[commit]] line, was there one). It may stand before the reply line."""
     lines_, found = text.rstrip().split("\n"), False
+    if lines_[-1].endswith(" " + COMMIT_MARKER) and text.count("```") % 2 == 0:    # behind the last sentence
+        lines_[-1:] = [lines_[-1][:-len(COMMIT_MARKER)].rstrip(), COMMIT_MARKER]
     for n in (len(lines_) - 1, len(lines_) - 2):
         if 0 <= n < len(lines_) and lines_[n].strip() == COMMIT_MARKER \
                 and "\n".join(lines_[:n]).count("```") % 2 == 0 \
@@ -9420,10 +9639,6 @@ def take_long(text):
             steps_ = [shorten(bare(hide_secrets(" ".join(step.split()))), 60) for step in tail.split(";")]
             found = (int(minutes[1]), [step for step in steps_ if step][:12])
     return ("\n".join(kept).strip() if removed else text), found
-
-
-def strip_reply(text):
-    return split_reply(split_commit(take_long(text)[0])[0])[0]
 
 
 def step_of(plan, todos):
@@ -9527,6 +9742,45 @@ def stacked(lines_, rest, said, under, room):
         rest = "\n".join(x for x in (lines_[keep][0], rest) if x)
         text = tucked("\n".join(top[:keep]), rest, end, room)
     return text
+
+
+def marker_lines(text, pattern):
+    """(text without the lines that are nothing but this marker, their matches). Code blocks are left alone."""
+    kept, found, fences = [], [], 0
+    for line in text.split("\n"):
+        marker = None if fences % 2 else pattern.fullmatch(line.strip())
+        if marker:
+            found.append(marker)
+        else:
+            fences += line.count("```")
+            kept.append(line)
+    return ("\n".join(kept).rstrip(), found) if found else (text, [])
+
+
+def split_wait(text):
+    """(text without its [[wait: ...]] lines, what the last one with words says or None).
+    Only a line that is nothing but the marker counts, and none inside a code block."""
+    text, found = marker_lines(text, WAIT_MARKER)
+    words = None
+    for marker in found:
+        said = " ".join(hide_secrets(plain_line(marker[1] or "")).split())
+        words = shorten(said, 80) if said else words
+    return text, words
+
+
+def split_done(text):
+    """(text without its [[done]] lines, was there one)."""
+    text, found = marker_lines(text, DONE_MARKER)
+    return text, bool(found)
+
+
+def strip_reply(text):
+    return split_reply(split_commit(split_done(split_wait(take_long(text)[0])[0])[0])[0])[0]
+
+
+def asks_plainly(text):
+    """Does an answer end with a question?"""
+    return last_paragraph(text).rstrip('*_)" \n').endswith("?")
 
 
 def last_paragraph(text):
@@ -9772,7 +10026,7 @@ def start_due_jobs():
             for n, j in enumerate(early):    # their order stays
                 j["at"] = until + n / 1000
             save()
-        due = due_jobs(state["jobs"], state["first"], time.time())
+        due = due_jobs([j for j in state["jobs"] if j["kind"] != "go"], state["first"], time.time())
     if not due:
         return
     # A limit job too: as an update job it would be overtaken by the next one of its chat.
@@ -9862,12 +10116,13 @@ def announce_update():
 
 # ---------------------------------------------------------------- Refresh
 def refreshable():
-    """(message id, callback of its page, last tap) of the open menu or "Needs you" that may be edited,
-    or None. Call with the lock held."""
+    """(message id, callback of its page, last tap) of the open menu, "Needs you" or page of chats that
+    may be edited, or None. Call with the lock held."""
     nav = state["nav"]
     message_id = nav.get("id")
     typing = (state.get("input") or {}).get("until", 0) > time.time() or state.get("later")
-    if not message_id or here() not in ("menu", "needs") or typing \
+    place = str(here())
+    if not message_id or not (place in ("menu", "needs", "sess") or place.startswith("pp:")) or typing \
             or state["tidy"] and message_id != state.get("menu"):
         return None
     return message_id, nav["path"][-1][1], nav.get("at", 0)
@@ -9887,7 +10142,18 @@ def refresh_menu():
         if drawn.get(message_id, ()) is None:    # an edit of it failed
             return None
         name, _, arg = again.partition(":")
-        text, rows, key_ = menu_view() if name == "menu" else needs_view(int(arg) if arg.isdigit() else 0)
+        if name == "pp":
+            scope, _, arg = arg.partition(":")
+            project = find_project(scope)
+            if not project:
+                return None
+        page = int(arg) if arg.isdigit() else 0
+        if name == "menu":
+            text, rows, key_ = menu_view()
+        elif name == "needs":
+            text, rows, key_ = needs_view(page)
+        else:
+            text, rows, key_ = chats_view(page, project if name == "pp" else None)
         if drawn.get(message_id) == key_:
             return None
         with lock:    # a tap came meanwhile
@@ -9954,8 +10220,8 @@ def scheduler():
     while True:
         time.sleep(TICK)
         for step in (flush_outbox, usage_tick, start_due_jobs, announce_update, cleanup_sessions,
-                     expire_requests, expire_tasks, close_idle_menu, menu_tick, task_tick, pilot_watch, pilot_tick,
-                     review_tick):
+                     expire_requests, expire_tasks, close_idle_menu, menu_tick, task_tick, go_tick, pilot_watch,
+                     pilot_tick, review_tick):
             try:
                 step()
             except Exception as e:
@@ -10052,7 +10318,7 @@ def jobs_size():
 
 
 def show_jobs(page=0, note=""):
-    jobs = sorted(state["jobs"], key=lambda j: j["at"])
+    jobs = sorted((j for j in state["jobs"] if j["kind"] != "go"), key=lambda j: j["at"])
     size = jobs_size()
     shown, nav, count, page = paginate(jobs, page, "jobs", size=size)
     first = page * size + 1
@@ -10288,6 +10554,7 @@ def transcribe(msg):
 
 def receive_voice(msg, sid, waiting=None):
     """waiting: the "Transcribing" message, which a tidy chat turns into the text."""
+    fresh = "_spoken" not in msg    # else the router has looked at it
     touch(sid)
     f = msg["voice"]
     if f.get("file_size", 0) > 20 * 1024 * 1024:
@@ -10311,6 +10578,8 @@ def receive_voice(msg, sid, waiting=None):
     else:
         send(f"🎙 {text}", about=sid)
         remove_message(waiting)
+    if fresh and not msg.get("caption") and take_message(msg, sid, text):
+        return
     carry(sid, msg)
     caption = (msg.get("caption") or "").strip()
     text = f"{text}\n\n{caption}" if caption else text
@@ -10337,6 +10606,11 @@ def stop(sid):
         mine = pilot_marked(sid)
         # Commit requests are no messages of the user; looked up before the checks move on.
         asked = {c.get("sent") for c in state["checks"].values() if c.get("by") == sid}
+        turn = turn_of(sid)
+        if (task_binding(sid) or {}).get("phase") == "work":    # also when nothing runs: it stays still
+            turn["halt"] = "stop"
+            save()
+    drop_jobs(lambda j: j["sid"] == sid and j["kind"] == "go")
     if mine:
         pilot_pause("you stopped it")
         notice("\u23f8 Autopilot paused.", [[("\U0001f319 Autopilot", "ap")]])
@@ -10353,14 +10627,18 @@ def stop(sid):
             waiting += 1
             prompts += cut
         more = 0
+        if (state["sessions"].get(sid) or {}).pop("wants", None):
+            waiting += 1
+            more += 1
         if sid in lanes:
-            more = len(lanes[sid])
-            waiting += more
+            more += len(lanes[sid])
+            waiting += len(lanes[sid])
             for task in lanes[sid]:
                 release(getattr(task, "entry", None))
             lanes[sid].clear()
         prompts += queues.get(sid, [])
-        count = more + sum(len(unjoined(p)) for p in prompts if p not in RESUMES and p not in asked)
+        count = more + sum(len(unjoined(p)) for p in prompts if p not in RESUMES and p not in asked
+                           and not p.startswith(GO_PREFIX))
         goes = any(p in RESUMES for p in prompts)
         goes = state["now"].pop(sid, None) is not None or goes    # tapped, not yet in the queue
         carried.pop(sid, None)
@@ -10418,6 +10696,7 @@ def pass_now(sid):
             entries = [{"id": str(uuid.uuid4()), "prompt": p, "at": time.time()} for p in passable(sid)]
             state["passed"][sid] = passed_entries(sid) + entries
             progress.passed_at = time.time()
+            user_moved(sid)    # a user message, as in pass_on()
             touch(sid)    # saves: marked first, then written, so the proof can never come before the mark
     if why:
         return say_toast(why)
@@ -10453,21 +10732,23 @@ def run_first(sid):
 
 # ---------------------------------------------------------------- Views
 
-def key_labels(needs, chats):
-    """The labels of "Needs you" and "Chats": no number for none, "99+" above 99."""
-    def label_(name, count):
-        return f"{name} ({count if count <= 99 else '99+'})" if count > 0 else name
-    return label_(KEYS[0][1], needs), label_(KEYS[0][0], chats)
+def key_labels(needs, working, total):
+    """The labels of "Needs you" and "Chats" (working/listed): no number for none, "99+" above 99."""
+    def shown(count):
+        return str(count) if count <= 99 else "99+"
+    return (f"{KEYS[0][1]} ({shown(needs)})" if needs > 0 else KEYS[0][1],
+            f"{KEYS[0][0]} ({shown(working)}/{shown(total)})" if total > 0 else KEYS[0][0])
 
 
-def key_styles(needs, chats):
+def key_styles(needs, working):
     """The colours of "Needs you" and "Chats", None for none."""
-    return ("primary" if needs > 0 else None), ("success" if chats > 0 else None)
+    return ("primary" if needs > 0 else None), ("success" if working > 0 else None)
 
 
-def key_rows(needs, chats):
+def key_rows(needs, working, total):
     """The buttons of the reply keyboard."""
-    (needs_label, chats_label), (needs_style, chats_style) = key_labels(needs, chats), key_styles(needs, chats)
+    (needs_label, chats_label), (needs_style, chats_style) = \
+        key_labels(needs, working, total), key_styles(needs, working)
     found = {KEYS[0][1]: (needs_label, needs_style), KEYS[0][0]: (chats_label, chats_style)}
     rows = []
     for row in KEYS:
@@ -10486,15 +10767,18 @@ def key_text(needs, chats):
 def button_target(text):
     """What a button of the reply keyboard means, or None for any other text."""
     found = BUTTONS.get(text) or LEGACY_BUTTONS.get(text) or state["keys"].get(text)
+    if not found and re.fullmatch(r"\U0001f319 Autopilot: (off|on|paused)", text):    # typed like a button
+        return "ap"
     numbered = not found and NUMBERED.fullmatch(text)
     return BUTTONS[numbered[1]] if numbered else found
 
 
 def key_counts():
-    """(needs you, chats working now) as the keyboard shows them. Not under the lock: reads the roadmaps."""
+    """(needs you, chats working now, chats in the list) as the keyboard shows them. Not under the lock: reads the roadmaps."""
     must, _, unread = needs_read()
     needs = max(len(must), state["kb_shown"][0]) if unread else len(must)    # unread: never fewer than shown
-    return needs, sum(found[2] == "working" for found in chat_list(why=False))
+    chats = chat_list(why=False)
+    return needs, sum(found[2] == "working" for found in chats), len(chats)
 
 
 def drop_old_keyboards():
@@ -10513,19 +10797,19 @@ def drop_old_keyboards():
 def send_keyboard(counts=None, renewal=False):
     """Send the message with the permanent keyboard; the one before goes only once this one is there.
     renewal: only the numbers changed: one attempt, errors are the caller's, and it is no news."""
-    global chat_count, keys_at, keys_chat
+    global chat_count, keys_at
     with keys_lock:
         if not renewal:
             view.keys_tried = True
         tidy = state["tidy"]
         # Without a tidy chat old lines stay, so there are no numbers that would get out of date.
-        needs, chats = (counts or key_counts()) if tidy else (0, 0)
+        needs, working, total = (counts or key_counts()) if tidy else (0, 0, 0)
         try:
             message_id = post_html(
-                "sendMessage", key_text(needs, chats) if tidy else "The buttons are below.",
+                "sendMessage", key_text(needs, working) if tidy else "The buttons are below.",
                 _attempts=1 if renewal else 4, _timeout=10 if renewal else 30, chat_id=ALLOWED,
                 disable_notification=True,
-                reply_markup={"keyboard": key_rows(needs, chats), "resize_keyboard": True,
+                reply_markup={"keyboard": key_rows(needs, working, total), "resize_keyboard": True,
                               "is_persistent": True})["message_id"]
         except TelegramError as e:    # the next use tries again
             if renewal:
@@ -10542,19 +10826,19 @@ def send_keyboard(counts=None, renewal=False):
             # An earlier version knows these after a rollback. Of the numbered ones only the last two.
             before = state["kb_shown"]
             numbered = {KEYS[0][1]: "needs", KEYS[0][0]: "lv:sessions"}
-            new = dict(zip(key_labels(needs, chats), numbered.values()))
-            keep = {*new, *key_labels(*before[:2])}
+            new = dict(zip(key_labels(needs, working, total), numbered.values()))
+            keep = {*new, *key_labels(*before[:3])}
             for text in [x for x in state["keys"] if NUMBERED.fullmatch(x) and x not in keep]:
                 del state["keys"][text]
             state["keys"].update({text: data for text, data in new.items() if NUMBERED.fullmatch(text)})
             state["keys"]["\U0001f4ac Chats"] = "lv:sessions"
             state["keys"]["\U0001f5fa Progress"] = "lv:tasks"
-            state["kb"], state["kb_shown"] = KEYBOARD, [needs, chats, tidy]
+            state["kb"], state["kb_shown"] = KEYBOARD, [needs, working, total, tidy]
             if not renewal:
                 state["level"] = "main"
-            keys_at, keys_chat = time.monotonic(), chat_count
+            keys_at = time.monotonic()
             if tidy:
-                keys_seen.update(counted=keys_at, counts=(needs, chats))
+                keys_seen.update(counted=keys_at, counts=(needs, working, total))
             save()
         drop_old_keyboards()
     return True
@@ -10562,8 +10846,8 @@ def send_keyboard(counts=None, renewal=False):
 
 def renew_keys():
     """Replace the keyboard message when its numbers no longer fit or it gets too old to be deleted,
-    but not while the user is busy. A smaller "Needs you" number follows after KEYS_SOON, because the page
-    shows it at once. The seconds after which to look again for that, else None."""
+    but not while the user is busy. A smaller "Needs you" number or list of chats follows after KEYS_SOON,
+    because the page shows it at once. The seconds after which to look again for that, else None."""
     global keys_at
     with lock:
         if state["kb"] != KEYBOARD or not state.get("carrier"):
@@ -10571,21 +10855,24 @@ def renew_keys():
         shown, tidy, sent = list(state["kb_shown"]), state["tidy"], state["carrier_at"]
         quiet = time.time() - max(state["active_at"], state["nav"].get("at", 0))
         typing = (state.get("input") or {}).get("until", 0) > time.time() or state.get("later")
-    if not tidy and not shown[2]:
+        lower = len(listed_sessions()) < shown[2]    # a chat left the list: known without reading anything
+    if not tidy and not shown[3]:
         return
     now, fewer = time.monotonic(), False
     if tidy:
-        stale = (min(KEYS_SOON, KEYS_COUNT) if shown[0] else KEYS_COUNT) - (now - keys_seen["counted"])
+        stale = (min(KEYS_SOON, KEYS_COUNT) if shown[0] or lower else KEYS_COUNT) - (now - keys_seen["counted"])
         if stale <= 0:
             keys_seen.update(counted=now, counts=key_counts())
-        elif 0 < shown[0] <= keys_seen["counts"][0]:
-            return stale    # an answer may have come since that count
-        needs, chats = keys_seen["counts"]
+        elif 0 < shown[0] <= keys_seen["counts"][0] or lower and keys_seen["counts"][2] >= shown[2]:
+            return stale    # an answer may have come, or a chat has gone, since that count
+        needs, chats, total = keys_seen["counts"]
         if needs != keys_seen["needs"]:
             keys_seen.update(needs=needs, since=now)
-        if (chats > 0) != keys_seen["busy"]:
-            keys_seen.update(busy=chats > 0, busy_since=now)
-        fewer = needs < shown[0] and not keys_seen["failed"]
+        if chats != keys_seen["working"]:
+            keys_seen.update(working=chats, working_since=now)
+        if total != keys_seen["total"]:
+            keys_seen.update(total=total, total_since=now)
+        fewer = (needs < shown[0] or total < shown[2]) and not keys_seen["failed"]
     if typing:
         return
     left = max((KEYS_SOON if fewer else REFRESH_QUIET) - quiet, (KEYS_SOON if fewer else KEYS_GAP) - (now - keys_at))
@@ -10595,17 +10882,18 @@ def renew_keys():
     if tidy:
         if needs > shown[0] and now - keys_seen["since"] < KEYS_SETTLE:
             needs = shown[0]
-        if (chats > 0) != (shown[1] > 0) and now - keys_seen["busy_since"] < KEYS_CHATS:
+        if chats != shown[1] and now - keys_seen["working_since"] < KEYS_CHATS:
             chats = shown[1]
-        counts = needs, chats
+        if 0 <= shown[2] < total and now - keys_seen["total_since"] < KEYS_CHATS:
+            total = shown[2]    # -1: saved by an earlier version, replaced without waiting
+        chats = min(chats, total)
+        counts = needs, chats, total
         old = sent and time.time() - sent > CARRIER_AGE
-        # Another number of working chats alone is not worth a new message while nothing else happens.
-        if shown[2] and not old and needs == shown[0] and (chats > 0) == (shown[1] > 0) \
-                and (chats == shown[1] or chat_count == keys_chat):
+        if shown[3] and not old and counts == tuple(shown[:3]):
             return    # else "Tidy chat" was switched: the labels must follow
         seen, fresh = keys_seen["counts"], key_counts()    # the last count may be some seconds old
         keys_seen.update(counted=now, counts=fresh)
-        if fresh[0] != seen[0] or (fresh[1] > 0) != (seen[1] > 0):
+        if fresh != seen:
             return
     with keys_lock:
         if state["kb_shown"] != shown or state["tidy"] != tidy:
@@ -10626,13 +10914,14 @@ def menu_view():
     text = [tile("☰ **Menu**", fact("Working", working) if working else None,
                  fact("Limits", limits) if limits else None, pause_line() or level_line() or None)]
     must, later = needs_items()
+    autopilot = pilot_label()
     found = len(must)
     if found:
         text.append(f"\U0001f514 {found} thing{'' if found == 1 else 's'} need{'s' if found == 1 else ''} you")
     rows = [[("🗺 Progress", "lv:tasks"), ("📁 Projects", "lv:projects")],
-            [("\U0001f319 Autopilot", "ap"), ("⏰ Later", "jobs")],
+            [(f"\U0001f319 Autopilot: {autopilot}", "ap"), ("⏰ Later", "jobs")],
             [("📊 Usage", "usage"), ("⚙️ Settings", "lv:settings")], [("ℹ️ Help", "help")], back()]
-    return "\n".join(text), rows, ("menu", tuple(must), tuple(later), active, held)
+    return "\n".join(text), rows, ("menu", tuple(must), tuple(later), active, held, autopilot)
 
 
 def show_menu():
@@ -10766,6 +11055,9 @@ def chat_rows(sid, started=False):
             rows.append([button])
     if asked:
         rows.append([("❓ Show the question", f"nd:q:{asked}")])
+    kind = "" if started or working or cut else chat_turn(sid)[0]
+    if kind not in ("", "held", "go"):
+        rows.append([("\u2705 Done, go on" if kind == "user" else "\u25b6\ufe0f Continue", f"go:{sid}")])
     binding = task_binding(sid)
     if binding and binding["phase"] == "plan":
         rows.append([("✅ End planning", f"rmq:{key(project)}:{binding['id']}")])
@@ -10842,7 +11134,7 @@ def gone(name, arg):
     if name in ("npa", "npl") and first not in state["waiting"]:
         return "That is already settled."
     if (name in ("use", "hist") or name == "retitle" and arg) and arg not in state["sessions"] \
-            or name == "dp" and first not in state["sessions"]:
+            or name in ("dp", "tn", "tw", "tt") and first not in state["sessions"]:
         return "This chat is gone."
     if name == "cont" and arg not in state["interrupted"]:
         return "Nothing to continue."
@@ -10967,14 +11259,82 @@ def project_settings_text(project):
     return tucked(f"⚙️ **{project}** settings", "\n".join(quote_lines(text)))
 
 
+def develop_on():
+    return common_value("develop") == "on"
+
+
+def is_bot_source(project):
+    """Is this the folder with the bot's sources, under any name? An OSError means that nothing is known."""
+    found = files.look(PROJECTS / project, ["system/claudebot-update", "bot/bot.py"])
+    return all(entry.kind == "file" for entry in found)
+
+
+def own_project():
+    """The project with the bot's sources, or None. An OSError means that nothing is known."""
+    for project in sorted(projects(sure=True), key=lambda p: p != SUGGEST_ALSO):
+        if is_bot_source(project):
+            return project
+    return None
+
+
+def setting_offered(project, name):
+    """Does the page of this scope have this setting?"""
+    if project and name in COMMON_ONLY or not project and name in PROJECT_ONLY:
+        return False
+    if name == "autopilot":
+        return not pilot_hidden(project)
+    if name == "review":
+        return develop_on() and setting_offered(project, "develop")
+    if name == "develop":    # once on, it can always be switched off
+        if develop_on():
+            return True
+        try:
+            return own_project() is not None
+        except OSError as e:
+            log("cannot look for the sources:", repr(e))
+            return False
+    return True
+
+
+def set_develop(value):
+    """The switch for who develops the bot. Either way no stored autopilot switch of the bot's own
+    folders survives it."""
+    if value not in options("develop"):
+        return notice("This option is gone.")
+    with lock:
+        stored = [p for p, own in state["config"]["projects"].items() if "autopilot" in own["values"]]
+    mine, unread = [], "The project folders cannot be read just now. Nothing was changed."
+    try:
+        if value == "on":
+            if own_project() is None:
+                return notice("This option is gone.")
+            mine = [p for p in stored if is_bot(p)]
+    except OSError as e:
+        log("develop not switched on:", repr(e))
+        return notice(unread)
+    if value == "off":    # saved first; ending the run needs no disk
+        set_value(None, "develop", value)
+        pilot_stop(lambda run_: run_.get("own"))
+        for project in stored:
+            try:
+                if is_bot(project):
+                    mine.append(project)
+            except OSError as e:    # switching on again looks once more
+                log("cannot look at the project:", repr(e))
+    for project in mine:
+        set_value(project, "autopilot", None)
+    if value == "on":    # only now: the scheduler must not see an old switch count
+        set_value(None, "develop", value)
+    show_group(None, "dev", saved("develop", value))
+
+
 def show_group(project, group, note=""):
     scope, rows = scope_of(project), []
     parent = SUBGROUPS.get(group)
     if group == "work":
         rows.append([("⚡ Profiles", f"wp:{scope}")])
     for name, (title_, its_group, _, _) in SETTINGS.items():
-        if its_group != group or project and name in COMMON_ONLY or not project and name in PROJECT_ONLY \
-                or name == "autopilot" and pilot_hidden(project):
+        if its_group != group or not setting_offered(project, name):
             continue
         text = f"{title_}: {value_label(name, effective(project, name))}"
         if name == "knowledge" and not KB_FILE.is_file():
@@ -10995,6 +11355,8 @@ def show_group(project, group, note=""):
     if group == "sess":
         rows.append([("Long tasks \u2026", f"sg:{scope}:long")])
     if group == "sess" and not project:
+        if setting_offered(None, "develop"):
+            rows.append([("This bot \u2026", "sg:-:dev")])
         rows.append([(f"Tidy chat: {'on' if state['tidy'] else 'off'}", "tidy")])
         rows.append([(f"Progress detail: {DETAILS[state['progress']]}", "detail")])
     if parent:
@@ -11007,7 +11369,7 @@ def show_group(project, group, note=""):
     if project:
         text.append("📌 = only this project")
     if group == "long":
-        text.append("What happens when a task takes long.")
+        text.append("What happens when a task takes long or stops halfway.")
     if group in ("work", "more", "habits"):
         text.append("Claude gets this with a chat's first message, and after changes.")
     if group == "git":
@@ -11080,6 +11442,8 @@ def settings_action(name, arg):
     if not found:
         return
     if name == "sg":
+        if rest == "dev" and (project or not setting_offered(None, "develop")):
+            return notice("This option is gone.")
         return show_group(project, rest) if rest in GROUPS or rest in SUBGROUPS else show_project_settings(project)
     if name in ("sr", "sry"):
         if not project:
@@ -11096,8 +11460,9 @@ def settings_action(name, arg):
             save()
         return show_project_settings(project)
     setting, _, value = rest.partition(":")
-    if setting not in SETTINGS or project and setting in COMMON_ONLY or not project and setting in PROJECT_ONLY \
-            or setting == "autopilot" and pilot_hidden(project):
+    if (name, setting) == ("sv", "develop") and not project:
+        return set_develop(value)    # it says itself when the disk cannot tell
+    if setting not in SETTINGS or not setting_offered(project, setting):
         return notice("This option is gone.")
     if name == "so":
         return show_options(project, setting)
@@ -11484,6 +11849,8 @@ def rename(sid, text):
     if new:
         with lock:
             state["sessions"][sid]["title"] = new
+            if new not in UNNAMED:    # given by the user: shown as it is, also below a task
+                state["sessions"][sid]["renamed"] = True
             save()
     return bool(new)
 
@@ -11653,9 +12020,85 @@ def clip(text, size):
 
 # ---- why a chat waits
 
-Why = collections.namedtuple("Why", "kind words until short")
-WAIT_ICONS = {"user": "\u2753", "interrupted": "\u2753", "place": "\u23f8", "limit": "\u23f8", "commit": "\u23f8",
-              "check": "\u23f8", "background": "\u23f3"}
+Why = collections.namedtuple("Why", "kind words until short at", defaults=(None,))    # at: when, as a number
+# The state of a chat: its icon, what it is about, and who moves next.
+Look = collections.namedtuple("Look", "icon word group")
+LOOKS = {kind: Look(icon, word, group) for kinds, icon, word, group in (
+    ("working", "\u23f3", "working", "works"), ("planning", "\U0001f4dd", "planning", "works"),
+    ("check", "\U0001f9ea", "check", "works"), ("checksoon", "\U0001f9ea", "check", "auto"),
+    ("background", "\U0001f300", "background", "works"), ("user", "\u2753", "answer", "you"),
+    ("waits", "\U0001f64b", "your part", "you"), ("look", "\U0001f440", "look at it", "you"),
+    ("plan", "\U0001f4cb", "plan OK", "you"), ("tap", "\U0001f4be", "commit", "you"),
+    ("commit", "\U0001f4be", "commit", "auto"), ("locked", "\U0001f512", "commit locked", "auto"),
+    ("interrupted", "\U0001f50c", "interrupted", "you"), ("open", "\u25b6\ufe0f", "not finished", "you"),
+    ("stuck failed unread silent", "\u26a0\ufe0f", "trouble", "you"),
+    ("limit", "\u23f8", "usage limit", "auto"), ("place", "\U0001f6a6", "place in line", "auto"),
+    ("soon", "\U0001f51c", "goes on soon", "auto"), ("later", "\u23f0", "set time", "auto"),
+    ("update", "\U0001f504", "bot update", "auto"), ("install", "\U0001f504", "bot update", "you"),
+    ("pilot", "\U0001f319", "autopilot", "auto"), ("pilotoff", "\U0001f319", "autopilot", "rest"),
+    ("stopped", "\u26d4", "stopped", "rest"), ("idle", "\U0001f4a4", "inactive", "rest"),
+    ("finished", "\u2705", "finished", "rest"))
+    for kind in kinds.split()}
+CHAT_GROUPS = ("works", "you", "auto", "rest")    # their order in a project
+# Why the chat of a task stands, by chat_moves(): kind, words, short.
+MOVE_WHY = {"ask": ("user", "Waiting for your answer", "your answer"),
+            "stuck": ("stuck", "Tried twice without a finished step. Tap Continue.", "tried twice"),
+            "failed": ("failed", "The last run failed. Tap Continue.", "failed"),
+            "old": ("open", "Not finished, from before the update. Tap Continue.", "tap Continue"),
+            "off": ("open", '"Go on by itself" is off. Tap Continue.', "tap Continue"),
+            "stopped": ("stopped", "You stopped it", "stopped"),
+            "go": ("soon", "Goes on by itself in a minute", "goes on soon"),
+            "update": ("update", "Waits for a bot update", "bot update"),
+            "commit": ("tap", "Waits for the commit", "commit tap"),
+            "unread": ("unread", "The task list cannot be read", "not readable"),
+            "other": ("idle", "Another chat has this task", "other chat")}
+AFTER = {"update": "the update", "autopilot": "the autopilot", "commit": "the commit", "messages": "your message"}
+
+
+def look_of(state_, why, phase, over, done):
+    """The key in LOOKS of a chat. state_: session_state(); phase: of its task; over: solved; done: its
+    task is finished. Pure."""
+    if why:
+        return why.kind
+    if state_ == "working":
+        return {"plan": "planning", "check": "check"}.get(phase, "working")
+    return "finished" if done or over else "idle"
+
+
+def chat_kind(sid, s, state_, status, why):
+    """look_of() of an item of chat_list()."""
+    return look_of(state_, why, (task_binding(sid) or {}).get("phase"), s.get("over"),
+                   status in ("done", "dropped"))
+
+
+def list_order(project, group, at, used):
+    """Sort key of a chat: by project, inside it by group, what goes on by itself by its time (without
+    one first: it waits for no clock), then the last used first. Pure."""
+    return project, CHAT_GROUPS.index(group), at if group == "auto" and at else 0, -used
+
+
+def summary_lines(found):
+    """How many chats are in which group, from (group, when it goes on) of each. A group without chats
+    has no line."""
+    count = collections.Counter(group for group, _ in found)
+    out = []
+    if count["works"]:
+        out.append(f"\u23f3 {count['works']} working")
+    if count["you"]:
+        out.append(f"\U0001f514 {count['you']} need{'s' if count['you'] == 1 else ''} you")
+    if count["auto"]:
+        n = count["auto"]
+        line = f"\U0001f51c {n} go{'es' if n == 1 else ''} on by {'itself' if n == 1 else 'themselves'}"
+        times = sorted(at for group, at in found if group == "auto" and at)
+        if times:
+            first = when(times[0]).replace("today ", "")
+            timed = line + (f" from {first}" if len({when(at) for at in times}) == 1 else f", next {first}")
+            if wrapped(timed) == 1:    # the limit line or the buttons have the time
+                line = timed
+        out.append(line)
+    if count["rest"]:
+        out.append(f"\U0001f4a4 {count['rest']} inactive, start{'s' if count['rest'] == 1 else ''} only if you write")
+    return out
 
 
 def why_waits(f):
@@ -11663,16 +12106,28 @@ def why_waits(f):
     def yours(words, short):
         return Why("user", words, None, short)
 
-    def commit(words, short, until=None):
-        return Why("commit", words, until, short)
+    def look(words, short):
+        return Why("look", words, None, short)
+
+    def commit(kind, words, short, until=None):
+        return Why(kind, words, until, short)
+
+    def bot_update(words):
+        if f.get("installs"):    # nothing happens before the user installs it
+            return Why("install", "Waits for you to install the update", None, "install update")
+        return Why("update", words, None, "bot update")
     if f["asking"]:
         return yours("Waiting for your answer", "your answer")
     if f["place"]:
         found = re.search(r"place (\d+)", f["place"])
         return Why("place", f["place"], None, f"place {found[1]}" if found else "waits")
     if f["running"]:
+        if f.get("silent"):
+            return Why("silent", "No signal, open the chat", None, "no signal")
         return None if f["turn"] else Why("background", "In the background", None, "background")
     if f["reply"]:
+        return yours("Waiting for your answer", "your answer")
+    if f.get("ask"):
         return yours("Waiting for your answer", "your answer")
     if f["interrupted"]:
         return Why("interrupted", "Interrupted, tap Continue", None, "interrupted")
@@ -11680,31 +12135,33 @@ def why_waits(f):
         return yours("Waiting for you in the term bot", "term bot")
     phase = f["phase"]
     if phase == "user":
-        return yours("Waiting for you: look at the result", "look at it")
+        return look("Waiting for you: look at the result", "look at it")
     if phase == "stuck":
-        return yours("Waiting for you: the check got stuck", "check stuck")
+        return look("Waiting for you: the check got stuck", "check stuck")
     if f["lead"]:
-        return yours("Waiting for your commit tap", "commit tap")
+        return Why("tap", "Waiting for your commit tap", None, "commit tap")
     if f["plan"]:
-        return yours("Waiting for your OK to the plan", "plan OK")
+        return Why("plan", "Waiting for your OK to the plan", None, "plan OK")
     if f["uploads"]:
         return yours("Waiting for a word about your file", "your file")
     if f["limit"]:
         at = f["limit"]
         if at == "soon":    # its time has passed
             return Why("limit", "Goes on soon", None, "goes on soon")
-        return Why("limit", f"Goes on {at} (usage limit)", at, f"limit {at}")
+        return Why("limit", f"Goes on {at} (usage limit)", at, f"limit {at}", f.get("limit_at"))
     if f["update"]:
-        return Why("place", "Waiting for the bot update", None, "bot update")
+        return bot_update("Waiting for the bot update")
     if phase == "commit":
         until = f["until"]
         if f["granted"] and f["blocked"] and until:
-            return commit(f"Commit, locked until {until}", f"commit after {until}", until)
+            return commit("locked", f"Commit, locked until {until}", f"commit after {until}", until)
         if f["granted"] and f["blocked"]:
-            return commit("Commit, locked", "commit locked")
+            return commit("locked", "Commit, locked", "commit locked")
         if f["granted"]:
-            return commit("Commit, starts soon", "commit soon")
-        return commit("Commit, runs in another chat" if f["by"] else "Commit, asked in another chat", "commit")
+            return commit("commit", "Commit, starts soon", "commit soon")
+        if f["by"]:
+            return commit("commit", "Commit, runs in another chat", "commit")
+        return commit("tap", "Commit, asked in another chat", "commit tap")
     if phase in ("reported", "verify"):
         other = f["checker"]
         if other and other.kind == "place":
@@ -11712,12 +12169,40 @@ def why_waits(f):
         if other and other.kind == "limit" and not other.until:
             return Why("limit", "Its check goes on soon", None, "check soon")
         if other and other.kind == "limit":
-            return Why("limit", f"Its check goes on {other.until} (usage limit)", other.until, f"check {other.until}")
-        if other and other.kind in ("user", "interrupted"):
+            return Why("limit", f"Its check goes on {other.until} (usage limit)", other.until,
+                       f"check {other.until}", other.at)
+        if other and LOOKS[other.kind].group == "you":
             return yours("Its check needs you", "check asks")
         if phase == "reported":
-            return Why("check", "Its check starts soon", None, "check soon")
+            return Why("checksoon", "Its check starts soon", None, "check soon")
         return Why("check", "Its check runs", None, "check runs")
+    if f.get("pilot") == "pilot":
+        return Why("pilot", "The autopilot goes on when usage allows", None, "autopilot")
+    if f.get("pilot"):
+        return Why("pilotoff", "The autopilot is paused", None, "autopilot paused")
+    if f.get("later"):
+        at = when(f["later"]).replace("today ", "")
+        return Why("later", f"Your message goes {at}", at, f"at {at}", f["later"])
+    if f.get("soon"):
+        return Why("soon", f"Goes on {f['soon']}", None, "goes on soon")
+    if f["task"]:
+        kind, text, at, reason = f["task"][:4]
+        if kind == "user":
+            return Why("waits", f"Waits for you: {bare(text)}", None, "waits for you")
+        if kind == "after":    # a pause that is over soon
+            return Why("soon", f"Goes on after {AFTER[text]}", None, "goes on soon")
+        if kind == "rest":
+            if at is not None and at <= time.time():
+                return Why("limit", "Goes on soon", None, "goes on soon")
+            if at is None and not reason:    # the pause ended while this was read
+                return Why("limit", "Goes on after the limit", None, "rests")
+            until = None if at is None else when(at).replace("today ", "")
+            if reason == "usage limit":
+                return Why("limit", f"Goes on from {until} (usage limit)", until, f"limit {until}", at)
+            words = f"Rests until {until} ({reason})" if until else f"Rests ({reason})"
+            return Why("limit", f"{words}, or tap Continue", until, f"rests {until}" if until else "rests", at)
+        kind, words, short = MOVE_WHY[kind]
+        return bot_update(words) if kind == "update" else Why(kind, words, None, short)
     return None
 
 
@@ -11738,8 +12223,9 @@ def commit_holds(names=None):
     return out
 
 
-def wait_facts(sid, tasks, commits, deep=True):
-    """What why_waits() needs of a chat. tasks: task_states(); commits: commit_holds(). Call with the lock held."""
+def wait_facts(sid, tasks, commits, deep=True, moves={}, installs=False):
+    """What why_waits() needs of a chat. tasks: task_states(); commits: commit_holds(); moves:
+    chat_moves(); installs: update_waiting(). Call with the lock held."""
     progress, place = progresses.get(sid), None
     if is_waiting(sid):
         if progress and progress.note.startswith("Waiting"):
@@ -11751,6 +12237,17 @@ def wait_facts(sid, tasks, commits, deep=True):
     blocked, until = commits.get(c.get("project"), (False, None))
     limit = limit_jobs(sid)
     checker = c.get("checker")
+    s, binding, now = state["sessions"].get(sid) or {}, task_binding(sid), time.time()
+    later = min((j["at"] for j in state["jobs"] if j["sid"] == sid and j["kind"] == "user"), default=None)
+    soon = None
+    if any(e.get("cur") == sid and not e.get("begun") for e in state["inbox"]):
+        soon = "after your message"
+    elif s.get("wants") or any(j["sid"] == sid and j["kind"] == "termbot" and j["at"] <= now for j in state["jobs"]):
+        soon = "by itself in a minute"
+    pilot = None
+    if s.get("pilot") and (binding or {}).get("phase") != "check":
+        pilot = "pilotoff" if state["pilot"]["paused"] else "pilot"
+    move = moves.get(sid)
     return {
         "asking": any(i["sid"] == sid for i in requests.values()),
         "place": place,
@@ -11765,13 +12262,22 @@ def wait_facts(sid, tasks, commits, deep=True):
         "by": c.get("by") not in (None, sid),
         "blocked": blocked,
         "until": until,
-        "plan": (task_binding(sid) or {}).get("phase") == "plan" and task_status(sid, tasks) == "planned",
+        "ask": asks_user(sid, task_status(sid, tasks)),
+        "plan": (binding or {}).get("phase") == "plan" and task_status(sid, tasks) == "planned"
+                and not binding.get("ok"),
         "uploads": bool(uploads.get(sid)),
-        "limit": None if not limit else "soon" if limit[0]["at"] <= time.time() else
+        "limit": None if not limit else "soon" if limit[0]["at"] <= now else
                  when(limit[0]["at"]).replace("today ", ""),
         "update": any(j["sid"] == sid and j["kind"] == "update" for j in state["jobs"]),
         "checker": why_waits(wait_facts(checker, tasks, commits, False))
                    if deep and phase == "verify" and checker in state["sessions"] else None,
+        "task": move if move and move[0] else None,
+        "limit_at": limit[0]["at"] if limit and limit[0]["at"] > now else None,
+        "silent": bool(progress and progress.alert),
+        "later": None if later is None else max(later, limit_until()),
+        "soon": soon,
+        "pilot": pilot,
+        "installs": installs,
     }
 
 
@@ -11784,14 +12290,34 @@ def chat_why(sid):
         project, bound = s["project"], task_binding(sid)
     tasks = task_states({project}) if bound else {}
     commits = commit_holds({project})
+    moves, installs = chat_moves([sid]), update_waiting()
     with lock:
-        return why_waits(wait_facts(sid, tasks, commits)) if sid in state["sessions"] else None
+        if sid not in state["sessions"]:
+            return None
+        return why_waits(wait_facts(sid, tasks, commits, moves=moves, installs=installs))
 
 
-def why_lines(items):
-    """One line for each chat of this page that stands still: its short name and the reason."""
-    return [f"{WAIT_ICONS[found.kind]} {shorten(bare(" ".join(title(sid).split())), 18)}: {found.words[0].lower()}{found.words[1:]}"
-            for sid, _, _, _, found in items if found]
+def why_lines(items, steps={}):
+    """One line for each chat of items of chat_list(): its short name and what it does or why it stands.
+    steps: {chat: the step of its task} for those that stand."""
+    out = []
+    for sid, s, state_, status, found in items:
+        kind, binding = chat_kind(sid, s, state_, status, found), task_binding(sid)
+        number = f"{'plan ' if binding['phase'] == 'plan' else ''}#{binding['id']} " if binding else ""
+        step = steps.get(sid)
+        if found:
+            words = found.words[0].lower() + found.words[1:]
+        elif kind in ("working", "planning"):
+            words, now_at = working_parts(sid, "plans" if kind == "planning" else "works")
+            words, step = words + (f", {now_at}" if now_at else ""), ""
+        elif kind == "idle":
+            words = f"inactive, last used {when(used_at(s)).replace('today ', '')}"
+        else:
+            words = "check runs" if kind == "check" else "done"
+        step = f" \u00b7 {step}" if step else ""
+        open_ = " (open now)" if sid == state["current"] else ""
+        out.append(f"{LOOKS[kind].icon} {number}{status_title(sid)}: {words}{step}{open_}")
+    return out
 
 
 def session_status(sid, last):
@@ -11801,15 +12327,17 @@ def session_status(sid, last):
         queued = sum(p not in RESUMES for p in queues.get(sid, []))
         held = sorted(job["at"] for job in state["jobs"] if job["sid"] == sid and job["kind"] == "limit")
         ahead = state["first"] == sid and bool(is_waiting(sid) or held)
-    if why and why.kind != "background":
-        icon = "\u26a0\ufe0f" if why.kind == "interrupted" else WAIT_ICONS[why.kind]
-        out = [f"{icon} {why.words}"]
+        wanted = (state["sessions"].get(sid) or {}).get("wants")
+    if why and why.kind not in ("background", "silent"):    # those two work: the lines below say more
+        out = [f"{LOOKS[why.kind].icon} {why.words}"]
         if why.kind == "limit" and held:
             queued += len(held) - 1    # the others wait behind the first
     elif working:
         progress = progresses.get(sid)
+        phase = (task_binding(sid) or {}).get("phase")
+        icon = LOOKS[look_of("working", None, phase, False, False)].icon
         if progress:
-            out = [f"⏳ Working for {elapsed(time.time() - progress.start)}"]
+            out = [f"{icon} Working for {elapsed(time.time() - progress.start)}"]
             with progress.lock:
                 out.append(progress.doing().replace("```", "'''"))
                 alive = progress.pulse_line()
@@ -11820,16 +12348,18 @@ def session_status(sid, last):
                     step_ = step_text(found, minutes, 2 * LINE - 2)
                     out.append(step_)
         else:
-            out = ["⏳ Working"]
+            out = [f"{icon} Working"]
     else:
-        out = [f"💤 Nothing running. Last used {when(last).replace('today ', '')}"]
+        out = [f"{LOOKS['idle'].icon} Nothing running. Last used {when(last).replace('today ', '')}"]
     if queued:
-        out.append(f"📨 {queued} waiting")
+        out.append(f"\U0001f4e8 {queued} waiting")
+    if wanted:
+        out.append(f"Next: #{wanted['id']} {shorten(wanted.get('title', ''), 28)}".rstrip())
     if ahead:
         out.append("\u23eb Runs first")
     binding = task_binding(sid)
     if binding and binding["phase"] == "plan":
-        out.append(f"📝 Planning #{binding['id']}. No file changes yet.")
+        out.append(f"\U0001f4dd Planning #{binding['id']}. No file changes yet.")
     found = binding and stage_of(state["sessions"][sid]["project"], binding["id"], sid)
     if found:
         # While working the step line says it: never two counters.
@@ -11848,7 +12378,8 @@ def message_tile(title_, text, size):
 def last_exchange(sid):
     """The last message of the user and the last text of Claude, in their order."""
     try:
-        items = history(sid, TAIL)
+        items = [(r, x) for r, x in history(sid, TAIL)
+                 if r != "user" or not x.startswith(GO_PREFIX.strip())]    # the bot wrote these
         found = transcript_found(sid)
         long_ = bool(found) and found[1].size > TAIL
     except (OSError, AttributeError) as e:
@@ -11856,7 +12387,8 @@ def last_exchange(sid):
         return "The last messages cannot be read."
     with lock:
         prompt = visible(state["running"].get(sid, "")).strip() if sid in running else ""
-    if prompt and not any(r == "user" and t == prompt for r, t in items[-6:]):
+    if prompt and not prompt.startswith(GO_PREFIX.strip()) \
+            and not any(r == "user" and t == prompt for r, t in items[-6:]):
         items.append(("user", prompt))    # Claude has not written it down yet
     if not items:
         return "The last messages are too far back. See History." if long_ else \
@@ -11907,62 +12439,127 @@ def paginate(items, page, callback, names=("‹ Back", "More ›"), size=None):
     return items[page * size:(page + 1) * size], [nav] if nav else [], count, page
 
 
-def chat_list(project=None, why=True):
+def chat_list(project=None, why=True, steps=None):
     """The listed chats as (sid, session, state, task status, why it waits): grouped by project, the most
-    recently used first; in each what works or needs the user leads. why=False: it is None, nothing extra is read."""
+    recently used first; in each what works, what needs the user, what goes on by itself, the rest.
+    why=False: it is None, nothing extra is read. steps: a dict that gets the step of each task chat."""
     with lock:
         items = project_sessions(project) if project else grouped_sessions()
         names = {x["project"] for sid, x in items if task_binding(sid)}
     tasks = task_states(names)
     commits = commit_holds({x["project"] for _, x in items}) if why else {}
+    moves = chat_moves([sid for sid, _ in items]) if why else {}
+    installs = bool(why) and update_waiting()
+    if steps is not None:
+        steps.update({sid: move[4] for sid, move in moves.items()})
     with lock:
         found = [(sid, x, session_state(sid, tasks), task_status(sid, tasks),
-                  why_waits(wait_facts(sid, tasks, commits)) if why else None)
+                  why_waits(wait_facts(sid, tasks, commits, moves=moves, installs=installs)) if why else None)
                  for sid, x in items if sid in state["sessions"]]
-    order = list(dict.fromkeys(x["project"] for _, x in items))
-    rank = {"working": 0, "queued": 0, "waiting": 1}
-    return sorted(found, key=lambda x: (order.index(x[1]["project"]), rank.get(x[2], 2)))
+        order = list(dict.fromkeys(x["project"] for _, x in items))
+        return sorted(found, key=lambda x: list_order(order.index(x[1]["project"]), LOOKS[chat_kind(*x)].group,
+                                                      x[4] and x[4].at, used_at(x[1])))
 
 
-def chat_button(sid, s, state_, status, why=None):
-    icon = {"working": "⏳", "queued": "\u23f8", "waiting": "❓"}.get(state_) or ("✅" if sid == state["current"] else "💬")
-    name = shorten(bare(s["project"]), 20)
-    binding = task_binding(sid)
-    if why:    # the reason takes the place of the task's status word
-        icon = WAIT_ICONS[why.kind]
-        task = f"{why.short} \u00b7 " + (f"#{binding['id']} \u00b7 " if binding else "")
-    else:
-        task = f"#{binding['id']} {ROADMAP_WORDS[status]} · " if binding and status in ROADMAP_WORDS else ""
+def chat_button(sid, s, state_, status, why=None, named=True):
+    """The button of a chat. named: with its project."""
+    kind, binding = chat_kind(sid, s, state_, status, why), task_binding(sid)
+    short = why.short if why else {"check": "check runs", "idle": "inactive", "finished": "done"}.get(kind, kind)
     progress = progresses.get(sid)
     if state_ == "working" and progress and progress.late:
-        task = f"no signal {max(1, int((time.monotonic() - progress.signal) // 60))} min \u00b7 {task}"
+        short = f"no signal {max(1, int((time.monotonic() - progress.signal) // 60))} min"
+    number = f"{'plan ' if binding['phase'] == 'plan' else ''}#{binding['id']} \u00b7 " if binding else ""
+    task = f"{short} \u00b7 {number}"
+    name = shorten(bare(s["project"]), 20) if named else ""
     text = shorten(" ".join(title(sid).split()), max(8, 55 - len(name) - len(task)))
-    return (f"{icon} {task}{text} · {name}", f"use:{sid}")
+    return (f"{LOOKS[kind].icon} {task}{text}" + (f" \u00b7 {name}" if named else ""), f"use:{sid}")
+
+
+def chats_limit():
+    """The line about the usage limit on the pages of chats, "" if it holds nothing back."""
+    until = limit_until()
+    if until:
+        return f"\u23f8 Usage limit until {when(until).replace('today ', '')}"
+    with lock:
+        count, _ = allowed_parallel(state["usage"], time.time())
+    return level_line() if count < MAX_PARALLEL else ""
 
 
 def state_line(items):
-    """How many chats of a list are in which state."""
-    count = collections.Counter(x[2] for x in items)
-    count["unfinished"] += count["finished"]    # until it is swept
+    """The limit and how many chats of a list are in which group."""
+    found = [(LOOKS[chat_kind(*x)].group, x[4] and x[4].at) for x in items]
+    return "".join(f"\n{line}" for line in [chats_limit(), *summary_lines(found)] if line)
+
+
+def page_words(count):
+    """" (1/2)" of paginate() in words: on the pages of chats, "2/8" already means working and listed."""
+    return count.replace(" (", " \u00b7 page ").replace("/", " of ").rstrip(")")
+
+
+def chats_view(page=0, project=None):
+    """(text, rows, key) of a page of chats; project None: all of them. The key leaves out what changes
+    by the minute."""
+    steps = {}
+    items = chat_list(project, steps=steps)
+    scope = key(project) if project else None
+    shown, nav, count, page = paginate(items, page, f"pp:{scope}" if project else "sess", AGES)
     with lock:
-        level, reason = allowed_parallel(state["usage"], time.time())
-    why_ = f" ({reason})" if reason and level < MAX_PARALLEL else ""
-    parts = [f"{words}: {count[found]}" + (why_ if found == "queued" else "") for found, words in
-             (("working", "⏳ working"), ("queued", "\u23f8 waiting their turn"), ("waiting", "❓ needs you"),
-              ("unfinished", "💬 not finished"))
-             if count[found]]
-    return "".join(f"\n{part}" for part in parts)
+        gone_ = 0 if project else len(closed_chats())
+    named = not project and len({x[1]["project"] for x in items}) > 1
+    rows = [[chat_button(*item, named=named)] for item in shown] + nav
+    lines_, summary_, reset_line = why_lines(shown, steps), state_line(items), ""
+    if project:
+        rows += [[("\u2795 New here", f"np:{scope}")], back(f"p:{scope}")]
+        hint = "Tap a chat to continue it." if items else "No chats yet."
+        text = tucked(f"{project_head(project, len(items), page_words(count))}\n{hint}{summary_}", "\n".join(lines_))
+    else:
+        more = [[(f"\U0001f4e6 Closed ({gone_})", "closed:0")]] if gone_ and not page else []
+        rows += [[("\u2795 New", "new")]] + more + [back()]
+        head = "\U0001f4ac **Chats**" + (f" \u00b7 {len(items)}" if items else "") + page_words(count) \
+            + ("" if items else "\nNo chats yet.")
+        until = limit_until()
+        if until:
+            reset = until - LIMIT_DELAY
+            reset_line = f"The limit reset{'s' if reset > time.time() else ''} {when(reset).replace('today ', '')}, " \
+                f"the bot waits {LIMIT_DELAY // 60:g} minutes more."
+        leave = "Finished chats leave by themselves"
+        leave += ": solved after 30 minutes, others after 2 hours." if state["cleanup"] else "."
+        text = tucked(head + summary_, "\n".join(filter(None, lines_ + [reset_line, leave])))
+    drawn_ = tuple((sid, chat_kind(sid, s, state_, status, why), why and why.words, title(sid), steps.get(sid),
+                    working_parts(sid)[1], sid == state["current"],
+                    bool(getattr(progresses.get(sid), "late", False)))
+                   for sid, s, state_, status, why in shown)
+    return text, rows, ("chats", page, scope, drawn_, summary_, reset_line, len(items), gone_, named,
+                        state["cleanup"])
 
 
 def show_sessions(page=0):
     """All chats in groups of their project, the most recently used project first."""
-    items = chat_list()
-    shown, nav, count, page = paginate(items, page, "sess", AGES)
-    rows = [[chat_button(*item)] for item in shown] + nav + [[("➕ New", "new")], back()]
-    text = "💬 **Chats**" + (f" · {len(items)}" if items else "") + f"{count}\n" + ("Tap a chat to continue it." if items else "No chats yet.")
-    leave = "Chats of finished tasks leave by themselves"
-    leave += ", others after 2 hours without use." if state["cleanup"] else "."
-    show(tucked(text + state_line(items), "\n".join(why_lines(shown) + [leave])), rows, page=("sess", f"sess:{page}"))
+    text, rows, key_ = chats_view(page)
+    show(text, rows, page=("sess", f"sess:{key_[1]}"))
+    note_drawn(getattr(view, "shown", None), key_)
+
+
+def closed_chats():
+    """The chats that left the list, the last one first. Call with the lock held."""
+    return sorted(((sid, s) for sid, s in state["sessions"].items() if s.get("closed") and not s.get("pilot")
+                   and (task_binding(sid) or {}).get("phase") != "check"), key=lambda x: -x[1]["closed"])
+
+
+def show_closed(page=0):
+    """What left the list and is not deleted yet; a tap brings a chat back."""
+    with lock:
+        items = closed_chats()
+        names = {s["project"] for sid, s in items if task_binding(sid)}
+    tasks = task_states(names)
+    shown_, nav, count, page = paginate(items, page, "closed", AGES)
+    named = len({s["project"] for _, s in items}) > 1
+    with lock:
+        rows = [[chat_button(sid, s, "finished", task_status(sid, tasks), named=named)]
+                for sid, s in shown_ if sid in state["sessions"]]
+    text = f"\U0001f4e6 **Closed chats** \u00b7 {len(items)}{page_words(count)}\nTap one to bring it back.\n" \
+        "Each is deleted 12 hours after it left." if items else "\U0001f4e6 No closed chats."
+    show(text, rows + nav + [back("sessions")], page=("closed", f"closed:{page}"))
 
 
 def show_project(project, note=""):
@@ -11972,7 +12569,7 @@ def show_project(project, note=""):
     waiting = waiting_row(project)
     knowledge = kb_on(project)    # its button takes the place of one chat
     shown = items[:(2 if waiting else 3) - knowledge]
-    rows = [[chat_button(*item)] for item in shown]
+    rows = [[chat_button(*item, named=False)] for item in shown]
     if items:
         rows.append([(f"💬 All chats ({len(items)})", f"pp:{scope}:0")])
     rows.append([("➕ New here", f"np:{scope}"), ("🗺 Tasks", f"rm:{scope}")])
@@ -11989,13 +12586,9 @@ def show_project(project, note=""):
 
 
 def show_project_chats(project, page=0):
-    scope = key(project)
-    items = chat_list(project)
-    shown, nav, count, page = paginate(items, page, f"pp:{scope}", AGES)
-    rows = [[chat_button(*item)] for item in shown] + nav + [[("➕ New here", f"np:{scope}")]]
-    hint = "Tap a chat to continue it." if items else "No chats yet."
-    show(tucked(f"{project_head(project, len(items), count)}\n{hint}{state_line(items)}", "\n".join(why_lines(shown))),
-         rows + [back(f"p:{scope}")], page=(f"pp:{scope}", f"pp:{scope}:{page}"))
+    text, rows, key_ = chats_view(page, project)
+    show(text, rows, page=(f"pp:{key_[2]}", f"pp:{key_[2]}:{key_[1]}"))
+    note_drawn(getattr(view, "shown", None), key_)
 
 
 def project_head(project, count, page=""):
@@ -12080,8 +12673,73 @@ def show_new(page=0):
 
 
 def new_in_project(project):
-    sid = new_session(project)
-    show_session(sid, note=f"➕ New chat in **{bare(project)}**. What should Claude do?", started=True)
+    show_new_chat(new_session(project))
+
+
+def free_tasks(project, data, sid=None):
+    """(task, icon) of the open tasks nobody has, in the order in which they can start. Reads the approvals: never
+    under lock."""
+    approved, current = approvals_load(APPROVALS_FILE).get(data["uid"], {}), roadmap_current(data)
+    asked = {t["id"] for t in leftovers(project, data)}
+    found = [t for t in data["tasks"] if t["status"] in ROADMAP_OPEN and t["id"] not in asked]
+    with lock:
+        found = [t for t in found if task_holder(project, data["uid"], t["id"]) in (None, sid)]
+
+    def rank(t):
+        if t["status"] == "in_progress":
+            return 0 if t.get("origin") == "direct" or approved.get(str(t["id"])) == roadmap_digest(t) else None
+        if t["status"] == "planned" and roadmap_complete(t):
+            return 1 if approved.get(str(t["id"])) == roadmap_digest(t) else 2
+        return 3
+    ranked = [(rank(t), t["version"] != current, t["id"], t) for t in found]
+    ranked = sorted((x for x in ranked if x[0] is not None), key=lambda x: x[:3])
+    return [(t, ("\u25b6\ufe0f", "\u25b6\ufe0f", "\U0001f4cb", "\U0001f4a1")[n]) for n, _, _, t in ranked]
+
+
+def show_new_chat(sid):
+    """A chat nothing was written into: type, or tap one of the free tasks."""
+    with lock:
+        s = state["sessions"].get(sid)
+        project = s and s["project"]
+    if not s:
+        return notice("This chat is gone.")
+    found, count = [], 0
+    try:
+        data = None if shows_tracker(PROJECTS / project) else roadmap_load(PROJECTS / project)
+        if data:
+            found, count = free_tasks(project, data, sid)[:5], sum(t["status"] in ROADMAP_OPEN for t in data["tasks"])
+    except (RoadmapError, OSError) as e:    # the chat works without its tasks
+        log("no tasks for the new chat:", repr(e))
+    text = f"\u2795 New chat in **{bare(project)}**. What should Claude do?"
+    if not found:
+        return show_session(sid, note=text, started=True)
+    rows = [[(f"{icon} #{t['id']} {shorten(hide_secrets(plain_line(t['title'])), 44)}", f"tw:{sid}:{t['id']}")]
+            for t, icon in found]
+    rows += [[(f"\U0001f5fa All tasks ({count})", f"rm:{key(project)}")], back()]
+    show(f"{text}\nWrite it, or tap a task for this chat.\n{footer(sid)}", rows, page=(f"use:{sid}", f"tn:{sid}"), about=sid)
+
+
+def task_chosen(project, task_id, sid=None):
+    """A button of "Which task?": goes on with what the user wrote, so a plan is reserved and gets its card."""
+    if not project:
+        return notice("This project is gone.")
+    try:
+        take_now(project, task_id, sid)
+    except (RoadmapError, OSError) as e:
+        notice(f"\u26a0\ufe0f {plain_line(user_words(e))}")
+
+
+def task_tapped(sid, task_id):
+    """A task button of the new chat: a plan without approval is shown first."""
+    with lock:
+        s = state["sessions"].get(sid)
+        project = s and s["project"]
+    if not s:
+        return notice("This chat is gone.")
+    try:
+        take_now(project, task_id, sid, tapped=True)
+    except (RoadmapError, OSError) as e:
+        notice(f"\u26a0\ufe0f {plain_line(user_words(e))}")
 
 
 def recent_waiting():
@@ -12271,15 +12929,18 @@ def delete(sid):
     notice(text)
 
 
-def expired(sid, written=None):
+def expired(sid, written=None, status=None):
     """Unused for too long and nothing is waiting for it. Call with the lock held. written: what
-    transcript_time() said, None without a transcript (or not looked yet: then only "no" is final)."""
+    transcript_time() said, None without a transcript (or not looked yet: then only "no" is final).
+    status: what task_status() said; a chat of a task in progress, or of one nobody can read, stays."""
     s, limit = state["sessions"].get(sid), time.time() - CLEANUP_AGE
-    if not s or check_holds(sid) or (state["pilot"]["run"] or {}).get("sid") == sid:
+    if not s or status in ("in_progress", "unknown") or check_holds(sid) or (state["pilot"]["run"] or {}).get("sid") == sid:
         return False
     if s.get("closed"):    # of a finished task it goes also with auto-delete off
         if s["closed"] >= limit or not task_binding(sid) and effective(s["project"], "cleanup") == "off":
             return False
+    elif not (s.get("pilot") or (task_binding(sid) or {}).get("phase") == "check"):
+        return False    # only what has left the list is deleted, 12 hours later
     elif max(s["updated"], s.get("seen", 0), state["cleanup_since"]) >= limit \
             or effective(s["project"], "cleanup") == "off":
         return False
@@ -12296,18 +12957,20 @@ def cleanup_sessions():
     if time.monotonic() - last_cleanup < CLEANUP_EVERY:
         return
     last_cleanup = time.monotonic()
-    with lock:
-        found = list(state["sessions"])
+    with lock:    # first without the disk, which is read and searched only for these
+        found = [sid for sid in state["sessions"] if expired(sid)]
+        names = {state["sessions"][sid]["project"] for sid in found if task_binding(sid)}
+    tasks = task_states(names, sure=True)
     count = 0
     for sid in found:
         try:
             entry = None
-            with lock:    # first without the disk, which is searched only for these
-                if not expired(sid):
+            with lock:
+                if not expired(sid, status=task_status(sid, tasks)):
                     continue
             written = transcript_time(sid)    # a failure leaves the chat
             with lock:    # a message cannot arrive between this check and the removal
-                if not expired(sid, written):
+                if not expired(sid, written, task_status(sid, tasks)):
                     continue
                 if state["current"] == sid:
                     state["current"] = None
@@ -13482,8 +14145,8 @@ OUTSIDE_RESULT = f"{OUTSIDE_FACT}, marked by the user"    # stored
 OUTSIDE_SHOWN = "Done outside the bot"    # what the user reads for it
 ROADMAP_WRITES = ("rma", "rmn", "rmv", "rmm", "rmh", "rmx", "rmd", "rmo", "rmc", "rmcy", "rmcm",
                   "rmp", "rmy", "rmu", "rme", "rms", "rmq", "rmk", "rmky", "rmf", "rmfy", "rmj",
-                  "rmz", "rmzt", "rmza", "rmzc", "rmzy")
-ROADMAP_ACTIONS = ("rm", "rmb", "rmg", "rml", "rmt", "rmr", "rmw", *ROADMAP_WRITES)
+                  "rmz", "rmzt", "rmza", "rmzc", "rmzy", "rmin")
+ROADMAP_ACTIONS = ("rm", "rmb", "rmg", "rml", "rmt", "rmr", "rmw", "rmi", *ROADMAP_WRITES)
 PLAN_TITLES = {"acceptance": "Done when", "steps": "Steps", "out_of_scope": "Not part of it",
                "assumptions": "Assumptions", "open_questions": "Open questions"}
 DISCUSS = "follow this project's CLAUDE.md, use its issues.py, clarify first; no bump, tag or release"
@@ -13873,6 +14536,46 @@ def roadmap_still_open(project, task_id):
     roadmap_leftovers(project, note=f"#{task['id']} stays open.")
 
 
+def roadmap_gone_page(project, task_id):
+    """A task in progress whose chat is gone: what to do with it."""
+    scope = key(project)
+    data = roadmap_load(PROJECTS / project)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task or not task_gone(project, data, task):
+        return roadmap_page(project, task_id)
+    ident = f"{scope}:{task['id']}"
+    text = f"\u2753 **No chat** \u00b7 {bare(project)}\n" + "\n".join(quote_lines(
+        [f"#{task['id']} {shorten(bare(plain_line(task['title'])), 70)}", "In progress, but its chat is gone."]))
+    show(text, [[("\u2611\ufe0f Already done", f"rmf:{ident}")],
+                [("\u25b6\ufe0f Continue in a new chat", f"rmin:{ident}")],
+                [("Still open", f"rmj:{ident}:open")], back()], name="page", page=f"rmi:{ident}")
+
+
+def roadmap_gone_open(project, task_id):
+    """"Still open": no row in "Needs you" until the task changes."""
+    data = roadmap_load(PROJECTS / project)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task or not task_gone(project, data, task):
+        return roadmap_page(project, task_id)
+    with lock:
+        state.setdefault("roadmap_offered", {})[f"{data['uid']}:{task['id']}:open"] = last_change(task)
+        save()
+    show_needs(note=f"#{task['id']} stays open.")
+
+
+def roadmap_new_chat(project, task_id):
+    """A task in progress whose chat is gone goes on, in the open empty chat or in a new one."""
+    data = roadmap_load(PROJECTS / project)
+    task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
+    if not task or task["status"] != "in_progress":
+        return roadmap_page(project, task_id)
+    if unapproved(data, task):
+        return roadmap_page(project, task_id, "\u26a0\ufe0f The plan is not approved.")
+    with lock:
+        state.get("roadmap_offered", {}).pop(f"{data['uid']}:{task['id']}:open", None)
+    take_now(project, task_id)
+
+
 def history_time(at):
     try:
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(at))
@@ -13910,7 +14613,13 @@ def release_tasks(project, uid, task_ids):
         for task_id in task_ids:
             for sid in bound_sessions(project, task_id, True):
                 del state["sessions"][sid]["task"]
-            state.get("roadmap_offered", {}).pop(f"{uid}:{task_id}", None)
+            for suffix in ("", ":open"):
+                state.get("roadmap_offered", {}).pop(f"{uid}:{task_id}{suffix}", None)
+            for s in state["sessions"].values():
+                if s["project"] == project:
+                    (s.get("about") or {}).pop(str(task_id), None)
+                    if (s.get("wants") or {}).get("id") == task_id:
+                        s.pop("wants")
         save()
 
 
@@ -14062,7 +14771,7 @@ def roadmap_outside_page(project, task_id):
     task = next((t for t in data["tasks"] if str(t["id"]) == task_id), None) if data else None
     if not task:
         return roadmap_show(project, note="This task is gone.")
-    if task["status"] not in ROADMAP_UNSTARTED:
+    if task["status"] not in ROADMAP_UNSTARTED and not task_gone(project, data, task):
         return roadmap_page(project, task_id, f"This task is {ROADMAP_WORDS[task['status']]}, "
                                               "so there is nothing to confirm.")
     text = roadmap_tile(project, fact("Task", f"#{task['id']} {plain_line(task['title'])}"),
@@ -14088,7 +14797,8 @@ def roadmap_outside_now(project, task_id, digest):
     if stuck:
         return roadmap_page(project, task_id, "\u26a0\ufe0f Stop it first: a chat of this task still works.")
     try:
-        task = roadmap_outside(path, task_id, digest)
+        states = ROADMAP_UNSTARTED + (("in_progress",) if task_gone(project, data, task) else ())
+        task = roadmap_outside(path, task_id, digest, states)
     except RoadmapError as e:
         return roadmap_page(project, task_id, f"\u26a0\ufe0f {user_words(e)}.")
     with lock:
@@ -14332,6 +15042,7 @@ ROADMAP_RULES = """The roadmap of this project: .claude/ROADMAP.json. Use only: 
 set ID field=value | start ID | done ID --result TEXT | move ID VERSION | note ID [--step N] | suggest (JSON on stdin).
 - Questions: just answer. Small clear change: first add {{"title","acceptance":[..],"now":true}}, then do it.
 - Larger work: add {{"title","text"}}, plan it, stop. The user approves in the bot.
+- The user wants task N in work and says more: start N first, then do it. Refused: say why and stop.
 - Finished and tested: done. The bot checks it and Git, then closes the session. Report it also when
 commit or push still needs the user.
 - On a task, after each step and before done: note ID (text on stdin, max 500 characters): done, decided,
@@ -14341,7 +15052,7 @@ next. No passwords, tokens or personal data.
 LABEL_RULE = """
 - add and plan also take "terms": 3-8 English search words, and "areas" like backend/queue."""
 SELF_RULE = """
-- The bot itself failed or hindered you in this run: suggest with "project":"rpi-tg-claude-bot"; name command and
+- The bot itself failed or hindered you in this run: suggest with "project":"{project}"; name command and
 message, nothing from this project. No general wishes."""
 CHECKING = """Check task #{id} against its acceptance points. Change nothing, run the tests. Report with:
 {command} verdict {id}, JSON on stdin {{"points":[{{"n":1,"ok":true,"why":""}}]}}, one entry for each acceptance
@@ -14452,16 +15163,30 @@ def memory_block(project):
     return f"\n\n<memory-rules>\n{text}\n</memory-rules>"
 
 
+# Only for a chat without a task: it lets a solved chat leave the list early.
+DONE_RULE = ("\n- Everything the user asked for here is answered or finished, no question and no commit open: "
+             "last line [[done]].\nIn doubt leave it out. Never mention it.")
+
+
 def roadmap_blocks(project, binding):
     """The <roadmap-rules> and <roadmap-task> blocks for a message, without the notes of the task;
-    empty for a foreign tracker."""
+    for a foreign tracker only the line about [[done]]."""
     path = PROJECTS / project
     if shows_tracker(path):
-        return ""
+        return "" if binding else f"\n\n<roadmap-rules>{DONE_RULE}\n</roadmap-rules>"
     command = roadmap_command()
-    own = "" if binding and binding["phase"] == "check" else SELF_RULE
+    own = ""
+    if develop_on() and not (binding and binding["phase"] == "check"):
+        try:
+            name = own_project()
+        except OSError as e:
+            log("cannot look for the sources:", repr(e))
+            name = None
+        if name:
+            own = SELF_RULE.replace("{project}", name)
     labels = LABEL_RULE if kb_on(project) else ""
-    out = f"\n\n<roadmap-rules>\n{ROADMAP_RULES.format(command=command)}{labels}{own}\n</roadmap-rules>"
+    done = "" if binding else DONE_RULE
+    out = f"\n\n<roadmap-rules>\n{ROADMAP_RULES.format(command=command)}{labels}{own}{done}\n</roadmap-rules>"
     if not binding:
         return out
     try:
@@ -14479,6 +15204,12 @@ def roadmap_blocks(project, binding):
                 f"{command} done {task['id']} --result \"what was done\""]
         if task["plan"]["steps"]:
             text.append(f"After each finished plan step: {command} note {task['id']} --step N (text on stdin).")
+        goes = effective(project, "goeson") == "on"
+        text.append(("The bot lets you go on by itself while the task is unfinished. " if goes else "")
+                    + "Only if you cannot go on without the user: last line [[wait: what they have to do]], few words in their language, "
+                    "no secrets; repeat it while it is needed. Ask questions with [[reply: A|B]]."
+                    + (" If only an update of the bot is missing: [[wait: update]]."
+                       if project == SUGGEST_ALSO else ""))
     else:
         text = [f"Task #{binding['id']} is not in progress. Editing is not locked; earlier planning "
                 "instructions no longer apply."]
@@ -14488,21 +15219,132 @@ def roadmap_blocks(project, binding):
     return out + "\n\n<roadmap-task>\n" + "\n".join(text) + "\n</roadmap-task>"
 
 
-def bind_session(project, task_id, phase):
-    """The session of a task (a new one if there is none), bound, current and marked as in use."""
-    found = bound_sessions(project, task_id)
-    for one in found:
-        pilot_leave(one)
-    # What the task changed stays its own: an earlier base of it is kept.
-    base = next((b["base"] for b in map(task_binding, found) if b.get("base")), None)
-    if not base and phase == "work":
-        base = git_base(project)    # runs git: before taking the lock
-    sid = found[0] if found else new_session(project)
-    with lock:
-        state["sessions"][sid]["task"] = {"id": task_id, "phase": phase, **({"base": base} if base else {})}
-        state["current"], state["project"], state["opened"] = sid, project, time.time()
-        touch(sid)    # saves
-    return sid
+class TaskTaken(RoadmapError):
+    """Another chat has this task. sid: that chat."""
+
+    def __init__(self, task_id, sid):
+        super().__init__(f"task {task_id} is already in another session")
+        self.id, self.sid = task_id, sid
+
+
+taking = threading.Lock()    # one chat takes a task at a time; taken before lock, never while holding it
+
+
+def untouched(sid):
+    """Was nothing ever written into this chat? Call with the lock held."""
+    s = state["sessions"].get(sid)
+    return bool(s) and s["title"] in UNNAMED and s["updated"] - s["created"] < 1 and not s.get("task") \
+        and not s.get("wants") and sid not in context["sessions"] and not session_busy(sid) and not uploads.get(sid)
+
+
+def task_holder(project, uid, task_id, planning=True):
+    """The chat that has a task: of the autopilot, of its check, bound to it or waiting to start it; else None.
+    A chat that has left the list has nothing. planning: also one that only planned it. Call with the lock held."""
+    run_ = state["pilot"]["run"]
+    if run_ and run_["project"] == project and run_["uid"] == uid and run_["id"] == task_id:
+        return run_["sid"]
+    for c in state["checks"].values():
+        if c["phase"] != "done" and c["uid"] == uid and c["id"] == task_id and c["sid"] in state["sessions"]:
+            return c["sid"]
+    for sid in bound_sessions(project, task_id):
+        if not state["sessions"][sid].get("closed") and (planning or task_binding(sid)["phase"] != "plan"):
+            return sid
+    return next((sid for sid, s in state["sessions"].items()
+                 if s["project"] == project and (s.get("wants") or {}).get("id") == task_id), None)
+
+
+def chat_for(project, task_id, statuses, phase):
+    """The chat that takes a task when none is named, None for a new one: its own (also a closed one), else the
+    one that planned it, else the open empty one. statuses: {task id: status}. Call with the lock held."""
+    def fits(sid):
+        s, binding = state["sessions"][sid], task_binding(sid) or {}
+        c = check_of(sid)[1]
+        return not (s["project"] != project or s.get("pilot") or s.get("wants") or binding.get("phase") == "check"
+                    or statuses.get(binding.get("id")) in ROADMAP_OPEN or c and not c.get("loose")
+                    or phase == "plan" and session_busy(sid))    # a run without the gate cannot be locked
+    own = sorted(bound_sessions(project, task_id), key=lambda sid: bool(state["sessions"][sid].get("closed")))
+    if own:
+        return own[0]
+    planned = [sid for sid, s in sorted(state["sessions"].items(), key=lambda x: -x[1]["updated"])
+               if ((s.get("about") or {}).get(str(task_id)) or {}).get("plan") and fits(sid)]
+    if planned:
+        return planned[0]
+    sid = state["current"]
+    return sid if untouched(sid) and fits(sid) else None
+
+
+def take_task(project, data, task, change, sid=None, phase="work", activate=True, base=None):
+    """Give a task to a chat, reserved in one save, then change() the task list; (chat, what change returned).
+    sid: the chat that wants it, None for the one that fits. Of two chats only one gets through: the other raises
+    TaskTaken. If change fails, the chat is as before. base: a known one is used. Never under lock."""
+    ident, uid = task["id"], data["uid"]
+    statuses = {t["id"]: t["status"] for t in data["tasks"]}
+    with taking:
+        with lock:
+            found = bound_sessions(project, ident)
+            # What the task changed stays its own: an earlier base of it is kept.
+            base = base or next((b["base"] for b in map(task_binding, found) if b.get("base")), None)
+        if not base and phase == "work":
+            base = git_base(project)    # runs git: before taking the lock
+        for one in found if sid is None else [sid]:
+            pilot_leave(one)
+        with lock:
+            holder = task_holder(project, uid, ident)
+            if sid is None:
+                sid = holder or chat_for(project, ident, statuses, phase)
+            elif holder not in (None, sid):
+                raise TaskTaken(ident, holder)
+            elif sid not in state["sessions"]:
+                raise RoadmapError("the session no longer exists")
+            before = (state["current"], state["project"], state["opened"])
+            created = sid is None
+            if created:
+                sid = new_session(project, activate)
+            s = state["sessions"][sid]
+            old, bound = s.get("task"), task_binding(sid) or {}
+            own = bound.get("id") == ident
+            if bound and not own and (bound["phase"] == "check" or statuses.get(bound["id"]) in ROADMAP_OPEN):
+                raise RoadmapError(f"this session is bound to #{bound['id']}, start it in another one")
+            if phase == "plan" and sid in running and not (own and bound["phase"] == "plan"):
+                raise RoadmapError("Claude still works in this session, wait or stop it first")
+            if (s.get("wants") or {}).get("id") == ident:    # another one stays reserved
+                s.pop("wants")
+            # Locked until the task list agrees: nothing may be edited for a plan that is not approved.
+            s["task"] = {"id": ident, "phase": bound["phase"] if own else "plan", **({"base": base} if base else {})}
+            save()
+        try:
+            result = change()
+        except Exception:    # whatever it was, the chat must not stay locked
+            with lock:
+                s = state["sessions"].get(sid)
+                if s and (s.get("task") or {}).get("id") == ident:
+                    s.pop("task")
+                    if old:
+                        s["task"] = old
+                    if created and untouched(sid):
+                        forget(sid)
+                        if state["current"] == sid:
+                            state["current"], state["project"], state["opened"] = before
+                    save()
+            raise
+        with lock:
+            s = state["sessions"].get(sid)
+            if not s:
+                raise RoadmapError("the session no longer exists")
+            if phase == "work":
+                for other in planning_sessions(project, ident):
+                    state["sessions"][other]["task"]["phase"] = "work"
+            for other in bound_sessions(project, ident):    # closed ones: opened again they must not have it too
+                if other != sid:
+                    state["sessions"][other].pop("task")
+            s["task"] = {"id": ident, "phase": phase, **({"base": base} if base else {})}
+            s.pop("closed", None)
+            if activate:
+                state["current"], state["project"], state["opened"] = sid, project, time.time()
+                touch(sid)
+            save()
+    pilot_unskip(uid, ident)
+    return sid, result
 
 
 def still_working(project, task_id):
@@ -14533,7 +15375,142 @@ def started_lines(project, task, planning=False):
     return out + ["Next: the bot checks, you tap commit" if commits else "Next: the bot checks it"]
 
 
-def roadmap_survey(project, task_id, change=""):
+def work_started(project, task, sid, typed=None):
+    """Tell that the work on a task begins in this chat, and begin it."""
+    first = "\n".join(started_lines(project, task))
+    finish_card(first, ready=True)
+    if getattr(view, "edit", None):    # tapped on a page, not on the card
+        chat_page(sid, first, started=True)
+    elif not getattr(view, "source", None):    # typed, spoken or reserved before
+        notice(first, about=sid)
+    submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"), origin="bot", typed=typed)
+
+
+def work_continued(project, task, sid, own, typed=None):
+    """A task in progress goes on in this chat. own: it was here all the time."""
+    said = f"\u25b6\ufe0f #{task['id']} goes on in this chat\n{task_words(task)}"
+    if getattr(view, "edit", None):
+        chat_page(sid, said, started=True)
+    else:
+        notice(said, about=sid)
+    more = "" if own else ("\nIts earlier chat is gone. Read the notes, look at what is already there, "
+                           "then go on or report it done.")
+    submit(sid, styled(sid, f"Continue task #{task['id']}: {task['title']}{more}"), origin="bot", typed=typed)
+
+
+def task_words(task):
+    """The title of a task as one line: a bare number says nothing to the user."""
+    return shorten(bare(hide_secrets(plain_line(task["title"]))), 60)
+
+
+def taken_note(error):
+    """Another chat has the task: which one, and the way there."""
+    with lock:
+        run_ = state["pilot"]["run"] or {}
+        known = error.sid in state["sessions"]
+        words = f"The autopilot works on #{error.id}." if run_.get("sid") == error.sid else \
+            f"#{error.id} is already in another chat:\n{bare(shorten(title(error.sid), 60))}"
+    notice(words, [[("\u21aa\ufe0f Open", f"use:{error.sid}")]] if known else None)
+
+
+wanting = set()    # chats whose reserved task is being started
+
+
+def take_now(project, task_id, sid=None, typed=None, tapped=False, activate=True):
+    """Take a task into work in this chat, or in the one that fits. A plan is never approved by this: it gets its
+    card. Returns the chat that has the task now, or None. Errors are the caller's. Never under lock."""
+    path = PROJECTS / project
+    data = roadmap_load(path)
+    task = roadmap_find(data, str(task_id))
+    ident, status, statuses = task["id"], task["status"], {t["id"]: t["status"] for t in data["tasks"]}
+    page = [[(f"\U0001f5fa Open #{ident}", f"rmt:{key(project)}:{ident}")]]
+    if status not in ROADMAP_OPEN:
+        return notice(f"#{ident} is {ROADMAP_WORDS[status]}.\n{task_words(task)}", page) and None
+    if status == "in_progress" and unapproved(data, task):
+        return notice(f"\u26a0\ufe0f #{ident} runs without an approved plan.\n{task_words(task)}", page) and None
+    ready = status == "planned" and roadmap_complete(task)
+    approved = ready and roadmap_approved(data, task, APPROVALS_FILE)
+    with lock:
+        holder, bound = task_holder(project, data["uid"], ident), task_binding(sid) or {}
+        own = bool(sid) and bound.get("id") == ident
+        other = bound.get("id") if bound and not own and statuses.get(bound["id"]) in ROADMAP_OPEN else None
+        taken = sid and holder not in (None, sid)
+        busy = bool(sid) and not taken and not other and session_busy(sid)
+        reserve = busy and not own
+        before = ((state["sessions"].get(sid) or {}).get("wants") or {}).get("id")
+        if reserve and sid in state["sessions"]:
+            state["sessions"][sid]["wants"] = {"id": ident, "at": time.time(), "title": task_words(task)}
+            save()
+    if taken:
+        return taken_note(TaskTaken(ident, holder))
+    if other:
+        now_ = task_words(next(t for t in data["tasks"] if t["id"] == other))
+        return notice(f"This chat already works on #{other}.\n{now_}\n"
+                      f"Start #{ident} from its page, in another chat.", page) and None
+    if reserve:
+        instead = f" instead of #{before}" if before not in (None, ident) else ""
+        notice(f"\U0001f51c #{ident} is reserved for this chat{instead}.\n{task_words(task)}\nIt starts when the work here ends.", about=sid)
+        return sid
+    if busy:
+        notice(f"#{ident} is already at work in this chat.\n{task_words(task)}", about=sid)
+        return sid
+    if status == "in_progress" and not sid and holder:
+        show_session(holder)
+        return holder
+    if approved:
+        sid, task = take_task(project, data, task, lambda: roadmap_start(path, str(ident), APPROVALS_FILE), sid,
+                              activate=activate)
+        work_started(project, task, sid, typed)
+    elif status == "in_progress":
+        sid, _ = take_task(project, data, task, lambda: None, sid, activate=activate)
+        work_continued(project, task, sid, own, typed)
+    elif ready and tapped:    # looking at a plan reserves nothing
+        roadmap_page(project, str(ident))
+        return None
+    elif ready:
+        sid, _ = take_task(project, data, task, lambda: None, sid, "plan", activate)
+        if typed:
+            withdraw(sid, choice_line("You wrote", typed))
+        send_plan(project, data, task, sid, "")
+    else:
+        roadmap_survey(project, str(ident), sid=sid, typed=typed, activate=activate)
+        with lock:
+            sid = task_holder(project, data["uid"], ident)
+    return sid
+
+
+def take_wanted(sid):
+    """The work of a chat has ended: start the task that was reserved for it. Never under lock."""
+    with lock:
+        s = state["sessions"].get(sid)
+        want = (s or {}).get("wants")
+        if not want or sid in wanting or session_busy(sid) or sid in lanes \
+                or sid in state["replies"] or sid in state["interrupted"]:    # the work here has not ended yet
+            return
+        wanting.add(sid)
+        project = s["project"]
+    try:
+        take_now(project, want["id"], sid, activate=False)
+    except (RoadmapError, OSError) as e:
+        notice(f"\u26a0\ufe0f #{want['id']} was not started: {plain_line(user_words(e))}", about=sid)
+    finally:
+        with lock:
+            wanting.discard(sid)
+            s = state["sessions"].get(sid)
+            if s and s.get("wants") is want:    # not taken: it is free again
+                s.pop("wants")
+                save()
+
+
+def take_all_wanted():
+    """What nothing else started, e.g. after a restart."""
+    with lock:
+        found = [sid for sid, s in state["sessions"].items() if s.get("wants")]
+    for sid in found:
+        take_wanted(sid)
+
+
+def roadmap_survey(project, task_id, change="", sid=None, typed=None, activate=True):
     """Plan a task with Claude, or change its plan as the user says."""
     path = PROJECTS / project
     data = roadmap_load(path)
@@ -14542,19 +15519,24 @@ def roadmap_survey(project, task_id, change=""):
         return roadmap_page(project, str(task["id"]), "⚠️ This task cannot be planned now.")
     if still_working(project, task["id"]):
         return roadmap_page(project, str(task["id"]), "⚠️ Claude still works on it. Wait or stop it first.")
-    if change:
-        approvals_set(APPROVALS_FILE, data["uid"], task["id"], None)
-        with lock:
-            state.setdefault("roadmap_offered", {}).pop(f"{data['uid']}:{task['id']}", None)
-    sid = bind_session(project, task["id"], "plan")    # locked before anything can run
-    roadmap_planning(path, task["id"])
+
+    def planning():
+        if change:    # only once the chat has the task: a refused change must not cost the approval
+            approvals_set(APPROVALS_FILE, data["uid"], task["id"], None)
+            with lock:
+                state.setdefault("roadmap_offered", {}).pop(f"{data['uid']}:{task['id']}", None)
+        return roadmap_planning(path, task["id"])
+    # Locked before anything can run.
+    sid, _ = take_task(project, data, task, planning, sid, "plan", activate)
     first = started_lines(project, task, planning=True)
     finish_card("\n".join(first), ready=True)
     if getattr(view, "edit", None):    # tapped on a page
         chat_page(sid, "\n".join(first), started=True)
+    elif not getattr(view, "source", None):    # typed, spoken or reserved before
+        notice("\n".join(first), about=sid)
     prompt = f"Change the plan of task #{task['id']}: {change}" if change \
         else f"Plan task #{task['id']}: {task['title']}"
-    submit(sid, styled(sid, prompt))
+    submit(sid, styled(sid, prompt), typed=typed)
 
 
 def roadmap_go(project, task_id, digest, approve, start):
@@ -14565,26 +15547,26 @@ def roadmap_go(project, task_id, digest, approve, start):
     ident = str(task["id"])
     if len(digest) != 8 or not roadmap_digest(task).startswith(digest):
         return roadmap_page(project, ident, "⚠️ The plan has changed. This is the new one.")
-    try:
+    def change():
         if approve:
             roadmap_approve(path, APPROVALS_FILE, ident, digest)
+        return roadmap_start(path, ident, APPROVALS_FILE)    # of two taps only one gets through
+    try:
         if start:
-            roadmap_start(path, ident, APPROVALS_FILE)    # of two taps only one gets through
+            sid, task = take_task(project, data, task, change)
+        else:
+            roadmap_approve(path, APPROVALS_FILE, ident, digest)
     except RoadmapError as e:
         return roadmap_page(project, ident, f"⚠️ {user_words(e)}.")
-    pilot_unskip(data["uid"], task["id"])
     if not start:
+        pilot_unskip(data["uid"], task["id"])
+        with lock:    # the chat that planned it does not wait for anything any more
+            for sid in planning_sessions(project, task["id"]):
+                state["sessions"][sid]["task"]["ok"] = True
+            save()
         finish_card(f"✅ Plan approved: #{ident} {task['title']}")
         return roadmap_page(project, ident, "✅ Approved. Start it whenever you like.")
-    for other in planning_sessions(project, task["id"]):
-        with lock:
-            state["sessions"][other]["task"]["phase"] = "work"
-    sid = bind_session(project, task["id"], "work")
-    first = "\n".join(started_lines(project, task))
-    finish_card(first, ready=True)
-    if getattr(view, "edit", None):    # tapped on a page, not on the card
-        chat_page(sid, first, started=True)
-    submit(sid, styled(sid, f"Start task #{task['id']}: {task['title']}"), origin="bot")
+    work_started(project, task, sid)
 
 
 def roadmap_end_planning(project, task_id):
@@ -14786,7 +15768,7 @@ def roadmap_action(name, arg):
             roadmap_end_planning(project, first)
         elif name in ROADMAP_WRITES and shows_tracker(path):
             roadmap_show(project, note=f"⚠️ {OWN_TRACKER}")
-        elif name in ("rmv", "rmm", "rmp", "rme", "rmy", "rmu", "rms") and not any(
+        elif name in ("rmv", "rmm", "rmp", "rme", "rmy", "rmu", "rms", "rmi", "rmin") and not any(
                 str(t["id"]) == first for t in (roadmap_load(path) or {"tasks": []})["tasks"]):
             roadmap_show(project, note="This task is gone.")
         elif name == "rm":
@@ -14796,7 +15778,11 @@ def roadmap_action(name, arg):
         elif name == "rmg":
             roadmap_leftovers(project, number_(rest))
         elif name == "rmj":
-            roadmap_still_open(project, first)
+            (roadmap_gone_open if second == "open" else roadmap_still_open)(project, first)
+        elif name == "rmi":
+            roadmap_gone_page(project, first)
+        elif name == "rmin":
+            roadmap_new_chat(project, first)
         elif name == "rml":
             roadmap_list(project, first, number_(second))
         elif name == "rmt":
@@ -14859,6 +15845,8 @@ def roadmap_action(name, arg):
             roadmap_go(project, first, second, name != "rms", name != "rmy")
         elif name == "rmw":
             roadmap_discuss(project, first)
+    except TaskTaken as e:
+        taken_note(e)
     except RoadmapError as e:
         show(roadmap_tile(project, f"⚠️ {plain_line(user_words(e))}"), [back(f"p:{scope}")], name="page")
 
@@ -15684,6 +16672,8 @@ REVIEW_FAILED = "\u26a0\ufe0f The review did not work. Try again later."
 TASK_EVERY = number("TASK_EVERY", 60.0)    # between two looks at open checks
 IDLE_AGE = 2 * 3600    # a chat without a task leaves the list after this time without use
 TOUCH_GRACE = number("TOUCH_GRACE", 600.0)    # an opened chat stays at least this long
+OVER_AGE = 1800    # a solved chat ([[done]]) leaves after this time
+EMPTY_AGE = 600    # a chat nothing was written into, also the open one
 PUSH_POLL = number("PUSH_POLL", 300.0)     # between two looks at Git while a commit is missing
 CHECK_ROUNDS = 2                           # verifications before the user decides
 CHECKS_KEPT, CHECK_TIME = 30, 14 * 86400
@@ -15730,6 +16720,7 @@ def session_open(sid):
     pending = state.get("input") or {}
     return bool(not session_idle(sid) or uploads.get(sid) or carried.get(sid)
                 or pending.get("sid") == sid or (state.get("later") or {}).get("sid") == sid
+                or (state["sessions"].get(sid) or {}).get("wants")    # a reserved task starts here
                 or any(j["sid"] == sid for j in state["jobs"])
                 or any(i["sid"] == sid for i in requests.values())
                 or any(o["sid"] == sid and not o["shown"] for o in state["offers"].values())
@@ -15750,13 +16741,17 @@ def close_session(sid):
     return True
 
 
-def task_states(names):
-    """{project: {task id: status}}, None if unreadable. Reads the disk: never under the lock."""
+def task_states(names, sure=False):
+    """{project: {task id: status}}, None if unreadable. Reads the disk: never under the lock.
+    sure: a list that is proven to be missing is {}, so that its tasks count as gone."""
     out = {}
     for name in names:
         try:
             data = roadmap_load(PROJECTS / name)
             out[name] = {t["id"]: t["status"] for t in data["tasks"]} if data else None
+            if data is None and sure:
+                projects(sure=True)    # raises if the folders cannot be read: that proves nothing
+                out[name] = {}
         except (RoadmapError, OSError):
             out[name] = None
     return out
@@ -15778,6 +16773,26 @@ def commit_waits(sid, c):
     return bool(c.get("pilot")) or check_of(sid)[0] == commit_lead(c["project"])
 
 
+def asks_user(sid, status):
+    """Does Claude wait here for words of the user, without a button? status: task_status(). Call with the
+    lock held."""
+    s, phase = state["sessions"].get(sid), (task_binding(sid) or {}).get("phase")
+    if not s or s.get("closed") or s.get("pilot") or phase == "check" or status in ("done", "dropped") \
+            or phase == "work" and status == "in_progress" or sid in state["replies"] or session_open(sid) \
+            or check_of(sid)[0]:
+        return False    # a task in progress: whose_turn() says it
+    return bool(s.get("ask")) or phase == "plan" and status in ("idea", "planning")
+
+
+def rest_age(sid):
+    """How long a chat without work stays in the list without use. Call with the lock held."""
+    if untouched(sid):
+        return EMPTY_AGE
+    if sid == state["current"]:
+        return IDLE_AGE
+    return OVER_AGE if state["sessions"][sid].get("over") else IDLE_AGE
+
+
 def session_state(sid, tasks):
     """working, queued (for a place), waiting (for the user), unfinished or finished.
     Call with the lock held."""
@@ -15792,16 +16807,22 @@ def session_state(sid, tasks):
     if sid in state["replies"] or sid in state["interrupted"] or uploads.get(sid) \
             or any(h["sid"] == sid for h in state["handoffs"].values()) \
             or c and (c["phase"] in ("user", "stuck") or commit_waits(sid, c)) \
-            or phase == "plan" and status == "planned":
+            or phase == "plan" and status == "planned" and not binding.get("ok") \
+            or asks_user(sid, status):
         return "waiting"
     # session_open also covers the jobs: a chat held by the usage limit or an update is never finished.
     if s.get("pilot") or phase == "check" or c or session_open(sid) \
             or time.time() - s.get("touched", 0) < TOUCH_GRACE:
         return "unfinished"
-    if status is None:
-        idle = time.time() - max(used_at(s), state["cleanup_since"]) >= IDLE_AGE
-        return "finished" if idle and effective(s["project"], "cleanup") == "on" else "unfinished"
-    return "finished" if status in ("done", "dropped") else "unfinished"
+    if status == "in_progress" and phase == "work" \
+            and turn_case(sid, binding["id"], status, binding.get("turn") or {}, None, False) in TURN_MUST:
+        return "waiting"
+    if status in ("done", "dropped"):
+        return "finished"
+    if status in ("in_progress", "unknown"):
+        return "unfinished"
+    idle = time.time() - max(used_at(s), state["cleanup_since"]) >= rest_age(sid)    # also an idea or a paused task
+    return "finished" if idle and effective(s["project"], "cleanup") == "on" else "unfinished"
 
 
 def sweep_sessions(only=None):
@@ -15810,7 +16831,7 @@ def sweep_sessions(only=None):
         found = [sid for sid in ([only] if only else list(state["sessions"])) if sid in state["sessions"]
                  and not state["sessions"][sid].get("pilot") and (task_binding(sid) or {}).get("phase") != "check"]
         names = {state["sessions"][sid]["project"] for sid in found if task_binding(sid)}
-    tasks = task_states(names)
+    tasks = task_states(names, sure=True)    # a deleted task list must not keep its chats for ever
     for sid in found:
         try:
             sweep_one(sid, tasks)
@@ -15825,9 +16846,13 @@ def sweep_one(sid, tasks):
             return
         status, entry = task_status(sid, tasks), None
         if s.get("closed"):
-            if status in ROADMAP_OPEN:    # reopened
-                touch(sid)
-            elif not task_binding(sid) and effective(s["project"], "cleanup") == "off":
+            binding = task_binding(sid) or {}
+            back_ = status == "in_progress" \
+                or status == "planned" and binding.get("phase") == "plan" and not binding.get("ok")
+            if back_ and all(state["sessions"][k].get("closed")
+                             for k in bound_sessions(s["project"], binding["id"])):
+                touch(sid)    # its task goes on or its plan waits, and no other chat has it
+            elif status not in ("done", "dropped", "unknown") and effective(s["project"], "cleanup") == "off":
                 s.pop("closed")
                 save()
             return
@@ -15841,17 +16866,18 @@ def sweep_one(sid, tasks):
         set_buttons(entry["message_id"], entry["rows"])    # a "Yes" must not count any more
     if not ready:
         return
-    written = None
-    if status is None:
+    if status not in ("done", "dropped"):    # written by Claude not long ago: still in use
         written = transcript_time(sid)
-        if written and time.time() - written < IDLE_AGE:
+        with lock:
+            if sid not in state["sessions"]:
+                return
+            age = rest_age(sid)
+        if written and time.time() - written < age:
             return
     with lock:    # a message either came first, then the chat is busy, or opens it again
         s = state["sessions"].get(sid)
         if not s or s.get("closed") or session_state(sid, tasks) != "finished":
             return
-        if status is None and expired(sid, written):
-            return    # unused for so long that the cleanup deletes it now
         if not close_session(sid):
             return
         done = [(cid, c) for cid, c in state["checks"].items()
@@ -16093,16 +17119,24 @@ def stage_of(project, task_id, sid=None):
     return stage_in(project, stage_data(project), task_id, sid)
 
 
-def progress_line(data, task_id, step=True):
-    """"#14 \u00b7 step 3 of 12 \u00b7 tasks 10 of 17", or "" if the task is not there. Without a recorded
-    step that part is left out."""
-    task = next((t for t in data["tasks"] if t["id"] == task_id), None)
-    if not task:
-        return ""
-    found = plan_step(task) if step else None
-    parts = [f"#{task_id}", f"step {found[0]} of {found[1]}" if found else "",
-             "tasks %d of %d" % done_of(data["tasks"])]
-    return " \u00b7 ".join(filter(None, parts))
+def title_line(lead, name):
+    """lead and a task title as one line of a phone; the title is cut after a word."""
+    name = plain_line(bare(" ".join(name.split()))).replace("`", "'")
+    if units(lead + name) <= LINE:
+        return lead + name
+    cut = name[:LINE]
+    while cut and units(lead + cut) >= LINE:
+        cut = cut[:-1]
+    space = cut.rfind(" ")
+    if space > 0 and name[len(cut):len(cut) + 1] != " ":
+        cut = cut[:space]
+    return lead + cut.rstrip(" ,;:.-\u00b7") + "\u2026"
+
+
+def steps_done(task):
+    """"3 of 9 steps done", or "" without a recorded step."""
+    found = plan_step(task)
+    return f"{found[0]} of {found[1]} step{'' if found[1] == 1 else 's'} done" if found else ""
 
 
 def renew_stage(sid, progress):
@@ -16120,9 +17154,12 @@ def renew_stage(sid, progress):
     except OSError as e:    # a line of a message, never worth a run
         log("stage not read:", repr(e))
         progress.stage = None
-    progress.line = progress_line(loaded[0], binding["id"]) if loaded else ""
-    progress.short = progress_line(loaded[0], binding["id"], step=False) if loaded else ""
     task = next((t for t in loaded[0]["tasks"] if t["id"] == binding["id"]), None) if loaded else None
+    lead = {"plan": "Plan: ", "check": "Check: "}.get(phase, "Task: ")
+    progress.line = title_line(lead, task["title"]) if task else ""
+    progress.done = steps_done(task) if task else ""
+    progress.task = plain_line(bare(f"#{task['id']} " + " ".join(task["title"].split()))).replace("`", "'") \
+        if task else ""
     plan = task.get("plan") if task else None
     steps_ = plan.get("steps") if isinstance(plan, dict) else None
     working = phase == "work" and task and task.get("status") == "in_progress"
@@ -16715,16 +17752,24 @@ def tool_start(sid, run_key, message):
     own = binding and binding["id"] == task["id"]
     if binding and not own and any(t["id"] == binding["id"] and t["status"] in ROADMAP_OPEN for t in data["tasks"]):
         raise RoadmapError(f"this session is bound to #{binding['id']}, start it in another one")
-    base = (binding.get("base") if own else None) or git_base(project)    # before the work, and the lock
-    task = roadmap_start(path, ident, APPROVALS_FILE)
-    pilot_unskip(data["uid"], task["id"])
-    with lock:
-        for other in planning_sessions(project, task["id"]):
-            state["sessions"][other]["task"]["phase"] = "work"
-        if sid not in state["sessions"]:
-            raise RoadmapError("the session no longer exists")
-        state["sessions"][sid]["task"] = {"id": task["id"], "phase": "work", **({"base": base} if base else {})}
-        save()
+    if own and binding["phase"] == "work" and task["status"] == "in_progress" and not unapproved(data, task):
+        return True, roadmap_line(task) + bound_extra(sid, run_key, project, task)    # it is at work here already
+    if task["status"] == "planned" and roadmap_complete(task) and not roadmap_approved(data, task, APPROVALS_FILE):
+        with lock:
+            holder = task_holder(project, data["uid"], task["id"])
+            if sid in state["sessions"] and holder in (None, sid):
+                state["sessions"][sid]["wants"] = {"id": task["id"], "at": time.time(), "title": task_words(task)}
+                save()
+        if holder in (None, sid):
+            raise RoadmapError(f"task {task['id']} is not approved; it is reserved for this session. Stop here: "
+                               "the user gets a button to approve it")
+    gone = task["status"] == "in_progress" and not own and not unapproved(data, task)    # its chat has gone
+    try:
+        _, task = take_task(project, data, task, (lambda: task) if gone else
+                            (lambda: roadmap_start(path, ident, APPROVALS_FILE)), sid, activate=False)
+    except TaskTaken as e:
+        taken_note(e)
+        raise
     if run_key in tool_runs:
         renew_stage(sid, tool_runs[run_key][1])
     return True, roadmap_line(task) + bound_extra(sid, run_key, project, task)
@@ -16859,15 +17904,55 @@ def tool_suggest(sid, run_key, message):
     if not s:
         raise RoadmapError("the session no longer exists")
     project = given.get("project") or s["project"]
-    if project not in (s["project"], SUGGEST_ALSO) or project not in projects():
-        raise RoadmapError(f"suggest only for this project or {SUGGEST_ALSO}")
-    if project == SUGGEST_ALSO and from_suggestion(sid):
+    refused = f"suggest only for this project or {SUGGEST_ALSO}"
+    try:
+        names = projects()
+        about_bot = project == SUGGEST_ALSO or project in names and is_bot_source(project)
+        if project != s["project"]:
+            if not about_bot:
+                raise RoadmapError(refused)
+            if not develop_on():
+                raise RoadmapError("ideas about the bot itself are not collected here; do not try again")
+            project = own_project()    # the name in the rules of older chats stays an alias
+    except OSError as e:
+        log("cannot look for the sources:", repr(e))
+        raise RoadmapError("the project folders cannot be read just now")
+    if project not in names:
+        raise RoadmapError(refused)
+    if about_bot and from_suggestion(sid):
         raise RoadmapError("this task was an idea itself: it suggests nothing for the bot")
     add_suggestion(project, given.get("title"), given.get("text", ""), sid, run_key)
     return True, "suggested: the user decides by button. Do not start it."
 
 
-TASK_OPS = {"task-start": tool_start, "task-done": tool_done, "task-now": tool_now, "task-verdict": tool_verdict, "task-suggest": tool_suggest}
+def written_here(sid, ident, plan=False):
+    """Remember that a task was added or planned from this chat."""
+    with lock:
+        s = state["sessions"].get(sid)
+        if not s:
+            return
+        about = s.setdefault("about", {})
+        old = about.pop(str(ident), {})
+        about[str(ident)] = {"at": time.time(), "plan": plan or old.get("plan") is True}
+        for one in list(about)[:-20]:
+            del about[one]
+        binding = s.get("task") or {}
+        if plan and binding.get("id") == ident:
+            binding.pop("ok", None)    # a new plan waits for the user again
+        save()
+
+
+def tool_about(sid, run_key, message):
+    """Claude added or planned a task in this chat: "take it into work" means that one."""
+    ident = message.get("id")
+    if type(ident) is not int:
+        raise RoadmapError("which task?")
+    written_here(sid, ident, message.get("plan") is True)
+    return True, "noted"
+
+
+TASK_OPS = {"task-start": tool_start, "task-done": tool_done, "task-now": tool_now, "task-verdict": tool_verdict, "task-suggest": tool_suggest,
+            "task-about": tool_about}
 
 
 # ---- the steps of a check
@@ -17467,6 +18552,7 @@ def finish_loose(cid, c, how):
         keep = is_shared(cid, c)    # the shared card still tells about it
     if not keep:
         drop_check(cid)
+    go_waiting(c["project"], "commit")
 
 
 def look_again(project):
@@ -17613,7 +18699,371 @@ def task_tick():
     if time.monotonic() - last_task_tick < TASK_EVERY:
         return
     last_task_tick = time.monotonic()
-    threading.Thread(target=lambda: (task_step(), sweep_sessions()), daemon=True).start()
+    threading.Thread(target=lambda: (task_step(), take_all_wanted(), sweep_sessions()),
+                     daemon=True).start()
+
+
+# ---------------------------------------------------------------- whose turn it is
+
+def whose_turn(status, phase, held, turn, *, on, pause, build, loose, pilot=False, newest=True):
+    """Who has to move next in the chat of a task. Pure: everything comes in as arguments.
+
+    status: status of the task. phase: phase of the chat's binding. held: something already waits or
+    runs in the chat. turn: the "turn" of the binding ({} if none): "ended" (time the last run ended),
+    "n" (times it went on without a new finished step), "halt" ("stop", "time", "error") and "wait"
+    ({"kind": "user", "ask", "commit" or "update", "text", "build"}).
+    on: setting "goeson". pause: why nothing may start on its own now, "" if nothing. build: the
+    installed build of the bot, None if unknown. loose: a commit card of the project waits for a tap.
+    pilot: a chat of the autopilot. newest: the most recently used chat of its task.
+
+    The first that fits: "" not a matter for this, "held", "stopped" (by the user), "failed" (error or
+    time limit), "user" or "ask" (the user must act or answer), "commit", "update" (both waited for),
+    "old" (no run has ended since this exists: never starts by itself), "stuck" (GO_MOST times without a
+    finished step), "off" (setting), "later" (pause), "go" (it may go on now)."""
+    if status != "in_progress" or phase != "work" or pilot or not newest:
+        return ""
+    if held:
+        return "held"
+    halt, wait = turn.get("halt"), turn.get("wait") or {}
+    if halt:
+        return "stopped" if halt == "stop" else "failed"
+    kind = wait.get("kind")
+    if kind in ("user", "ask"):
+        return kind
+    if kind == "commit" and loose:
+        return "commit"
+    if kind == "update" and (build is None or build == wait.get("build")):
+        return "update"
+    if not turn.get("ended"):
+        return "old"
+    if turn.get("n", 0) >= GO_MOST:
+        return "stuck"
+    if not on:
+        return "off"
+    return "later" if pause else "go"
+
+
+def turn_of(sid):
+    """The live "turn" of the chat of a task in the work phase, else an unused {}. Call with the lock held."""
+    if (task_binding(sid) or {}).get("phase") != "work":
+        return {}
+    return state["sessions"][sid]["task"].setdefault("turn", {})
+
+
+def turn_held(sid):
+    """Does something already wait or run in this chat? Call with the lock held."""
+    return bool(session_open(sid) or sid in state["replies"] or check_of(sid)[0]
+                or sid in state["now"] or passed_entries(sid))
+
+
+def user_moved(sid, keep=None):
+    """The user wrote to the chat: nothing that was waited for counts any more, and no order to go on
+    stays (keep: the job that starts just now). Call with the lock held; the caller saves."""
+    turn = turn_of(sid)
+    for name in ("halt", "wait", "n"):
+        turn.pop(name, None)
+    state["jobs"] = [j for j in state["jobs"] if j is keep or j["sid"] != sid or j["kind"] != "go"]
+
+
+def bot_build():
+    """The installed build: its commit, else the version."""
+    return (updates.read_status("claudebot") or {}).get("installed") or __version__
+
+
+def update_pending():
+    return (updates.read_status("claudebot") or {}).get("state") in ("waiting", "installing")
+
+
+def go_pause(project, updating):
+    """Why nothing may start on its own in this project now, "" if nothing. Call with the lock held."""
+    if limit_until() or any(j["kind"] == "limit" for j in state["jobs"]):
+        return "limit"
+    count, reason = allowed_parallel(state["usage"], time.time())
+    if reason and count < MAX_PARALLEL:
+        return reason
+    if updating:    # the updater waits until nothing runs
+        return "update"
+    if (state["pilot"]["run"] or {}).get("project") == project:
+        return "autopilot"
+    if any(c["phase"] == "commit" and c.get("by") and c["project"] == project for c in state["checks"].values()):
+        return "commit"
+    current = getattr(view, "entry", None)    # the tap that is handled right now does not count
+    if any(e is not current and not (e.get("begun") and e.get("asked")) for e in state["inbox"]):
+        return "messages"    # what the user sent comes first
+    return ""
+
+
+def go_order(task, lead):
+    """What Claude is told when its chat goes on."""
+    step, plan = plan_step(task), (task.get("plan") or {}).get("steps")
+    done = f"Last finished plan step: {step[0]} of {step[1]}. " if step else ""
+    return (f"{GO_PREFIX}{lead + ' ' if lead else ''}Task #{task['id']} is still in progress and nobody is "
+            f"waited for. {done}Look at what is already done, then go on with the {'plan' if plan else 'task'}. "
+            "If everything is finished and tested, report it with done. If you cannot go on without the user, "
+            "end with [[wait: what they have to do]].")
+
+
+def turn_refresh(turn, task, build, lead=""):
+    """What makes the chat start counting again: a new finished step, or something from outside it waited
+    for (commit, update of the bot). Changes turn; True if it did."""
+    changed, step = False, plan_step(task)
+    if step and step[0] > turn.get("step", 0):    # only a step never reached before counts
+        turn.update(n=0, step=step[0])
+        changed = True
+    kind = (turn.get("wait") or {}).get("kind")
+    if kind == "update" and build != turn["wait"].get("build") or kind == "commit" and lead:
+        turn["n"], changed = 0, True
+    return changed
+
+
+def turn_case(sid, task_id, status, turn, build, updating, held=None):
+    """whose_turn() of a chat with what the bot knows now; no disk. held: instead of turn_held(). Call with
+    the lock held."""
+    s = state["sessions"][sid]
+    project = s["project"]
+    return whose_turn(
+        status, (task_binding(sid) or {}).get("phase"), turn_held(sid) if held is None else held, turn,
+        on=effective(project, "goeson") == "on", pause=go_pause(project, updating), build=build,
+        loose=any(c.get("loose") and c["project"] == project and c["phase"] == "commit"
+                  for c in state["checks"].values()),
+        pilot=bool(s.get("pilot")), newest=bound_sessions(project, task_id)[:1] == [sid])
+
+
+def turn_state(sid, task, build, updating):
+    """(whose turn it is, its "turn" as it would be now): for pages, nothing is changed. Lock held."""
+    turn = dict(turn_of(sid))
+    turn_refresh(turn, task, build)
+    return turn_case(sid, task["id"], task["status"], turn, build, updating), turn
+
+
+def chat_turn(sid):
+    """turn_state() of a chat of a task in the work phase, else ("", {}). Never under the lock."""
+    with lock:
+        s, binding = state["sessions"].get(sid), task_binding(sid)
+        if not s or not binding or binding["phase"] != "work":
+            return "", {}
+        project = s["project"]
+    try:
+        task = roadmap_find(roadmap_load(PROJECTS / project), binding["id"])
+    except (RoadmapError, OSError):
+        return "", {}
+    build, updating = bot_build(), update_pending()
+    with lock:
+        again = task_binding(sid) if sid in state["sessions"] else None
+        if not again or (again["id"], again["phase"]) != (task["id"], "work"):
+            return "", {}
+        return turn_state(sid, task, build, updating)
+
+
+TURN_MUST = ("user", "ask", "stuck", "failed", "old", "off")    # the user has to move
+SHORT_PAUSES = ("update", "autopilot", "commit", "messages")    # over soon, not worth a row or a line
+
+
+def chat_moves(sids):
+    """{chat of a task: (kind, what the user has to do, when it goes on, why it rests, "step 3 of 5")} for
+    why_waits(); kind "": only the step. Reads each task list once: never under the lock."""
+    with lock:
+        bound = {sid: (state["sessions"][sid]["project"], dict(task_binding(sid))) for sid in sids
+                 if sid in state["sessions"] and task_binding(sid)}
+    if not bound:
+        return {}
+    lists = {}
+    for name in {project for project, _ in bound.values()}:
+        try:
+            lists[name] = roadmap_load(PROJECTS / name)
+        except (RoadmapError, OSError):
+            lists[name] = False
+    build, updating = bot_build(), update_pending()
+    out = {}
+    with lock:
+        for sid, (project, binding) in bound.items():
+            again = task_binding(sid) if sid in state["sessions"] else None
+            if not again or (again["id"], again["phase"]) != (binding["id"], binding["phase"]):
+                continue
+            if lists[project] is False:
+                out[sid] = ("unread", "", None, "", "")
+                continue
+            try:
+                task = roadmap_find(lists[project], binding["id"])
+            except RoadmapError:
+                continue
+            if task["status"] != "in_progress":
+                continue
+            found = plan_step(task)
+            step = f"step {found[0]} of {found[1]}" if found else ""
+            kind, text, at, reason = "", "", None, ""
+            if binding["phase"] == "work" and not state["sessions"][sid].get("pilot"):
+                if bound_sessions(project, task["id"])[:1] != [sid]:
+                    kind = "other"
+                else:
+                    turn = dict(turn_of(sid))
+                    turn_refresh(turn, task, build)
+                    # held=False: what holds the chat has its own reason, which why_waits() puts first.
+                    kind = turn_case(sid, task["id"], task["status"], turn, build, updating, held=False)
+                    text = (turn.get("wait") or {}).get("text", "")
+            if kind == "later":
+                pause = go_pause(project, updating)
+                if pause in SHORT_PAUSES:
+                    kind, text = "after", pause
+                elif pause:
+                    kind = "rest"
+                    at, reason = rest_end(
+                        state["usage"], list(state["limit_pause"].values()),
+                        [j["at"] for j in state["jobs"] if j["kind"] == "limit"], time.time(), MAX_PARALLEL)
+                else:
+                    kind = "go"
+            out[sid] = (kind, text, at, reason, step)
+    return out
+
+
+def task_gone(project, data, task):
+    """chat_gone() with the chats and checks there are."""
+    with lock:
+        chats = {b["id"] for sid, x in state["sessions"].items() if x.get("project") == project
+                 for b in [task_binding(sid)] if b}
+        checks = {c.get("id") for c in state["checks"].values() if c.get("uid") == data.get("uid")}
+    return chat_gone(task, chats, checks)
+
+
+def turn_needs(project, data, build, updating):
+    """(must, later): the rows of "Needs you" for the tasks in progress of a project. No disk."""
+    must, later = [], []
+    for task in data["tasks"]:
+        if task["status"] != "in_progress":
+            continue
+        with lock:
+            gone = task_gone(project, data, task)
+            sid = next(iter(bound_sessions(project, task["id"])), None)
+            kind, turn = turn_state(sid, task, build, updating) if sid else ("", {})
+            pause = go_pause(project, updating) if kind == "later" else ""
+        if gone:
+            must.append((f"\u2753 No chat: #{task['id']} \u00b7 {project}", f"rmi:{key(project)}:{task['id']}"))
+        if not sid:
+            continue
+        open_ = f"use:{sid}"    # label() may read the transcript: not under the lock
+        if kind == "user":
+            must.append((f"\U0001f64b #{task['id']}: {(turn.get('wait') or {}).get('text', '')}", open_))
+        elif kind == "ask":
+            must.append((f"\u2753 {label(sid)}", open_))
+        elif kind in TURN_MUST:
+            must.append((f"\u25b6\ufe0f Continue {label(sid)}", open_))
+        elif kind == "stopped":
+            later.append((f"\u26d4 Stopped: {label(sid)}", open_))
+        elif kind == "later" and pause not in SHORT_PAUSES:
+            later.append((f"\u23f8 Goes on later: {label(sid)}", open_))
+        elif kind == "update":
+            later.append((f"\U0001f504 #{task['id']} waits for a bot update", open_))
+    return must, later
+
+
+def go_on(sid, lead="", tapped=False):
+    """Let the chat of a task go on if it is its turn; True if it was started. tapped: the user asked for
+    it, which skips what only holds back the bot. Never call with the lock held."""
+    with lock:
+        s, binding = state["sessions"].get(sid), task_binding(sid)
+        if not s or not binding or binding["phase"] != "work" or s.get("pilot") or turn_held(sid):
+            return False
+        project, turn = s["project"], turn_of(sid)
+        if not tapped and (turn.get("halt") or not turn.get("ended")
+                           or (turn.get("wait") or {}).get("kind") in ("user", "ask")):
+            return False    # without reading the disk
+    try:
+        task = roadmap_find(roadmap_load(PROJECTS / project), binding["id"])
+    except (RoadmapError, OSError):
+        return False
+    build, updating = bot_build(), update_pending()
+    with lock:
+        s, again = state["sessions"].get(sid), task_binding(sid)
+        if not s or not again or (again["id"], again["phase"]) != (binding["id"], "work"):
+            return False
+        turn = turn_of(sid)
+        wait = turn.get("wait") or {}
+        kind = wait.get("kind")
+        updated = kind == "update" and build != wait.get("build")
+        changed = turn_refresh(turn, task, build, lead)
+        found = turn_case(sid, task["id"], task["status"], turn, build, updating)
+        if found in ("", "held") or found != "go" and not tapped:
+            if changed:
+                save()
+            return False
+        if tapped:
+            lead = {"user": f"The user tapped: done ({wait.get('text', '')}). Check it.",
+                    "ask": "The user tapped Continue without answering. Take your recommended choice; "
+                           "if none is safe, ask again."}.get(kind, "The user tapped Continue.")
+            turn["n"], line = 0, "You tapped Continue"
+        else:
+            lead = f"The bot was updated to {__version__}." if updated else lead
+            turn["n"] = turn.get("n", 0) + 1
+            line = f"Goes on by itself ({turn['n']} of {GO_MOST})"
+        turn.pop("wait", None)
+        turn.pop("halt", None)
+        job = {"id": uuid.uuid4().hex[:12], "sid": sid, "at": time.time(), "prompt": go_order(task, lead),
+               "kind": "go"}
+        state["jobs"].append(job)
+        save()
+    try:
+        submit(sid, job["prompt"], announce=False, line=line, origin="user" if tapped else "bot", job=job["id"])
+    except Exception as e:
+        log("cannot go on:", repr(e))
+        with lock:
+            if job in state["jobs"]:
+                drop_go(job)
+                save()
+        return False
+    return True
+
+
+def drop_go(job):
+    """An order to go on that never started does not count. Call with the lock held; the caller saves."""
+    state["jobs"].remove(job)
+    turn = turn_of(job["sid"])
+    if turn.get("n"):
+        turn["n"] -= 1
+
+
+def go_waiting(project, lead):
+    """The commit card of a project is settled: its chats that waited for it may go on."""
+    with lock:
+        found = [sid for sid, s in state["sessions"].items()
+                 if s["project"] == project and (turn_of(sid).get("wait") or {}).get("kind") == "commit"]
+    for sid in found:
+        try:
+            go_on(sid, GO_LEADS[lead])
+        except Exception as e:
+            log("cannot go on:", repr(e))
+
+
+def go_all():
+    """One look at every chat of a task; releases go_round."""
+    try:
+        with lock:
+            found = [sid for sid in state["sessions"] if (task_binding(sid) or {}).get("phase") == "work"]
+        for sid in found:
+            try:
+                go_on(sid)
+            except Exception as e:
+                log("cannot go on:", repr(e))
+    finally:
+        go_round.release()
+
+
+def go_tick():
+    """After a start or an update, and when a limit has ended, nothing else would look."""
+    global last_go_tick
+    if time.monotonic() - last_go_tick < GO_EVERY or not go_round.acquire(blocking=False):
+        return
+    last_go_tick = time.monotonic()
+    threading.Thread(target=go_all, daemon=True).start()
+
+
+def go_tapped(sid):
+    """The button "Done, go on"."""
+    if not touch(sid) or not go_on(sid, tapped=True):
+        return notice("Nothing to continue.")
+    if view.source and not view.edit:
+        tapped_below("\u25b6\ufe0f Continued", f"go:{sid}")
+    if view.edit or not view.source:
+        show_session(sid)
 
 
 # ---- what the user does
@@ -17699,6 +19149,8 @@ def check_action(arg):
             with lock:
                 settling.discard(cid)
         draw_lead(c["project"])
+        if any(x.get("loose") for _, x in found):
+            go_waiting(c["project"], "left")
     elif code in ("y", "a"):
         pass_check(cid, c)
     else:
@@ -17741,6 +19193,16 @@ def check_reply(msg, text):
     return task_feedback(cid, msg)
 
 
+def feedback_elsewhere(c, msg, sid):
+    """Another chat has the task by now: the user's words go there, the old chat gets nothing."""
+    pilot_leave(sid)
+    own = {"from": {"id": ALLOWED}, "chat": {"id": ALLOWED, "type": "private"}}
+    extra = block_of("task-feedback", f"The user wrote this to an earlier result of task #{c['id']}.", [])
+    deliver_message({**own, **msg, "_extra": extra, "_routed": True}, sid)
+    taken_note(TaskTaken(c["id"], sid))
+    return True
+
+
 def task_feedback(cid, msg):
     """What the user says is wrong goes to the session of the task, which works on it again."""
     with lock:
@@ -17752,10 +19214,14 @@ def task_feedback(cid, msg):
     try:
         if c["project"] not in projects() or not task_of(c):
             return False
-        task = roadmap_rework(path, c["id"])
+        data = roadmap_load(path)
     except (RoadmapError, OSError) as e:
         notice(f"⚠️ {shown(user_words(e))}", failed=True)
         return True
+    with lock:
+        holder = task_holder(c["project"], c["uid"], c["id"])
+    if holder not in (None, c["sid"]):
+        return feedback_elsewhere(c, msg, holder)
     # Only a finished task starts over: until then its uncommitted files stay its own.
     base = c.get("base")
     if c["phase"] == "done":
@@ -17763,6 +19229,31 @@ def task_feedback(cid, msg):
             base = git_base(c["project"])
         except OSError as e:    # the older base is the stricter one
             log("cannot read the files:", repr(e))
+    before, notes = c["sid"], ""
+    with lock:
+        bound = task_binding(before) or {}
+        open_ = {t["id"] for t in data["tasks"] if t["status"] in ROADMAP_OPEN}
+        there = before in state["sessions"]
+        moved = not there or bound.get("id") != c["id"] and bound.get("id") in open_
+    sid = before
+    if moved:    # its chat is gone, or works on another task by now and keeps its messages
+        sid, notes = (new_session(c["project"], activate=False), "") if there else successor(before, c["project"])
+        with lock:
+            c["sid"] = sid    # the check goes along, else it would hold the task for the old chat
+    try:
+        _, task = take_task(c["project"], data, task_of(c), lambda: roadmap_rework(path, c["id"]), sid,
+                            activate=False, base=base)
+    except (RoadmapError, OSError) as e:
+        with lock:
+            c["sid"] = before
+            if moved:
+                forget(sid)
+            save()
+        if isinstance(e, TaskTaken):    # another chat was faster
+            return feedback_elsewhere(c, msg, e.sid)
+        notice(f"⚠️ {shown(user_words(e))}", failed=True)
+        return True
+    touch(sid)
     if c["phase"] != "stuck":    # there the check had already failed
         log_verdict(c, [], wrong=1)
     old, card = c["message_id"], c.get("card")
@@ -17786,12 +19277,7 @@ def task_feedback(cid, msg):
                 first["card"] = None
         for name in ("lead", "joined", "left"):
             c.pop(name, None)
-    sid, notes = c["sid"], ""
-    if not touch(sid):
-        sid, notes = successor(sid, c["project"])
     with lock:
-        state["sessions"][sid]["task"] = {"id": c["id"], "phase": "work", **({"base": base} if base else {})}
-        state["sessions"][sid].pop("closed", None)
         c.pop("rang", None)
         c.pop("tapped", None)
         c.update(again=True, sid=sid, phase="back", round=0, points=None, granted=False, base=base, asked=[],
@@ -17859,6 +19345,10 @@ def suggestion_action(arg):
             idea["status"] = "open"
             save()
         return notice(f"⚠️ {shown(user_words(e))}", failed=True)
+    with lock:
+        near = (state["sessions"].get(idea.get("sid")) or {}).get("project") == project
+    if near:    # "take it into work" in that chat means this one
+        written_here(idea["sid"], task["id"])
     finish_card(f"✅ Added: #{task['id']} {shown(task['title'], 120)}")
     notice(f"➕ Saved as #{task['id']} in **{bare(project)}**: {shown(task['title'], 120)}",
            [[("\U0001f4cb Plan now", f"rmp:{key(project)}:{task['id']}")]])
@@ -17929,12 +19419,20 @@ def needs_read():
     except OSError as e:
         log("cannot list the projects:", repr(e))
         names_, unread = known_projects(), True
+    build, updating = bot_build(), update_pending()
+    statuses = {}
     for name in names_:
         path = PROJECTS / name
         try:
             data = roadmap_load(path)    # None without a list, an error with an own tracker
+            statuses[name] = {t["id"]: t["status"] for t in data["tasks"]} if data else None
             if not data:
                 continue
+            urgent, waiting = turn_needs(name, data, build, updating)
+            offered = dict(state.get("roadmap_offered", {}))
+            must += [(text_, data_) for text_, data_ in urgent if not data_.startswith("rmi:")
+                     or still_open(offered, data, int(data_.rpartition(":")[2]))]
+            later += waiting
             must += [(f"\U0001f4cb Approve #{t['id']} · {name}", f"rmt:{key(name)}:{t['id']}") for t in data["tasks"]
                      if t["status"] == "planned" and roadmap_complete(t)
                      and not roadmap_approved(data, t, APPROVALS_FILE)]
@@ -17949,7 +19447,21 @@ def needs_read():
         except OSError as e:
             log("cannot read a task list:", repr(e))
             unread = True
+    with lock:    # questions without buttons; "use:" only opens the chat
+        must += [(f"\u2753 {label(sid)}", f"use:{sid}") for sid in state["sessions"]
+                 if asks_user(sid, task_status(sid, statuses))]
     return must, later, unread
+
+
+def still_open(offered, data, task_id):
+    """False while the user's "Still open" of a task without a chat holds: until its history grows."""
+    at = offered.get(f"{data['uid']}:{task_id}:open")
+    task = next(t for t in data["tasks"] if t["id"] == task_id)
+    return type(at) is not int or last_change(task) > at
+
+
+def last_change(task):
+    return max((at for at, _ in history_entries(task)), default=0)
 
 
 def needs_view(page=0):
@@ -17965,13 +19477,13 @@ def needs_view(page=0):
         text += f"\n**Can wait:** {len(later)}, listed last"
     waits, until = waiting_commits()
     if waits:
-        text += f"\n\u23f0 {waits} commit{'s wait' if waits > 1 else ' waits'}" + (f" until {until}" if until else "")
+        text += f"\n\U0001f512 {waits} commit{'s wait' if waits > 1 else ' waits'}" + (f" until {until}" if until else "")
     return text, rows + nav + [back()], ("needs", page, tuple(must), tuple(later), waits, until, unread)
 
 
-def show_needs(page=0):
+def show_needs(page=0, note=""):
     text, rows, key_ = needs_view(page)
-    show(text, rows, page=("needs", f"needs:{key_[1]}"))
+    show((f"{note}\n\n" if note else "") + text, rows, page=("needs", f"needs:{key_[1]}"))
     note_drawn(view.shown, key_)
 
 
@@ -18341,6 +19853,8 @@ def action(name, arg=""):
         show_sessions()
     elif name == "sess" and arg.isdigit():
         show_sessions(int(arg))
+    elif name == "closed":
+        show_closed(int(arg) if arg.isdigit() else 0)
     elif name == "rename":
         if not rename(cur, arg):
             return notice("Write it like this: /rename New title", failed=True)
@@ -18350,6 +19864,26 @@ def action(name, arg=""):
             notice(f"✏️ Renamed: {label(cur)}", about=cur)
     elif name == "retitle":
         ask_input("session", cancel="cancel", sid=cur)
+    elif name == "tn":
+        with lock:
+            fresh = untouched(arg)
+            if fresh:    # a page of it is used: it stays, and one that left is the open chat again
+                chat = state["sessions"][arg]
+                if chat.get("closed"):
+                    state["current"], state["project"], state["opened"] = arg, chat["project"], time.time()
+                touch(arg)
+        show_new_chat(arg) if fresh else action("use", arg)
+    elif name == "tw":
+        sid, _, ident = arg.partition(":")
+        task_tapped(sid, ident)
+    elif name == "tt":
+        sid, _, ident = arg.partition(":")
+        with lock:
+            project = (state["sessions"].get(sid) or {}).get("project")
+        task_chosen(project, ident, sid)
+    elif name == "tz":
+        scope, _, ident = arg.partition(":")
+        task_chosen(find_project(scope), ident)
     elif name == "use":
         with lock:
             known = arg in state["sessions"]
@@ -18417,6 +19951,8 @@ def action(name, arg=""):
             submit(arg, prompt, announce=False, origin="user")    # the user just tapped
         if view.edit or not view.source:    # the page of the chat, or an old keyboard
             show_session(arg)
+    elif name == "go":
+        go_tapped(arg)
     elif name == "retry":
         with lock:
             item = state["retry"].pop(arg, None)
@@ -18475,7 +20011,7 @@ def action(name, arg=""):
     elif name == "jobrun":
         start_waiting(arg)
     elif name == "jobdel":
-        ids = [j["id"] for j in sorted(state["jobs"], key=lambda j: j["at"])]
+        ids = [j["id"] for j in sorted(state["jobs"], key=lambda j: j["at"]) if j["kind"] != "go"]
         page = ids.index(arg) // jobs_size() if arg in ids else 0
         removed = drop_jobs(lambda j: j["id"] == arg)
         show_jobs(page, "🗑 Removed." if removed else "Already started or removed.")
@@ -18504,7 +20040,12 @@ def welcome():
         with lock:
             state["whatsnew"] = __version__
             save()
-        send(WHATS_NEW)
+        try:
+            sources = own_project() is not None
+        except OSError as e:
+            log("cannot look for the sources:", repr(e))
+            sources = False
+        send(f"{WHATS_NEW}\n{WHATS_NEW_DEVELOP}" if sources else WHATS_NEW)
     elif missing and not state["kb"] and not state["sessions"]:    # a new installation
         notice(GREETING)
     if missing:
@@ -18655,6 +20196,8 @@ def take_reply(msg, text):
     sid, project = target
     if status_question(msg, sid):
         answer_status(msg, sid if sid in state["sessions"] else None)
+        return True
+    if not is_media(msg) and sid in state["sessions"] and take_message(msg, sid):
         return True
     extra = reply_quote(msg, sid)
     if not touch(sid):
@@ -19079,6 +20622,167 @@ def status_question(msg, sid=None):
     return "text" in msg and asks_status(msg["text"]) and answerable(msg, sid)
 
 
+ORDER_FILL = "|".join((    # words that may stand before and after an order
+    "please now ok okay then so claude lets and just bitte jetzt dann also mal gleich doch "
+    "\u043f\u043e\u0436\u0430\u043b\u0443\u0439\u0441\u0442\u0430 \u043f\u043b\u0438\u0437 \u043e\u043a "
+    "\u043e\u043a\u0435\u0439 \u043d\u0443 \u0434\u0430\u0432\u0430\u0439 "
+    "\u0434\u0430\u0432\u0430\u0439\u0442\u0435 \u0442\u043e\u0433\u0434\u0430 "
+    "\u0442\u0435\u043f\u0435\u0440\u044c \u0441\u0435\u0439\u0447\u0430\u0441 \u0441\u0440\u0430\u0437\u0443 "
+    "\u043a\u043b\u043e\u0434").split())
+ORDER_NUM = (r"(?:(?:#|no|nr|number|nummer|hashtag|raute|\u043d\u043e\u043c\u0435\u0440|"
+             r"\u0440\u0435\u0448\u0435\u0442\u043a\u0430) ?)?"
+             r"#?([1-9][0-9]{0,5})(?: (?:\u044e|\u0443\u044e|\u044f))?")
+# For each language: a task with its number, a task named by the noun alone, words for "it", the nouns.
+ORDER_EN = (rf"(?:(?:the|this) )?(?:(?:task|ticket|issue) )?{ORDER_NUM}",
+            r"(?:the|this|that) (?:new )?(?:task|ticket|issue)", r"it|this|that|this one|that one", r"task|ticket|issue")
+ORDER_DE = (rf"(?:(?:die|den|das|diese|diesen|dieses) )?(?:(?:aufgabe|task|ticket) )?{ORDER_NUM}",
+            r"(?:die|den|das|diese|diesen|dieses) (?:neue[ns]? )?(?:aufgabe|task|ticket)",
+            r"es|sie|ihn|das|die|diese|diesen", r"aufgabe|task|ticket")
+ORDER_THIS = (r"(?:\u044d\u0442\u0443|\u043d\u043e\u0432\u0443\u044e|\u044d\u0442\u043e\u0442|"
+              r"\u043d\u043e\u0432\u044b\u0439)")
+ORDER_NOUN = r"(?:\u0437\u0430\u0434\u0430\u0447\u0443|\u0442\u0430\u0441\u043a|\u0442\u0438\u043a\u0435\u0442)"
+ORDER_RU = (rf"(?:{ORDER_THIS} )?(?:{ORDER_NOUN} )?{ORDER_NUM}(?: {ORDER_NOUN})?",
+            rf"(?:{ORDER_THIS} )?{ORDER_NOUN}", r"\u0435\u0435|\u0435\u0433\u043e|\u044d\u0442\u043e|"
+                                                r"\u044d\u0442\u0443", ORDER_NOUN)
+ORDER_TAKE = (r"\u0432\u043e\u0437\u044c\u043c\u0438|\u0432\u043e\u0437\u044c\u043c\u0438\u0442\u0435|"
+              r"\u0431\u0435\u0440\u0438|\u0431\u0435\u0440\u0438\u0442\u0435|\u0432\u0437\u044f\u0442\u044c|"
+              r"\u0437\u0430\u0431\u0438\u0440\u0430\u0439|\u0437\u0430\u0431\u0435\u0440\u0438|"
+              r"\u0432\u043e\u0437\u044c\u043c\u0435\u043c|\u0431\u0435\u0440\u0435\u043c")
+ORDER_PUT = (r"\u043f\u043e\u0441\u0442\u0430\u0432\u044c|\u0441\u0442\u0430\u0432\u044c|"
+             r"\u0437\u0430\u043f\u0443\u0441\u0442\u0438|\u0437\u0430\u043f\u0443\u0441\u043a\u0430\u0439")
+ORDER_START = (r"\u043d\u0430\u0447\u043d\u0438|\u043d\u0430\u0447\u0438\u043d\u0430\u0439|"
+               r"\u0437\u0430\u043f\u0443\u0441\u0442\u0438|\u0437\u0430\u043f\u0443\u0441\u043a\u0430\u0439|"
+               r"\u0432\u044b\u043f\u043e\u043b\u043d\u0438|\u0432\u044b\u043f\u043e\u043b\u043d\u044f\u0439|"
+               r"\u0441\u0434\u0435\u043b\u0430\u0439|\u0434\u0435\u043b\u0430\u0439")
+ORDER_WORK = r"\u0432 \u0440\u0430\u0431\u043e\u0442\u0443"
+ORDER_FRAMES = (    # {o}: any of the three, {t}: only with its noun, {n}: a number, {f}: filling words
+    (ORDER_EN, ("(?:take|put|bring|get|move|pull){f} {o}{f} (?:(?:in|into) (?:work|progress)|to progress)",
+                "take{f} (?:in|into) work(?: {o})?",
+                "(?:start|begin|start working on|start work on|begin work on|work on) {t}")),
+    (ORDER_DE, ("(?:nimm|nehme|nehmt|hol|hole|zieh|setz|setze|bring)(?: dir)?{f} {o}{f} "
+                "in (?:die )?(?:arbeit|angriff|bearbeitung)",
+                "{o}{f} in (?:die )?(?:arbeit|angriff|bearbeitung) (?:nehmen|setzen)",
+                "(?:starte|beginne|beginne mit|arbeite an|\u00fcbernimm|\u00fcbernehme){f} {t}",
+                "fang{f} mit {t} an")),
+    (ORDER_RU, (f"(?:{ORDER_TAKE}|{ORDER_PUT})" "{f} {o}{f} " f"{ORDER_WORK}",
+                f"(?:{ORDER_TAKE})" "{f} " f"{ORDER_WORK}" "(?:{f} {o})?",
+                "{o}{f} " f"{ORDER_WORK}",
+                f"(?:{ORDER_START})" "{f} {t}",
+                "(?:\u0432\u043e\u0437\u044c\u043c\u0438\u0441\u044c|\u0431\u0435\u0440\u0438\u0441\u044c|"
+                "\u043f\u0440\u0438\u043d\u0438\u043c\u0430\u0439\u0441\u044f) \u0437\u0430 {t}",
+                "(?:\u043f\u0440\u0438\u0441\u0442\u0443\u043f\u0430\u0439|"
+                "\u043f\u0440\u0438\u0441\u0442\u0443\u043f\u0438) \u043a (?:\u044d\u0442\u043e\u0439 "
+                ")?\u0437\u0430\u0434\u0430\u0447\u0435(?: {n})?",
+                "(?:\u0437\u0430\u0439\u043c\u0438\u0441\u044c|"
+                "\u0437\u0430\u0439\u043c\u0438\u0442\u0435\u0441\u044c|"
+                "\u0440\u0430\u0431\u043e\u0442\u0430\u0439 \u043d\u0430\u0434) (?:\u044d\u0442\u043e\u0439 "
+                ")?\u0437\u0430\u0434\u0430\u0447\u0435\u0439(?: {n})?")))
+
+
+def order_pattern(words, frame):
+    numbered, noun, it, nouns = words
+    parts = {"{o}": f"(?:{numbered}|{noun}|{it})", "{t}": rf"(?:(?=.*\b(?:{nouns})\b){numbered}|{noun})",
+             "{n}": ORDER_NUM, "{f}": rf"(?: (?:{ORDER_FILL}))*"}
+    for name, value in parts.items():
+        frame = frame.replace(name, value)
+    return re.compile(rf"(?:(?:{ORDER_FILL}) )*{frame}{parts['{f}']}")
+
+
+ORDERS = [order_pattern(words, frame) for words, frames in ORDER_FRAMES for frame in frames]
+# "Shall we take it" and "let us take it" differ only by the word before.
+ORDER_WE = re.compile(r"\b(?:\u0432\u043e\u0437\u044c\u043c\u0435\u043c|\u0431\u0435\u0440\u0435\u043c)\b")
+ORDER_LETS = re.compile(r"\b(?:\u0434\u0430\u0432\u0430\u0439|\u0434\u0430\u0432\u0430\u0439\u0442\u0435)\b")
+
+
+def take_order(text):
+    """The number in a message that is nothing but "take #12 into work", 0 without a number, None for any other
+    message. In doubt None: Claude gets it. Pure."""
+    text = text.strip()
+    if "\n" in text or len(text) > 80 or text.startswith(("/", ">")) \
+            or re.search("[?`\"\u00ab\u00bb\u201c\u201d\u201e]", text):
+        return None
+    words = unicodedata.normalize("NFKC", text).casefold().replace("\u0451", "\u0435")
+    words = " ".join(re.sub(r"[^\w#]+", " ", re.sub("['\u2019]", "", words)).split())
+    if ORDER_WE.search(words) and not ORDER_LETS.match(words):
+        return None
+    for pattern in ORDERS:
+        found = pattern.fullmatch(words)
+        if found:
+            return int(next(filter(None, found.groups()), 0))
+    return None
+
+
+ABOUT_TIME = 2 * 3600    # "take it" means a task written in this chat within this time
+
+
+def choose_task(tasks, sid=None):
+    """More than one could be meant: buttons for the newest four. tasks: (project, task)."""
+    shown_ = sorted(tasks, key=lambda x: -x[1]["id"])[:4]
+    several = len({project for project, _ in tasks}) > 1
+    rows = [[(f"#{t['id']} {shorten(hide_secrets(plain_line(t['title'])), 28 if several else 44)}"
+              + (f" \u00b7 {shorten(p, 14)}" if several else ""),
+              f"tt:{sid}:{t['id']}" if sid else f"tz:{key(p)}:{t['id']}")] for p, t in shown_]
+    more = len(tasks) - len(shown_)
+    notice("**Which task?**" + (f"\n{more} more under Tasks." if more else ""), rows)
+
+
+def take_message(msg, sid=None, words=None):
+    """The bot itself carries out a message that is nothing but "take #12 into work". sid: its chat, else the open
+    one. words: what was spoken. False: it is for Claude, nothing has happened."""
+    words = str(msg.get("text") or "") if words is None else words
+    number_ = take_order(words)
+    if number_ is None:
+        return False
+    with lock:
+        sid = sid or state["current"]
+        s, binding = state["sessions"].get(sid), task_binding(sid) or {}
+        labels = {plain_words(x) for x in (state["replies"].get(sid) or {}).get("labels", [])}
+        if state.get("later") or held_files or uploads.get(sid) or binding.get("phase") == "check" \
+                or plain_words(words) in labels:
+            return False
+        project, about = s and s["project"], dict((s or {}).get("about") or {})
+        here = not s or sid == state["current"]    # a reply to another chat does not switch
+    try:
+        if s:
+            data = None if shows_tracker(PROJECTS / project) else roadmap_load(PROJECTS / project)
+            tasks = [(project, t) for t in (data or {"tasks": []})["tasks"] if t["status"] in ROADMAP_OPEN]
+        else:
+            tasks = [(p, t) for p, d in roadmaps(projects()) for t in d["tasks"] if t["status"] in ROADMAP_OPEN]
+    except (RoadmapError, OSError):
+        return False
+    quoted = msg.get("reply_to_message") or {}
+    quoted = str((msg.get("quote") or {}).get("text") or quoted.get("text") or quoted.get("caption") or "")
+    meant = {int(x) for x in re.findall(r"#([1-9]\d{0,5})\b", quoted)}    # what it answers to
+    if number_:
+        wanted = {number_}
+    elif not s:
+        return False
+    else:    # else the open task of this chat, else what was written here lately
+        wanted = meant or {binding.get("id")} & {t["id"] for _, t in tasks}
+        if not wanted:
+            with lock:
+                wanted = {int(k) for k, v in about.items() if time.time() - v.get("at", 0) < ABOUT_TIME
+                          and task_holder(project, (data or {}).get("uid"), int(k)) in (None, sid)}
+    found = [(p, t) for p, t in tasks if t["id"] in wanted]
+    if not found:
+        return False
+    close_menu()
+    if len(found) > 1:
+        choose_task(found, sid if s else None)
+        return True
+    project, task = found[0]
+    try:
+        chosen = take_now(project, task["id"], sid if s else None, typed=words, activate=here)
+    except (RoadmapError, OSError) as e:
+        notice(f"\u26a0\ufe0f {plain_line(user_words(e))}", failed=True)
+        return True
+    if chosen:
+        remember(chosen, msg.get("message_id"))
+        with lock:    # the rest of a split text belongs there too
+            state["routed"] = {"sid": chosen, "date": msg.get("date", 0), "at": time.time(), "move": None}
+    return True
+
+
 def model_status(msg, targets):
     """Did the model find nothing but a status question in a short message?"""
     if len(targets) != 1 or targets[0]["kind"] != "status" or not answerable(msg):
@@ -19092,25 +20796,26 @@ def status_title(sid):
     return shorten(bare(" ".join(title(sid).split())), 18)
 
 
-def working_line(sid):
-    progress, words, step = progresses.get(sid), "works", ""
+def working_parts(sid, verb="works"):
+    """(how long it works, "step 2 of 5" or "") of a chat that works."""
+    progress, words, step = progresses.get(sid), verb, ""
     if progress:
         minutes = int(progress.working() // 60)
-        words = f"works for {minutes} min" if minutes else "has just started"
+        words = f"{verb} for {minutes} min" if minutes else "has just started"
         with progress.lock:
             found = progress.step()[0]
         if found and 0 < found[0] <= found[1]:
-            step = f", step {found[0]} of {found[1]}"
+            step = f"step {found[0]} of {found[1]}"
         if progress.late:
             words, step = f"no signal for {max(1, int((time.monotonic() - progress.signal) // 60))} min", ""
-    return f"\u23f3 {status_title(sid)}: {words}{step}"
+    return words, step
 
 
 def status_text(sid=None):
     """What the chats do, or this one. Reads the disk: not under lock."""
-    items = []
+    items, steps = [], {}
     if sid not in state["sessions"]:
-        items = [x for x in chat_list() if x[2] == "working" or x[4]]
+        items = [x for x in chat_list(steps=steps) if x[2] == "working" or x[4]]
         sid = items[0][0] if len(items) == 1 else None
     s = state["sessions"].get(sid)
     if s:
@@ -19121,17 +20826,16 @@ def status_text(sid=None):
     if not items:
         return "\n".join(filter(None, ["\U0001f4a4 No chat works and none waits.", pause]))
 
-    def stands(x):
-        return x[4] is not None and x[4].kind != "background"
-    items.sort(key=lambda x: (x[0] != state["current"], 0 if not stands(x) else
-                              1 if x[4].kind in ("user", "interrupted") else 2))
-    waits = sum(map(stands, items))
+    def group(x):
+        return LOOKS[chat_kind(*x)].group
+    items.sort(key=lambda x: (x[0] != state["current"], ("works", "you").index(group(x))
+                              if group(x) in ("works", "you") else 2))
+    waits = sum(group(x) != "works" for x in items)
     works = len(items) - waits
     head = f"{works} chat works" if works == 1 else f"{works} chats work" if works else "No chat works"
     if waits:
         head += f", {waits} wait" + ("s" if waits == 1 else "")
-    lines_ = [why_lines([x])[0] if x[4] else working_line(x[0]) for x in items]
-    return tucked(f"**{head}**", "\n".join(lines_), pause)
+    return tucked(f"**{head}**", "\n".join(why_lines(items, steps)), pause)
 
 
 def answer_status(msg, sid=None):
@@ -19212,6 +20916,10 @@ def route_one(entry):
             settled()
             log_run("", role="route", outcome="failed", model="none")
             return route_fallback(msg, cur)
+        if not msg.get("caption") and take_order(msg["_spoken"]) is not None:
+            settled()    # what follows is not repeated by itself
+            if take_message(msg, cur, msg["_spoken"]):
+                return finish_note(msg.pop("_waiting", None), f"\U0001f399 {msg['_spoken']}")
         sid, why = quick_target(msg, cur)
     if sid:
         settled()
@@ -19299,6 +21007,8 @@ def route(msg):
     if status_question(msg):
         open_ = state["current"] if asked_words(msg["text"]) in STATUS_THIS else None
         return answer_status(msg, open_ if open_ in state["sessions"] else None)
+    if "text" in msg and take_message(msg):
+        return
     text = str(msg.get("text") or msg.get("caption") or "").strip()
     if common_value("routemodel") == "off" or not projects() or state.get("later") or text.startswith("/"):
         sid = open_session()
@@ -19614,10 +21324,15 @@ last_pilot_tick = 0.0
 last_pilot_usage = 0.0
 
 
-def pilot_never(project):
+def is_bot(project):
     """The bot itself, also under another folder name. An OSError means that nothing is known."""
     return bool(project) and (project in PILOT_NEVER
                               or files.look(PROJECTS / project, ["system/claudebot-update"])[0].kind != "")
+
+
+def pilot_never(project):
+    """The bot itself, unless the user develops it. An OSError means that nothing is known."""
+    return bool(project) and not develop_on() and is_bot(project)
 
 
 def pilot_hidden(project):
@@ -19877,12 +21592,21 @@ def pilot_next():
         if pilot_blocked(project):
             blocked.add(project)
             continue
+        with lock:    # a chat that only planned it does not count
+            held = task_holder(project, data["uid"], task["id"], planning=False)
+        if held:
+            continue
         return pilot_start(project, data["uid"], task["id"])
     return False
 
 
 def pilot_start(project, uid, task_id):
     path = PROJECTS / project
+    try:
+        own = is_bot(project)    # kept with the run: switching it off must not need the disk
+    except OSError as e:
+        log("autopilot start refused:", repr(e))
+        return False
     base = git_base(project)    # before the work, and not under the lock
     if not base:
         return False
@@ -19894,13 +21618,13 @@ def pilot_start(project, uid, task_id):
     sid = None
     with lock:    # the user may have been faster
         if not state["pilot"]["paused"] and not state["pilot"]["run"] and not project_busy(project) \
-                and not pilot_running():
+                and not pilot_running() and not task_holder(project, uid, task_id, planning=False):
             sid = new_session(project, activate=False)
             state["sessions"][sid].update(title=f"Autopilot #{task['id']}", pilot=True,
                                           task={"id": task["id"], "phase": "work", "base": base})
             state["pilot"]["run"] = {"project": project, "uid": uid, "id": task["id"], "sid": sid, "tries": 1,
                                      "continues": 0, "outcome": "", "denied": [], "mixed": False,
-                                     "not_before": 0, "tree": None, "prompt":
+                                     "not_before": 0, "tree": None, "own": own, "prompt":
                                      f"Start task #{task['id']}: {task['title']}\n\n{PILOT_NOTE}"}
             save()
     if not sid:
@@ -20015,6 +21739,7 @@ def pilot_drop(why="it was stopped"):
         if c and c["phase"] in ("reported", "verify", "back"):
             del state["checks"][cid]
         sid = run_["sid"]
+        turn_of(sid)["halt"] = "stop"    # also between two runs: the chat must not go on by itself now
         save()
     for one in pilot_running():
         pilot_cut(one, "stopped")
@@ -20045,6 +21770,20 @@ def pilot_unskip(uid, task_id):
             save()
 
 
+def pilot_stop(matches):
+    """Let go of the task at once if matches(run), ending what runs for it."""
+    with lock:
+        run_ = state["pilot"]["run"]
+        mine = bool(run_ and matches(run_))
+    if mine:
+        pilot_drop()
+
+
+def pilot_off(run_, project):
+    """May this run no longer work there? Its own flag comes first: that needs no disk."""
+    return bool(run_.get("own")) and not develop_on() or not pilot_on(project)
+
+
 def pilot_watch():
     """Every scheduler tick: end a running run that must not go on."""
     for sid in pilot_running():
@@ -20055,7 +21794,7 @@ def pilot_watch():
             pilot_cut(sid, "limit")
         elif updating():    # an update does not wait for unattended work
             pilot_cut(sid, "restart")
-        elif run_ and run_["project"] == project and not pilot_on(project):
+        elif run_ and run_["project"] == project and pilot_off(run_, project):
             pilot_drop()
 
 
@@ -20089,7 +21828,7 @@ def pilot_follow():
         cid, c = pilot_check(run_)
         there = run_["sid"] in state["sessions"]
     project, ident = run_["project"], f"{run_['uid']}:{run_['id']}"
-    if not pilot_on(project):
+    if pilot_off(run_, project):
         return pilot_drop()
     data = roadmap_load(PROJECTS / project)
     task = next((t for t in data["tasks"] if t["id"] == run_["id"]), None) \
@@ -20317,31 +22056,103 @@ def pilot_digest(working):
 
 # ---- its page
 
-def pilot_projects():
-    return [p for p in projects() if not pilot_never(p) and is_repo(p)]
+PILOT_UNREAD = "cannot be read"
+
+
+def pilot_unusable(project):
+    """Why the autopilot cannot work there, or "". Reads the disk: not under the lock."""
+    try:
+        if pilot_never(project):
+            return "the bot itself, see Settings, Chats" if is_bot_source(project) else "not available"
+        if not is_repo(project):
+            return "no Git"
+        return "own task list" if roadmap_foreign(PROJECTS / project) else ""
+    except OSError as e:
+        log("cannot look at the project:", repr(e))
+        return PILOT_UNREAD
+
+
+def pilot_view():
+    """[(project, why it cannot be used or "", switched on)] in the order of the projects, or None if
+    they cannot be listed. Reads the disk: not under the lock."""
+    try:
+        names = projects(sure=True)
+    except OSError as e:
+        log("cannot list the projects:", repr(e))
+        return None
+    return [(p, pilot_unusable(p), effective(p, "autopilot") == "on") for p in names]
+
+
+def pilot_rows(found):
+    """The projects with a button: the usable ones, and those switched on that cannot work."""
+    return [x for x in found if not x[1] or x[2]]
 
 
 def pilot_page(project):
-    found = pilot_projects()
-    return found.index(project) // PAGE if project in found else 0
+    names = [p for p, _, _ in pilot_rows(pilot_view() or [])]
+    return names.index(project) // PAGE if project in names else 0
+
+
+def pilot_label():
+    """"off", "on" or "paused" for the menu. From the state only, no disk."""
+    develop = develop_on()
+    with lock:
+        on = any(own["values"].get("autopilot") == "on" and (develop or p not in PILOT_NEVER)
+                 for p, own in state["config"]["projects"].items())
+        paused = state["pilot"]["paused"]
+    return ("paused" if paused else "on") if on else "off"
+
+
+def pilot_summary(found):
+    """In which projects it works, on one line."""
+    names = [p for p, why, on in found if on and not why]
+    if not names:
+        return "Off in all projects"
+    size = 30 if len(names) == 1 else 12
+    more = f" (+{len(names) - 2})" if len(names) > 2 else ""
+    return "On: " + ", ".join(shorten(bare(p), size) for p in names[:2]) + more
+
+
+def pilot_left_out(found):
+    """The projects it cannot use, each with the reason; [] if there is none. Those switched on lead."""
+    left = sorted(((p, why, on) for p, why, on in found if why), key=lambda x: not x[2])
+    named = [(shorten(bare(p), 24), ("on, " if on else "") + why) for p, why, on in left]
+    if len(named) == 1:
+        return [f"Cannot use it: {named[0][0]} ({named[0][1]})"]
+    return [f"Cannot use it: {len(named)} projects",
+            *quote_lines([f"{p}: {why}" for p, why in named], FOLD)] if named else []
 
 
 def pilot_show(note="", page=0):
     with lock:
-        found = state["pilot"]
-        run_, paused = dict(found["run"] or {}), found["paused"]
-    lines_ = []
+        state_ = state["pilot"]
+        run_, paused = dict(state_["run"] or {}), state_["paused"]
+    found = pilot_view()
+    pause = [("▶️ Resume", "ap:r") if paused else ("⏸ Pause", "ap:p")]
+    head = "\U0001f319 **Autopilot**"
+    if found is None:
+        text = tile(head, "The project folders cannot be read just now.",
+                    fact("Paused", shorten(bare(paused), 60)) if paused else None)
+        return show(f"{note}\n\n{text}" if note else text, [pause, back()], name="page", page=("ap", "ap"))
+    working = any(on and not why for _, why, on in found)
+    lines_ = [pilot_summary(found)]
     if run_:
-        lines_.append(fact("Task", f"#{run_['id']} in {bare(run_['project'])}"))
+        lines_.append(fact("Task", f"#{run_['id']} in {shorten(bare(run_['project']), 24)}"))
     if paused:
-        lines_.append(fact("Paused", bare(paused)))
+        lines_.append(fact("Paused", shorten(bare(paused), 60)))
     elif run_ and pilot_running():
         lines_.append(fact("Now", "working"))
-    elif run_:
-        lines_.append(fact("Now", bare(pilot_gate(pilot_costs()["work"]) or "goes on shortly")))
+    elif not working:
+        lines_.append("Nothing starts by itself.")
     else:
-        lines_.append(fact("Now", bare(pilot_why() or "starts shortly")))
-    out = [tile("\U0001f319 **Autopilot**", *lines_)]
+        try:
+            now_ = pilot_gate(pilot_costs()["work"]) or "goes on shortly" if run_ \
+                else pilot_why() or "starts shortly"
+        except OSError as e:
+            log("cannot tell what starts:", repr(e))
+            now_ = "the project folders cannot be read"
+        lines_.append(fact("Now", shorten(bare(now_), 70)))
+    out = [tile(head, *lines_)]
     with lock:
         five, week = (state["usage"].get(n) or {} for n in WINDOWS)
         days, active_at = dict(state["week_use"]), state["active_at"]
@@ -20351,16 +22162,18 @@ def pilot_show(note="", page=0):
         kept_week = week_reserve(week_median(days, time.strftime("%Y-%m-%d")), now, week.get("resetsAt"))
         out.append(tile("Limits", fact("5 hours", f"{round(five['utilization'] * 100)}% used, {kept}% kept free"),
                         fact("Week", f"{round(week['utilization'] * 100)}% used, {round(kept_week)}% kept free")))
-    shown, nav, count, page = paginate(pilot_projects(), page, "ap:l")
-    rows = [[(("✅ " if pilot_on(p) else "▫️ ") + shorten(p, 40), f"ap:t:{key(p)}")] for p in shown] + nav
-    rows.append([("▶️ Resume", "ap:r") if paused else ("⏸ Pause", "ap:p")])
-    rows.append(back())
-    hint = f"Tap a project to switch it on or off.{count}"
-    found = (f"{note}\n\n" if note else "") + "\n\n".join(out) + f"\n{hint}"
-    if height(found) > MAX_LINES:
-        found = tucked("\n".join(([note] if note else []) + out[:1]), "\n".join(out[1:]), hint)
-    show(found,
-         rows, name="page", page=("ap", f"ap:l:{page}" if page else "ap"))
+    left = pilot_left_out(found)
+    if left:
+        out.append("\n".join(left))
+    shown, nav, count, page = paginate(pilot_rows(found), page, "ap:l")
+    rows = [[(("⚠️ " if why else "✅ " if on else "▫️ ") + shorten(p, 40), f"ap:t:{key(p)}")]
+            for p, why, on in shown] + nav
+    rows += [pause, back()]
+    hint = f"Tap a project to switch it.{count}" if shown else ""
+    text = "\n".join(filter(None, ["\n\n".join(([note] if note else []) + out), hint]))
+    if height(text) > MAX_LINES:
+        text = tucked("\n".join(([note] if note else []) + out[:1]), "\n".join(out[1:]), hint)
+    show(text, rows, name="page", page=("ap", f"ap:l:{page}" if page else "ap"))
 
 
 def pilot_confirm(project):
@@ -20378,6 +22191,14 @@ def pilot_confirm(project):
     text = [f"\U0001f319 Autopilot for **{bare(project)}**?",
             "These approved tasks start by themselves:" if tasks
             else "No approved task yet. Tasks you approve later start by themselves."]
+    try:
+        own = is_bot(project)
+    except OSError as e:
+        log("cannot look at the project:", repr(e))
+        own = True
+    if own:
+        text.append("It works on the bot you are using. It cannot commit, push or update: each needs your "
+                    "tap. Look at the changes before you install.")
     listed = [f"• #{t['id']} {shown(t['title'], 80)}" for t in tasks[:10]]
     scope = key(project)
     show(tucked("\n".join(text), "\n".join(listed)), [[("\U0001f319 Turn on", f"ap:y:{scope}")], [("Cancel", f"ap:l:{pilot_page(project)}")]],
@@ -20398,7 +22219,8 @@ def pilot_action(arg):
     if code not in ("t", "y", "c"):
         return pilot_show()
     project = find_project(scope)
-    if not project or pilot_never(project):
+    off = project and code == "t" and effective(project, "autopilot") == "on"    # always possible
+    if not project or code != "c" and not off and pilot_never(project):    # "c" commits what is checked already
         return notice("This project cannot use the autopilot.")
     if code == "c":
         return pilot_commit(project)
@@ -20406,19 +22228,19 @@ def pilot_action(arg):
         return pilot_confirm(project)
     set_value(project, "autopilot", "on" if code == "y" else "off")
     if code == "t":
-        pilot_watch()
-        with lock:
-            mine = (state["pilot"]["run"] or {}).get("project") == project
-        if mine:
-            pilot_drop()
-    pilot_show(f"✅ Autopilot {'on' if code == 'y' else 'off'} for {bare(project)}.", pilot_page(project))
+        pilot_stop(lambda run_: run_["project"] == project)
+    pilot_show(f"✅ Autopilot {'on' if code == 'y' else 'off'} for {shorten(bare(project), 14)}.",
+               pilot_page(project))
 
 
 # ---------------------------------------------------------------- Start
 
 def recover():
     """Offer to continue what a restart interrupted; never continue by itself."""
-    with lock:
+    with lock:    # ordered to go on and never started: go_tick() decides anew
+        for job in [j for j in state["jobs"] if j["kind"] == "go"]:
+            drop_go(job)
+        save()
         cut = dict(state["running"])
     for sid in [k for k in cut if pilot_marked(k)]:    # the autopilot goes on by itself
         del cut[sid]
@@ -20564,6 +22386,18 @@ def guard():
         check_lock()
 
 
+def settle_started():
+    """A break right after a task was started left its chat locked as if it were still planned."""
+    with lock:
+        names = {s["project"] for sid, s in state["sessions"].items() if (task_binding(sid) or {}).get("phase") == "plan"}
+    tasks = task_states(names)
+    with lock:
+        for sid in state["sessions"]:
+            if (task_binding(sid) or {}).get("phase") == "plan" and task_status(sid, tasks) == "in_progress":
+                state["sessions"][sid]["task"]["phase"] = "work"
+        save()
+
+
 def main():
     global polled
     threading.Thread(target=guard, daemon=True).start()
@@ -20605,6 +22439,7 @@ def main():
                 if load_warning:
                     send(load_warning, sound=True)
                 recover()
+                settle_started()
             except Exception as e:
                 log("recovery failed:", repr(e))
             try:

@@ -13,8 +13,11 @@ Telegram chat. The bot serves exactly one Telegram user.
   clone) and several [chats](#chats) per project; history, export, rename,
   delete; Claude compacts long chats by itself.
 - Reply to a message of the bot to write to its chat ([Replies](#replies)).
-- Finished chats leave the list by themselves; chats unused for 12 hours are
-  deleted automatically (can be switched off).
+- A chat with an unfinished task goes on by itself
+  ([Going on by itself](#going-on-by-itself)).
+- Finished and solved chats leave the list by themselves and are deleted 12
+  hours later (can be switched off).
+- Say `Take #12 into work` and that chat has the task ([Task list](#task-list)).
 - Long work shows the step it is at, and says when it takes longer than planned
   or usual ([Progress](#progress)).
 - Write while a chat is busy: wait, answer now or pass it on at once
@@ -30,6 +33,8 @@ Telegram chat. The bot serves exactly one Telegram user.
   ([Committing](#committing)).
 - Autopilot, off by default: approved tasks start by themselves while your
   limits allow it ([Autopilot](#autopilot)).
+- For who changes the bot itself, one switch
+  ([Developing the bot](#developing-the-bot)).
 - A Git page per project, `.gitignore` templates and scripted tips.
 - Settings for all projects or one, command rules, Git rules.
 - Work settings: helpers and their models, own instructions, profiles.
@@ -118,15 +123,16 @@ Five buttons stay below the chat: `💬 Chats` and `🔔 Needs you`, under them
 stays in the chat, because Telegram drops the buttons together with their
 message. `/start` sends it again if they are ever missing.
 
-`🔔 Needs you (3)` and `💬 Chats (2)` show how many things wait for you and how
-many chats are working right now (no number for none, `99+` above 99).
-`Needs you` is blue and `Chats` green from 1; an app without button colours shows
-none. Telegram cannot change these buttons, so for a new number the message is
-replaced by a silent one, at least 30 seconds after the one before and not while
-you are busy. A new `Needs you` number must hold 20 seconds, a smaller one
-follows about 2 seconds after your answer. When the first chat
-starts or the last one stops working, that must hold 20 seconds; another number
-of working chats follows with the next activity. The message is also replaced
+`🔔 Needs you (3)` shows how many things wait for you (no number for none).
+`💬 Chats (2/4)` shows that 2 chats are working right now and 4 are in the list
+altogether, in all projects (`Chats (0/4)` when none works, no number without
+chats). Numbers above 99 show as `99+`. `Needs you` is blue from 1, `Chats` green
+while a chat works; an app without button colours shows none. Telegram cannot
+change these buttons, so for a new number the message is replaced by a silent
+one, at least 30 seconds after the one before and not while you are busy. A new
+`Needs you` number or a longer list must hold 20 seconds; a smaller `Needs you`
+number or a shorter list follows after about 2 seconds. A new number of
+working chats must hold 20 seconds too. The message is also replaced
 after 40 hours, while Telegram still lets the bot delete it. With tidy chat off
 there are no numbers and colours, because the old lines would stay.
 
@@ -134,17 +140,20 @@ Everything else is one menu message with buttons under it. A tap edits it in
 place, `⬅️ Back` returns to where you came from.
 
 - **Menu:** how many chats are running and the limits; `🗺 Progress`, `📁 Projects`,
-  `🌙 Autopilot`, `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. It names no
+  `🌙 Autopilot: off` (or `on`, `paused`), `⏰ Later`, `📊 Usage`, `⚙️ Settings`, `ℹ️ Help`. It names no
   single chat and has no Stop button: stop in the chat itself, under its work
   message, or with `/stop`.
 - **🔔 Needs you:** open requests and questions (also those with answer
   buttons), plans to approve, tasks to check or commit (one commit per project),
   kept messages, offers, interrupted chats (the entry only opens the chat) and a
-  waiting update. These are counted. Ideas and versions that can be closed are
+  waiting update, chats that asked you something without buttons, chats of a
+  task that wait for you or need a
+  `▶️ Continue`, and tasks in progress without a chat. These are counted. Stopped
+  chats, chats that go on after the limit or after a bot update, ideas and versions that can be closed are
   listed last as `Can wait`; commits that wait for blocked hours are named
   below. A tap on a question sends it again at the bottom. The open menu and
   this page update themselves, silently.
-- **💬 Chats:** grouped by project, the most recently used project first, 6 a
+- **💬 Chats:** what each chat does or waits for ([icons](#chats)), grouped by project, the most recently used project first, 6 a
   page. **➕ New:** pick a project, then write.
 - **A chat:** its state (while it works also the
   [status line](#progress)) and last exchange; what applies of `▶️ Continue`,
@@ -299,35 +308,79 @@ the active project; opening a project changes nothing.
 Opening a chat shows its state (working, waiting for your answer, queued, paused
 by a usage limit, interrupted or idle), your last message and Claude's last
 answer, both shortened (`📜 History` shows more). Open questions of a working
-chat move below it. In lists `⏳` marks a working chat, `❓` one that needs you,
-`✅` the active one and `💬` any other; a chat of a task also shows its number
-and status. A working chat that is overdue also shows `no signal` and the
-minutes. Lists are grouped by project; in each project working chats come
-first, then those that need you, and lines below count them.
+chat move below it.
 
-A chat that stands still says why, in lists and on its page: `❓` it needs you
-(your answer, a look at a result, your commit tap, your OK to a plan, a word
-about a file, `Continue` after an interruption), `⏸` it waits (its place in
-line, the usage limit, a commit, a task check, the bot update) or `⏳` work goes
-on in the background.
+`💬 Chats` says at the top until when a usage limit holds the chats, how many
+work, need you, go on by themselves (and from when) and are inactive. Each chat
+has the icon of its state, the reason or time, its task and title; the folded
+part has a line about each. The open page follows changes silently. Chats are
+grouped by project; in each those that work come first, then those that need
+you, those that go on by themselves, the rest.
+
+- Working: `⏳` works, `📝` plans, `🧪` a task check, `🌀` work in the background.
+- Needs you, does not start by itself: `❓` your answer, `🙋` something only you
+  can do, `👀` look at a result, `📋` your OK to a plan, `💾` your commit tap,
+  `🔌` interrupted, `▶️` tap Continue (from before the update, or "Go on by
+  itself" is off), `⚠️` trouble (failed, tried twice, no signal).
+- Goes on by itself: `⏸` after the usage limit, `🚦` when a place is free, `🔜`
+  soon, `🔒` commit at the end of the locked hours, `⏰` a message for later, `🔄`
+  after the bot update, `🌙` the autopilot.
+- Rests: `⛔` you stopped it, `💤` inactive, `✅` finished, leaves the list.
+
+Times are the earliest: after a limit the chats start one after another. If only
+fewer chats are allowed at once, the chat names that limit and its reset (no time
+if it is unknown); `▶️ Continue` in the chat starts it before that. A chat that
+works but is overdue shows `no signal` and the minutes.
 
 `➕ New` asks for the project (with only one it starts at once). A message, file
 or voice message sent while no chat is open is kept until you choose the project,
 then sent there; `✖️ Don't send` drops it.
 
-A finished chat leaves the list: one of a task once the task is done or dropped,
-one without a task after 2 hours without use (also the active one; your next
-message then goes where it belongs or starts a new chat). It never leaves while
-something of it is open, such as a question, a waiting or later message or a
-usage pause. A reply to its messages brings it back; so does reopening its task.
-An opened chat stays at least 10 minutes.
+A new chat shows up to five tasks nobody has: `▶️` starts at once, `📋` opens the
+plan, `💡` starts the planning. Or just write what Claude should do.
 
-Auto-delete (on by default) removes chats unused for 12 hours together with their
-history, without a message. Running chats and chats with queued or later messages
-are kept, as are chats of open task checks. Chats of finished tasks leave the
-list and go 12 hours later in any case. Switched off, chats without a task stay
-in the list. After the update that added this, and after switching it on again,
-nothing is deleted for 12 hours.
+A chat leaves the list:
+
+- with a task, once the task is done or dropped;
+- solved (Claude says everything is finished and nothing is left to commit, or
+  it asks for the commit), after 30 minutes without use; an open commit card
+  keeps the chat;
+- empty, after 10 minutes, also the open one (not while you type or upload there,
+  or within 10 minutes after you used one of its pages);
+- others without a task, and chats of ideas or paused tasks, after 2 hours.
+
+It never leaves while something of it is open or waits for you, such as a
+question (with or without buttons), a plan to approve, a task in progress, a
+waiting or later message or a usage pause. A reply to its messages brings it
+back. An opened chat stays at least 10 minutes.
+
+`💬 Chats` → `📦 Closed` lists what left the list; a tap brings a chat back.
+
+Auto-delete (on by default) removes a chat with its history 12 hours after it
+left the list, without a message. Chats that are still listed are not deleted.
+Switched off, only chats of done or dropped tasks leave and are deleted. After
+the update that added this, and after switching it on again, nothing is deleted
+for 12 hours.
+
+## Going on by itself
+
+A chat whose task is in progress goes on without a message from you, at most
+twice without a finished plan step; after that it is listed in Needs you with
+`▶️ Continue`. The setting `Go on by itself` (common or per project, under
+`Long tasks`) switches it off.
+
+It does not go on while something in the chat already waits or runs, after you
+stopped it, after an error or time limit, while it asks you something, while a
+commit card waits for your tap, while it waits for a bot update, near a usage
+limit, or with the autopilot. Messages you sent come first.
+
+If Claude cannot go on without you, it ends with `[[wait: what you have to
+do]]`. You see `🙋 Waits for you: ...`; tap `✅ Done, go on` when it is done.
+While it waits for you, no commit is asked for.
+
+A task in progress whose chat is gone is listed as `❓ No chat`: mark it
+`Already done`, `Continue in a new chat`, or `Still open` (asked again once the
+task changes).
 
 ## .gitignore
 
@@ -374,6 +427,9 @@ messages keep a short last line, further parts of a card only lose buttons.
 `📁 Projects` → project → `⚙️ Settings`. It lists what differs from the
 common settings; in its groups `📌` marks a value only this project has.
 `Use the common value` and `Reset all to common` go back.
+
+`Chats` → `This bot` appears only if a project holds the sources of this bot
+([Developing the bot](#developing-the-bot)).
 
 `Chats` → `Long tasks` holds `Chat without a signal` (`restart it` or
 `only tell me`, see [Progress](#progress)) and `Longest task time`.
@@ -462,6 +518,12 @@ of a project in `.claude/ROADMAP.json`. The order of the versions is the order o
 work. If Git does not ignore the file, the screen warns and offers to fix
 `.gitignore`; it is never changed silently.
 
+- Write or say `Take #12 into work` (also German, such as `Nimm #12 in Arbeit`,
+  or Russian): this chat gets the task. An approved plan starts, an idea is
+  planned here, a plan you have not approved is shown for your tap. A busy chat
+  reserves the task and starts it when its work ends (`Stop` drops it). Only a
+  message that is nothing but this order counts; anything more goes to Claude.
+- Planning and work stay in the same chat, and a task belongs to one chat only.
 - `➕ Add`: the first line is the title, more lines describe the task.
 - `📝 Plan now`: Claude reads the code, asks what it cannot find out and saves a
   plan (goal, done when, steps). Meanwhile the chat cannot edit files.
@@ -500,8 +562,11 @@ work. If Git does not ignore the file, the screen warns and offers to fix
   the chat page and the progress message.
 - The plan's steps are counted only as Claude records them (`note ID --step N`);
   nothing is guessed. The progress message and the answers of a task chat end
-  with `#14 · step 3 of 12 · tasks 10 of 17` (done of all tasks without
-  dropped ones; no step recorded: that part is missing). Requests show the step
+  with the task's title (`Task: …`, while planning `Plan: …`, while checking
+  `Check: …`), cut to one line. Below an answer the next line says how far it
+  is: `3 of 9 steps done · project · 5 min 49 s` (no step recorded: that part
+  is missing). The chat's name is there only if you gave it with `Rename`.
+  `Details` names the task in full with its number. Requests show the step
   too. A new task chat starts with what the task is, what happens now and next.
 - While a check runs the bot may say `Usually about 3 min`: only with at least
   10 successful checks that took similar times. Tasks get no time estimate.
@@ -624,11 +689,12 @@ without such a server nothing changes.
   [commit card](#committing). The bot never commits or pushes itself.
 - **Closing:** the chat of a finished task leaves the list, unless something of
   it is still open. If only answer buttons keep it, it leaves once they are
-  gone or after 12 hours without use. A reply to its messages, or any other use,
-  brings it back.
+  gone or after 12 hours without use. A reply to its messages, `📦 Closed`, or
+  any other use brings it back.
   `❌ Something is wrong` on the done message restarts the work; a plain reply
   does not.
-- **Ideas:** Claude may suggest up to 2 per run (for this project or this bot);
+- **Ideas:** Claude may suggest up to 2 per run (for this project; for the bot
+  itself only with [`I develop this bot`](#developing-the-bot));
   `➕ Add` records one, `✖️ No` blocks it for 90 days.
 
 ## Committing
@@ -657,8 +723,14 @@ fit, the card says how many more there are, adds `🌿 Git` and its button reads
 ## Autopilot
 
 Off until you switch it on for a project (`🌙 Autopilot`, or Settings of the
-project). It never works on this bot's own project. Turning it on lists the
-tasks that will start.
+project). Turning it on lists the tasks that will start.
+
+The page says first where it is on (`Off in all projects`, or `On:` and the
+names). A project has a button if the autopilot can work there. The others are
+named below with the reason: `no Git`, `own task list`, `cannot be read` or the
+bot itself ([Developing the bot](#developing-the-bot)). A project that is
+switched on but cannot work keeps a `⚠️` button, to switch it off. The menu
+button shows `off`, `on` or `paused`.
 
 **What starts:** an approved plan of the current version (move it to a later
 version to hold it back), one unattended run at a time, only in a Git project
@@ -858,11 +930,12 @@ counts for whoever chose the chat: a rule or the model.
 
 A review is one short Sonnet call without tools. It reads only these numbers
 (with the model names), no texts or project names, and may offer at most 2 ideas
-for the bot; this needs the bot's own repository as a project
-(`rpi-tg-claude-bot`) without a tracker of its own. Nothing is added or started
-without your tap. It starts in two ways:
+for the bot. It needs `I develop this bot` to be on
+([Developing the bot](#developing-the-bot)) and the bot's project without a
+tracker of its own. Nothing is added or started without your tap. It starts in
+two ways:
 
-- `Weekly self-review` (Settings → Chats, common, off by default): at most once
+- `Weekly self-review` (Settings → Chats → This bot, common, off by default): at most once
   a week, after 30 new runs, when the limits allow it and the autopilot has
   nothing to start. It stays silent if there is nothing new.
 - `Review now` on the statistics page: at once, whatever the setting says. It
@@ -873,6 +946,31 @@ without your tap. It starts in two ways:
 
 A chat working on a task that came from an idea cannot suggest further ideas for
 the bot.
+
+## Developing the bot
+
+Only for who changes this bot. `Settings` → `Chats` → `This bot` →
+`I develop this bot` (common, off by default, no update switches it on). The
+page exists if a project holds the sources (`system/claudebot-update` and
+`bot/bot.py`), under any folder name. While it is on:
+
+- Claude may suggest ideas about the bot from any project,
+- the weekly self-review and `Review now` exist,
+- the autopilot may be switched on for the bot's project. It cannot commit, push
+  or update there. It also cannot use `pkill`, `killall` or `systemctl`, nor edit
+  `system/` and `install.sh`, which you run as root. Look at the changes before
+  you install them.
+
+Switching it off ends the autopilot's work on the bot at once; checked work can
+still be committed. Both directions switch the autopilot of the bot's project
+off.
+
+A copy of the bot that is being developed cannot use the task list of the chat
+it is started from: the tools refuse a `bot.py` other than the running one.
+
+**Known limits:** these locks are rules, not a sandbox. A script or a shell
+redirect gets past them, and the same user can stop the live bot by its process
+number.
 
 ## Usage limits
 

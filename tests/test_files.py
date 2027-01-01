@@ -73,6 +73,7 @@ PURE_ACCESS = {    # the part that is also run as a tool, in Claude's shell
     "roadmap_store": ("open os.open os.path.lexists os.replace os.unlink tempfile.mkstemp",
                       "the approvals, and the tool's writes"),
     "approvals_set": (".mkdir", "the state folder"),
+    "foreign_copy": ("os.path.realpath", "compares the two copies of the bot"),
     "roadmap_folder": (".exists .is_dir", "the tool looks for its project"),
 }
 BOT_ACCESS = {
@@ -701,7 +702,8 @@ class FileLossInProcessTests(FileCase, unittest.TestCase):
     def old_chats(self, count):
         bot = self.bot
         ids = [sid_of(n) for n in range(1, count + 1)]
-        bot.state.update(sessions={s: session("demo", 1) for s in ids}, cleanup_since=1)
+        # Left the list long ago: only such a chat can be deleted (#113).
+        bot.state.update(sessions={s: session("demo", 1, closed=1) for s in ids}, cleanup_since=1)
         folder = bot.TRANSCRIPTS / "x"
         folder.mkdir(parents=True, exist_ok=True)
         for sid in ids:
@@ -721,6 +723,8 @@ class FileLossInProcessTests(FileCase, unittest.TestCase):
         job = {"id": "j", "sid": chat, "at": time.time() + 3600, "prompt": "x", "kind": "user"}
         bot.state["jobs"] = [job]
         bot.state["audit_seen"] = {"demo": {"tasks": {}}, "gone": {"tasks": {}}}
+        listed = sid_of(9)    # still in the list: nothing may close it
+        bot.state["sessions"][listed] = session("demo", 1)
         patch = self.missing()
         for step in (bot.cleanup_sessions, bot.sweep_sessions, bot.task_step, bot.start_due_jobs, bot.audit_scan):
             bot.last_cleanup = -1e9
@@ -728,8 +732,8 @@ class FileLossInProcessTests(FileCase, unittest.TestCase):
                 step()
             except OSError:    # the scheduler goes on after it
                 pass
-        self.assertEqual(set(bot.state["sessions"]), {chat, checked, offered})
-        self.assertFalse([s for s in bot.state["sessions"].values() if s.get("closed")])
+        self.assertEqual(set(bot.state["sessions"]), {chat, checked, offered, listed})
+        self.assertNotIn("closed", bot.state["sessions"][listed])
         self.assertTrue(all(p.read_text() == "talk" for p in paths))
         self.assertEqual((list(bot.state["checks"]), list(bot.state["offers"]), bot.state["jobs"]),
                          ([cid], ["o"], [job]))
@@ -738,7 +742,7 @@ class FileLossInProcessTests(FileCase, unittest.TestCase):
         bot.state["jobs"] = []
         bot.last_cleanup = -1e9
         bot.cleanup_sessions()    # the chats that nothing holds go now
-        self.assertEqual(set(bot.state["sessions"]), {checked})    # an offer does not hold a chat
+        self.assertEqual(set(bot.state["sessions"]), {checked, listed})    # an offer does not hold a chat
         self.assertFalse(paths[0].exists())
         bot.audit_scan()
         self.assertNotIn("gone", bot.state["audit_seen"])

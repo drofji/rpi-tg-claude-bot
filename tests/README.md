@@ -57,7 +57,10 @@ python3 -m unittest discover -s tests
   prompt, `roadmapplan:ID`, `roadmapdone:ID`, `taskdone:ID`, `tasknow`, `suggest`
   and `verdict:ID:ok|bad|see` make `fake_claude.py` call the
   real `bot.py --roadmap`, `termsubmit` the real `bot.py --termbot submit`,
-  `offerprojects` the real `bot.py --projects offer`.
+  `offerprojects` the real `bot.py --projects offer`. They call the `bot.py` in
+  `BOT_TOOL`, as Claude does, since the tools of another copy refuse.
+  `test_bot.py` drops the variables of a chat of the bot (`ROADMAP_DIR`,
+  `BOT_SOCKET`, `BOT_TOOL` and so on) when it is loaded.
   `init.json` (tools and MCP servers) is sent as the init event; `earlycompact`
   and `autocompact` report a compaction before or after the first answer.
 - The bot writes `state.json`, `context.json`, `runs.jsonl` and `outbox.json`
@@ -68,8 +71,13 @@ python3 -m unittest discover -s tests
   `route.json` (part of the text to targets; `error`: models that fail; `slow`).
 - Statistics, self-review and no chains of ideas: `LearningTests` (in process,
   the model call is replaced; no real review was ever run).
-- Finished chats leaving the list, their order and labels: `SweepTests` (in
-  process).
+- Finished chats leaving the list, their times, order and labels: `SweepTests` (in
+  process). `DoneMarkerTests` and `OverTests` (`[[done]]`, questions without
+  buttons), `SolvedErrorTests` (Git cannot be read), `ClosedPageTests`.
+- Taking a task: `TakeTaskTests`, `TakeOrderPureTests`, `TakeMessageTests`,
+  `PilotHolderTests` (in process), `TakeNowTests`, `PlannerChatTests` and
+  `NewChatPageTests` (real processes). In a prompt `taskstart:ID` and
+  `taskadd:TITLE` make `fake_claude.py` call the task tool.
 - Usage gate: `LimitPauseTests` and `LimitGateTests` (in process, exact times). In
   a prompt `usage98`, `usage99`, `week99` and `full99` make `fake_claude.py`
   report those shares of the windows.
@@ -77,6 +85,13 @@ python3 -m unittest discover -s tests
   overtaken or interrupted. In a prompt `limitnow` and `limitopen` refuse the run
   with and without a reset time, `limitearly` before the transcript is written;
   `chatty` writes a long transcript.
+- Going on by itself: `TurnPureTests`, `WaitMarkerTests`, `GoOnTests`,
+  `GoOnRaceTests`, `GoOnRestartTests`, `GoOnCommitTests`, `TurnShownTests`,
+  `GoneChatTests`. `answers.txt` holds one answer per run of `fake_claude.py`.
+  Test bots use `GO_EVERY=3600`; tests of something else switch `goeson` off
+  (`stay_still`).
+- Chats page: `LookTests` (one icon per state), `RestEndTests`, `ChatPageTests`
+  (whole pages with a fixed clock); its refresh is in `RefreshTests`.
 - Signs of life: `PulseTests`, `PulseLineTests`, `StatusLineTests`, `FamilyTests`
   and `StopFamilyTests` (real processes), `HangTests`, `HangRaceTests`,
   `HangCommitTests`, `HangCheckTests`, `HangPilotTests` (`HANG_FACTOR=0.002`,
@@ -136,7 +151,7 @@ python3 -m unittest discover -s tests
 
 - Autopilot: `PilotPureTests` (reserves, costs, what never starts, denied
   commands) and `PilotCase` (`PILOT_EVERY=0.2`, `PILOT_NIGHT=off`, prefilled
-  usage and `week_use`). `fake_claude.py`: `writefile:NAME`, `needperm`,
+  usage and `week_use`). `fake_claude.py`: `errored` (the answer is an error result), `writefile:NAME`, `needperm`,
   `needask`, `gatecheck` (the check waits for the file `release`). That the real
   CLI applies the deny rules and hook as tested is not covered; the usage field
   `isUsingOverage` is unverified.

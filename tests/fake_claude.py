@@ -10,7 +10,8 @@ import time
 from pathlib import Path
 
 # The real bot.py as a tool; the tests hand over its compiled code, as compiling takes most of a start.
-BOT = str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
+# As Claude does it: the tool of the bot that runs the chat (a test may run a copy).
+BOT = os.environ.get("BOT_TOOL") or str(Path(__file__).resolve().parent.parent / "bot" / "bot.py")
 RUN_CODE = """import marshal, sys
 code, sys.argv = sys.argv[1], sys.argv[2:]
 with open(code, "rb") as f:
@@ -84,6 +85,14 @@ def told(text):
 
 prompt = json.loads(next_line())["message"]["content"]
 words = told(prompt)
+# answers.txt: a JSON list, one answer for each run in turn. Its words also count like those of the prompt.
+queued_answers, answer = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answers.txt"), None
+if queued_answers.exists() and not words.startswith(("Check task", "Report the verdict", "The user tapped: commit")):
+    left = json.loads(queued_answers.read_text())
+    if left:
+        answer = left.pop(0)
+        queued_answers.write_text(json.dumps(left))
+        words = f"{words}\n{answer}"
 sid = args[args.index("--resume" if "--resume" in args else "--session-id") + 1]
 with open(os.environ["FAKE_CLAUDE_LOG"], "a") as log:
     log.write(json.dumps({"args": args, "prompt": prompt, "env": sorted(os.environ),
@@ -261,6 +270,10 @@ if "offerprojects" in words.split():
         with open(box / "offer.log", "a") as log:
             log.write(json.dumps([ran.returncode, ran.stdout.strip(), os.environ.get("BOT_KEY")]) + "\n")
 for word in words.split():
+    # taskadd:TITLE adds a task through the real tool, in the order of the words with roadmapplan.
+    if word.startswith("taskadd:"):
+        subprocess.run([*BOT_TOOL, "--roadmap", "add"], text=True, capture_output=True,
+                       input=json.dumps({"title": word.split(":", 1)[1], "distinct": True}))
     # roadmapplan:ID and roadmapdone:ID call the real tool, as Claude would.
     if word.startswith(("roadmapplan:", "roadmapdone:")):
         kind, ident = word.split(":")
@@ -270,7 +283,7 @@ for word in words.split():
                            input=json.dumps({"goal": "Goal", "acceptance": ["works"], "steps": ["do it"]}))
         else:
             subprocess.run(command + ["done", ident, "--result", "done"], check=True, capture_output=True)
-# taskdone:ID, tasknow (tasknow.json), suggest (suggest.json, one per line) and verdict:ID:ok|bad|see call
+# taskdone:ID, taskstart:ID, tasknow (tasknow.json), suggest (suggest.json, one per line) and verdict:ID:ok|bad|see call
 # the real tool; verdicts.txt overrides the kind of the next verdicts. All results go to task.log.
 def tool(command, given=None):
     ran = subprocess.run([*BOT_TOOL, "--roadmap", *command], input=given, text=True,
@@ -287,8 +300,13 @@ for word in words.split():
     elif word == "suggest":
         for given in (box / "suggest.json").read_text().splitlines():
             tool(["suggest"], given)
+    elif word.startswith("notestep:"):
+        _, ident, step = word.split(":")
+        tool(["note", ident, "--step", step], "step done")
     elif word.startswith("taskdone:"):
         tool(["done", word.split(":")[1], "--result", "shipped"])
+    elif word.startswith("taskstart:"):
+        tool(["start", word.split(":")[1]])
     elif word.startswith("verdict:"):
         _, ident, kind = word.split(":")
         queued = box / "verdicts.txt"
@@ -520,14 +538,15 @@ if "endless" in words:
     sys.exit(0)
 if words.startswith("/compact") or "autocompact" in words:
     emit(type="system", subtype="compact_boundary", compact_metadata={"pre_tokens": 5})
-# "scripted …" answers with the text a test put into answer.txt.
+# "scripted …" answers with the text a test put into answer.txt; with "errored" as an error result.
 script = Path(os.environ["FAKE_CLAUDE_LOG"]).with_name("answer.txt")
 if "mutelate" in words.split():    # silent just before the answer
     done("t0")
     wait_for("speak")
 total = script.with_name("total.txt")    # the running total of the chat, if a test sets one
-emit(type="result", is_error=False,
-     result=script.read_text() if words.startswith("scripted") else f"answer to {words}{read_too}",
+emit(type="result", is_error="errored" in words.split(),
+     result=answer if answer is not None
+     else script.read_text() if words.startswith("scripted") else f"answer to {words}{read_too}",
      **({"num_turns": 2, "total_cost_usd": 0.25, "usage": {"input_tokens": 3, "output_tokens": 7}}
         if "cost" in words.split() else {}),
      **({"total_cost_usd": float(total.read_text())} if total.exists() else {}),

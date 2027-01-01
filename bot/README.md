@@ -50,12 +50,12 @@ In `$STATE_DIRECTORY` (default `~/.claudebot`):
   the commit run, `mute` (time of the last signal of a commit or check run that
   was ended as silent)), `pilot` (`paused`, `run` (with `mutes`, restarts for
   silence), `trees`: project to its
-  own uncommitted files, `skip`, `fails`, `report`, `digest`), `week_use` (day to
+  own uncommitted files, `skip`, `fails`, `report`, `digest`; `run` has `own` if it works on the bot), `week_use` (day to
   points of the weekly limit, 20 days), `active_at`, `suggestions` (ideas of Claude, 90 days), `styles`, `style`, `progress`, `input`, `whatsnew`,
   `limit_pause` (window, or `hit` for a refused run, to its reset time),
   `tidy` (tidy chat, default on), `carrier`, `carrier_parts`, `level` (only written
   so that a rollback works), `keys` (texts of earlier keyboards), `kb` (version of
-  the fixed buttons), `kb_shown` (numbers on them: needs you, working chats,
+  the fixed buttons), `kb_shown` (numbers on them: needs you, working chats, listed chats,
   tidy), `carrier_old` (replaced keyboard messages still to be deleted),
   `carrier_at` (when the keyboard was sent), `nostyle_keys`, `menu`
   and `notice` (message ids of the only menu and remark), `pages` (ids of the last 50 menu messages: only these are edited by a
@@ -261,6 +261,22 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
 
 ## Behaviour
 
+- Developer switch: setting `develop` (common only), read by `develop_on()`
+  before any look at the disk. `is_bot_source()` and `own_project()` find the
+  sources, `is_bot()` is the wider check (name or updater file) behind
+  `pilot_never()`. `setting_offered()` decides what a settings page holds
+  (`develop` and `review` on the page `dev`); `set_develop()` removes the stored
+  autopilot values of the bot's folders (before switching on, after switching
+  off). Ideas about the bot (`SELF_RULE`, `tool_suggest`) and the review
+  (`review_target()`) need it.
+- A run gets `BOT_TOOL`, the real path of the running `bot.py`; `foreign_copy()`
+  makes the tools (`--roadmap`, `--termbot`, `--projects`) of any other copy
+  refuse.
+- Autopilot page: `pilot_view()` (disk, never under the lock) gives per project
+  why it cannot be used and whether it is on; `pilot_label()` (state only) is
+  the `off`/`on`/`paused` of the menu button. The run in `state["pilot"]` has
+  `own` (it works on the bot; missing = no), so ending it needs no disk.
+  Unattended runs there get further deny rules (`compile_rules`).
 - Autopilot (section `Autopilot` of `bot.py`, setting `autopilot`, per project
   only): `pilot_tick` (scheduler, `PILOT_EVERY`, own thread, one at a time) drives
   `state["pilot"]["run"]`; `pilot_gate` checks limits, `pilot_blocked` the project.
@@ -366,12 +382,41 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   slash command, only with the same prompt style, at most 20000 characters.
 - Every 10 minutes, if switched on, chats unused for 12 hours are deleted
   with their transcript. Chats that are running or have queued or scheduled
-  messages are kept.
+  messages, or a task in progress (or unreadable), are kept.
+- Going on by itself: `whose_turn` (pure) says who moves next, from the `turn`
+  of the task binding (`ended`, `n`, `step`, `halt`, `wait`). `go_on` starts a
+  job of kind `go`, at most `GO_MOST` times without a new finished step, called
+  after a run, after a commit card and by `go_tick` (every `GO_EVERY` seconds).
+  `turn_case` is shared with the pages; `turn_needs`, `chat_moves` (a fact of
+  `why_waits`, the only source of the words) and the chat
+  buttons show the result, `go_tapped` is the button. `[[wait: ...]]` is read by
+  `split_wait`. A task in progress without a chat: `rmi`, `rmin`, `rmj:...:open`.
 - `sweep_sessions` takes finished chats off the list (`session_state`): task done
-  or dropped, or no task and idle for 2 hours with auto-delete on. Everything
-  that can wait in a chat must be part of `session_open`. It runs after each run,
-  with the task checks and after a task is finished or dropped by a button, and
-  brings back the chats of reopened tasks. Roadmaps are read outside the lock.
+  or dropped, or, with auto-delete on, idle for `rest_age`: 10 minutes if nothing
+  was ever written (`untouched`, also the open chat), 30 minutes if solved
+  (`over`), else 2 hours. Chats of a task in progress or an unreadable list stay,
+  as do those that wait for the user. Everything that can wait in a chat must be
+  part of `session_open`. It runs after each run, with the task checks and after
+  a task is finished or dropped by a button. A closed chat comes back only if its
+  task is in progress or its plan waits and no other chat has it. Roadmaps are
+  read outside the lock.
+- `expired` deletes only what left the list, 12 hours after `closed` (autopilot
+  and check chats: 12 hours unused). `show_closed` (`closed:PAGE`) lists them.
+- `split_done` reads `[[done]]`, asked for only in chats without a task; `over`
+  is set if nothing is asked, refused, offered or left uncommitted (`solved`);
+  `[[commit]]` without a question sets it too, the commit card holds the chat.
+  `ask` marks a question without buttons (`asks_user`, listed in Needs you).
+  Both are removed when the next run starts, except the run after a commit tap.
+  `task["ok"]`: plan approved, not started.
+- Taking a task: `take_order` (pure) recognises the order, `take_message` picks
+  the task and chat, `take_now` starts, plans or reserves (`wants`, started by
+  `take_wanted`, after a restart by `take_all_wanted`). `take_task` gives a task
+  to a chat under the lock `taking` (taken before `lock`): `task_holder` says who
+  has it, `chat_for` picks a chat, another one gets `TaskTaken`. `about` holds
+  the tasks Claude added or planned in a chat. The new chat page is
+  `show_new_chat` with `free_tasks` (`tn:`, `tw:`). The buttons of "Which task?" (`tt:`, `tz:`) go on with the text order: a plan
+  without approval is reserved and gets its card. "Something is wrong" also goes through `take_task`; if another
+  chat has the task by now, the words go there.
 - Decisions of the user are noted in `decided` when they are made (a quiet check
   run: `choices` of its check; a job after a usage limit: `decided`) until a
   "Details" has them.
@@ -396,15 +441,21 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   was sent: new id and old ids (`carrier_old`) are saved together, then
   `drop_old_keyboards` deletes them, also at the next start. No other message carries a reply keyboard, also not from the outbox.
   `keys_lock` lets one at a time be sent; never take it while holding `lock`.
+- State of a chat in lists: `look_of` turns the kind of `why_waits` (or, without
+  a reason, what the chat does) into a key of `LOOKS`: icon, word and group
+  (`works`, `you`, `auto`, `rest`). No other place chooses an icon for a chat.
+  `rest_end` tells when chats that rest go on, `summary_lines` counts the groups,
+  `chats_view` draws the page; its key has no running minutes, so that
+  `refresh_menu` edits an open page only after a real change.
 - Numbers on the keyboard: `renew_keys` (refresher thread) replaces the message.
   A new `Needs you` number must hold `KEYS_SETTLE` (20 s), replacements are
   `KEYS_GAP` (30 s) apart and counts are taken every `KEYS_COUNT` (10 s) at most;
   nothing within `REFRESH_QUIET` of a user action or while input is awaited. A
-  smaller `Needs you` number uses `KEYS_SOON` (2 s) instead of all these times,
-  unless the last replacement failed. The
-  `Chats` number counts chats that work now (`session_state`). A change between
-  none and some must hold `KEYS_CHATS` (20 s), another change of it alone waits
-  for other activity. With tidy chat a message older than `CARRIER_AGE` (40 h)
+  smaller `Needs you` number or list of chats uses `KEYS_SOON` (2 s) instead of
+  all these times, unless the last replacement failed. `Chats` shows
+  working/listed: chats that work now (`session_state`) and all of `chat_list`.
+  A new working number and a longer list must hold `KEYS_CHATS` (20 s). A `kb_shown` of an earlier version (no total) is read with total -1
+  and replaced. With tidy chat a message older than `CARRIER_AGE` (40 h)
   is replaced too, as Telegram may refuse to delete it after 48 h. `button_target`
   accepts a fixed label with any number, current or not; anything else is text.
 - Menu pages are drawn by `show` with inline buttons; `bk:FALLBACK` goes back
@@ -501,7 +552,7 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   every `PUSH_POLL` seconds while something is missing (`git_done`).
 - Needs you: `needs_items` gives what is counted and what can wait. `refresher`
   (own thread, woken by `menu_dirty` from `save`, requests and `menu_tick`)
-  edits an open menu or "Needs you" when its list changed (`refresh_menu`:
+  edits an open menu, "Needs you" or list of chats when its list changed (`refresh_menu`:
   never a new message, `nav` stays). `menu_draw` keeps it apart from `show`;
   never take it while holding `lock`. `ask_again` resends an answer question.
 - `stage` (pure) and `stage_of` (reads the disk, never under the lock) give the
@@ -605,6 +656,6 @@ Claude and other child processes do not get `ALLOWED_USER`,
 `CREDENTIALS_DIRECTORY`, `NOTIFY_SOCKET`, `STATE_DIRECTORY`, `TELEGRAM_API`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
 `ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
-`TOUCH_GRACE`, `COMMIT_DELAY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT`,
+`TOUCH_GRACE`, `COMMIT_DELAY`, `GO_EVERY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT`,
 `AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR`, `BOX_WAIT`, `PASS_GRACE` or
 `REFRESH_*`.
