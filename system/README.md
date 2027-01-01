@@ -42,7 +42,7 @@ The socket takes one line: `check` or `install <40 hex>`. The answer is one JSON
 ## Updating
 
 - Root never executes code from the repository. It copies only the files named in the
-  updater's profile block, as regular files of at most 1 MB, UTF-8 encoded, and
+  updater's profile block, as regular files of at most 4 MB, UTF-8 encoded, and
   compiles them as `nobody` to check the syntax. Optional files (`kb.py`, `box.py`)
   may be absent for the updater; if present, the same checks apply. From 0.32.0
   the bot needs `box.py`.

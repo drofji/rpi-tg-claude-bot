@@ -187,6 +187,18 @@ class UpdaterTest(unittest.TestCase):
         self.write("bot/updates.py", "#" * (up.MAX_FILE + 1))
         self.rejected("too large")
 
+    def test_the_real_files_pass(self):
+        """The bot of this repository can be installed, with room to grow: a higher limit needs a root step."""
+        self.installed_first()
+        files = {}
+        for name in ("bot.py", *(n for n in (*up.FILES, *up.OPTIONAL) if n != "bot.py")):
+            with open(os.path.join(ROOT, "bot", name), encoding="utf-8") as f:
+                files["bot/" + name] = f.read()
+            self.assertLess(len(files["bot/" + name].encode()), up.MAX_FILE * 3 // 4, name)
+        new = self.commit(files=files)
+        self.assertFalse(self.check().get("error"))
+        self.assertEqual(self.updater.status()["candidate"], new)
+
     def test_syntax_error(self):
         self.installed_first()
         self.write("bot/updates.py", "def (:\n")

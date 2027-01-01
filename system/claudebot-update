@@ -35,7 +35,7 @@ WAIT_FOR_IDLE = True            # wait until no Claude task is running
 
 MAIN_FILE = "bot.py"
 HASH = re.compile(r"[0-9a-f]{40}")
-MAX_FILE = 1_000_000
+MAX_FILE = 4_000_000
 MAX_DIFF = 1_000_000
 CHECK_EVERY = 30
 WAIT_LIMIT = 6 * 3600
