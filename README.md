@@ -326,7 +326,8 @@ you, those that go on by themselves, the rest.
 - Goes on by itself: `⏸` after the usage limit, `🚦` when a place is free, `🔜`
   soon, `🔒` commit at the end of the locked hours, `⏰` a message for later, `🔄`
   after the bot update, `🌙` the autopilot.
-- Rests: `⛔` you stopped it, `💤` inactive, `✅` finished, leaves the list.
+- Rests: `⛔` you stopped it, goes on only if you tap Continue, `💤` inactive,
+  `✅` finished, leaves the list.
 
 Times are the earliest: after a limit the chats start one after another. If only
 fewer chats are allowed at once, the chat names that limit and its reset (no time

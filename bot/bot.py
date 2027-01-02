@@ -1547,7 +1547,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.39.2"
+__version__ = "0.39.3"
 REQUIRES_SYSTEM = 2
 
 
@@ -1935,7 +1935,7 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.39.2**
+WHATS_NEW = """**What's new in 0.39.3**
 Progress and tasks agree with Chats.
 Chats: one icon for each state.
 Solved chats leave after 30 minutes.
@@ -12027,11 +12027,11 @@ LOOKS = {kind: Look(icon, word, group) for kinds, icon, word, group in (
 CHAT_GROUPS = ("works", "you", "auto", "rest")    # their order in a project
 # Why the chat of a task stands, by chat_moves(): kind, words, short.
 MOVE_WHY = {"ask": ("user", "Waiting for your answer", "your answer"),
-            "stuck": ("stuck", "Tried twice without a finished step. Tap Continue.", "tried twice"),
-            "failed": ("failed", "The last run failed. Tap Continue.", "failed"),
-            "old": ("open", "Not finished, from before the update. Tap Continue.", "tap Continue"),
-            "off": ("open", '"Go on by itself" is off. Tap Continue.', "tap Continue"),
-            "stopped": ("stopped", "You stopped it", "stopped"),
+            "stuck": ("stuck", "Tried twice without a finished step. Goes on only if you tap Continue.", "tried twice"),
+            "failed": ("failed", "The last run failed. Goes on only if you tap Continue.", "failed"),
+            "old": ("open", "Not finished, from before the update. Goes on only if you tap Continue.", "tap Continue"),
+            "off": ("open", '"Go on by itself" is off. Goes on only if you tap Continue.', "tap Continue"),
+            "stopped": ("stopped", "You stopped it. Goes on only if you tap Continue.", "stopped"),
             "go": ("soon", "Goes on by itself in a minute", "goes on soon"),
             "update": ("update", "Waits for a bot update", "bot update"),
             "commit": ("tap", "Waits for the commit", "commit tap"),
@@ -12119,7 +12119,7 @@ def why_waits(f):
     if f.get("ask"):
         return yours("Waiting for your answer", "your answer")
     if f["interrupted"]:
-        return Why("interrupted", "Interrupted, tap Continue", None, "interrupted")
+        return Why("interrupted", "Interrupted. Goes on only if you tap Continue.", None, "interrupted")
     if f["term"]:
         return yours("Waiting for you in the term bot", "term bot")
     phase = f["phase"]

@@ -13211,7 +13211,7 @@ class PilotPageTests(InProcess, unittest.TestCase):
                 mock.patch.object(bot, "send_keyboard", lambda: True):
             bot.welcome()
         said += sent
-        self.assertIn("What's new in 0.39.2", sent[0])
+        self.assertIn("What's new in 0.39.3", sent[0])
         for text in said:
             for word in ("develop", "review", bot.SUGGEST_ALSO, "This bot"):
                 self.assertNotIn(word.lower(), text.lower())
@@ -14256,7 +14256,7 @@ class WhyWaitsTests(InProcess, unittest.TestCase):
             ({"running": True, "turn": False}, ("background", "In the background", None, "background")),
             ({"running": True}, None),
             ({"reply": True}, ("user", "Waiting for your answer", None, "your answer")),
-            ({"interrupted": True}, ("interrupted", "Interrupted, tap Continue", None, "interrupted")),
+            ({"interrupted": True}, ("interrupted", "Interrupted. Goes on only if you tap Continue.", None, "interrupted")),
             ({"term": True}, ("user", "Waiting for you in the term bot", None, "term bot")),
             ({"phase": "user"}, ("look", "Waiting for you: look at the result", None, "look at it")),
             ({"phase": "stuck"}, ("look", "Waiting for you: the check got stuck", None, "check stuck")),
@@ -14278,9 +14278,9 @@ class WhyWaitsTests(InProcess, unittest.TestCase):
             ({"task": ("rest", "", None, "weekly limit 85%", "")},
              ("limit", "Rests (weekly limit 85%), or tap Continue", None, "rests")),
             ({"task": ("old", "", None, "", "")},
-             ("open", "Not finished, from before the update. Tap Continue.", None, "tap Continue")),
+             ("open", "Not finished, from before the update. Goes on only if you tap Continue.", None, "tap Continue")),
             ({"task": ("off", "", None, "", "")},
-             ("open", '"Go on by itself" is off. Tap Continue.', None, "tap Continue")),
+             ("open", '"Go on by itself" is off. Goes on only if you tap Continue.', None, "tap Continue")),
             ({"task": ("unread", "", None, "", "")},
              ("unread", "The task list cannot be read", None, "not readable")),
             ({"task": ("other", "", None, "", "")}, ("idle", "Another chat has this task", None, "other chat")),
@@ -14570,8 +14570,8 @@ class ChatPageTests(InProcess, unittest.TestCase):
             "\U0001f51c 4 go on by themselves from 15:10",
             "\U0001f4a4 1 inactive, starts only if you write",
             "| \u2753 #117 Icons for the cha\u2026: waiting for your answer",
-            "| \u25b6\ufe0f #17 Progress page for\u2026: not finished, from before the update. Tap Continue.",
-            "| \u26a0\ufe0f #23 Containers for th\u2026: tried twice without a finished step. Tap Continue.",
+            "| \u25b6\ufe0f #17 Progress page for\u2026: not finished, from before the update. Goes on only if you tap Continue.",
+            "| \u26a0\ufe0f #23 Containers for th\u2026: tried twice without a finished step. Goes on only if you tap Continue.",
             "| \u23f8 #112 Chats go on: goes on 15:10 (usage limit) \u00b7 step 3 of 5",
             "| \u23f8 plan #118 Voice replies: goes on 15:10 (usage limit)",
             "| \u23f8 #113 Solved chats close: goes on from 15:10 (usage limit) \u00b7 step 4 of 5",
@@ -19777,6 +19777,13 @@ class TurnShownTests(InProcess, unittest.TestCase):
                 self.assertEqual(len(found), bool(button))
                 self.assertIn(button, "".join(found))
                 self.assertIn(line, getattr(bot.chat_why(sid), "words", ""))
+                if turn in ({"n": 2}, {"halt": "error"}, {"ended": None}, {"halt": "stop"}):
+                    # It never starts by itself: said with what to do, in all three places.
+                    only = "Goes on only if you tap Continue."
+                    with mock.patch.object(bot, "show") as shown:
+                        bot.show_session(sid)
+                    for place in (bot.session_status(sid, time.time()), bot.chats_view()[0], shown.call_args[0][0]):
+                        self.assertIn(only.lower(), " ".join(place.split()).lower())
                 if line:    # one source of reasons: once on the chat page and in the status answer
                     self.assertEqual(bot.session_status(sid, time.time()).count(line), 1)
                 found_states = bot.task_states({"demo"})
@@ -19788,7 +19795,7 @@ class TurnShownTests(InProcess, unittest.TestCase):
     def test_a_running_chat_has_no_reason(self):
         bot = self.bot
         sid = self.chat(halt="stop")
-        self.assertEqual(bot.chat_why(sid).words, "You stopped it")
+        self.assertEqual(bot.chat_why(sid).words, "You stopped it. Goes on only if you tap Continue.")
         bot.running[sid] = None
         self.assertIsNone(bot.chat_why(sid))
 
