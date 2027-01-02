@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -I
 """Prepares the Pi for containers. Started by install.sh from root's clone.
 
-check reads and reports, memory switches the kernel's memory control on.
+check reads and reports, memory switches the kernel's memory control on. ready is check for
+claudebot-docker: there, memory control that is off stops.
 It imports no files of this project and reads no environment variables.
 """
 import contextlib
@@ -23,6 +24,8 @@ PREFIX = "claudebot-"
 TOOLS = {"docker": "docker.io", "nft": "nftables", "git": "git", "setpriv": "util-linux",
          "systemd-run": "systemd"}
 DOCKER = ("/usr/bin/docker", "--host", "unix:///run/docker.sock")
+DROPIN = "etc/systemd/system/claudebot.service.d/container.conf"    # there: containers are on
+INSTALLED = "var/lib/claudebot-docker/installed.json"
 PATHS = ("usr/sbin", "usr/bin", "sbin", "bin")
 CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
 GB = 1 << 30
@@ -276,6 +279,11 @@ def collect(run=command, root="/"):
                                              "{{json .IPAM.Config}}"]), (list, type(None)))
                 facts["subnets"] += [(name, c["Subnet"]) for c in config or [] if c.get("Subnet")]
 
+    facts["contained"] = os.path.lexists(path(DROPIN))
+    date = (parsed(text(INSTALLED), dict) or {}).get("date")
+    found = re.match(r"(\d{4})(\d\d)(\d\d)-", date) if isinstance(date, str) else None
+    facts["since"] = "-".join(found.groups()) if found else None
+
     facts["daemon"] = text("etc/docker/daemon.json")
     facts["defaults"] = text("etc/default/docker") or ""
 
@@ -354,7 +362,8 @@ def report_docker(facts, say):
                  and not (kind == "networks" and n in ("bridge", "host", "none"))]
         if names:
             foreign.append(kind)
-            level = "note" if mapped or kind == "networks" else "stop"
+            # One container (Home Assistant) can be moved along; claudebot-docker checks which.
+            level = "stop" if kind == "containers" and len(names) > 1 and not mapped else "note"
             say(level, "Docker's user mapping would hide these %s: %s" % (kind, some(names)))
     if not foreign:
         say("ok", "nothing else in Docker")
@@ -384,7 +393,7 @@ def report_daemon(facts, say):
         say("note", "members of the group docker: " + some(others))
 
 
-def report_memory(facts, say):
+def report_memory(facts, say, strict=False):
     for place, free in facts["free"].items():
         if free is None:
             say("stop", "cannot read the free space at " + place)
@@ -397,7 +406,12 @@ def report_memory(facts, say):
     elif enabled(facts["booted"].split()):
         say("stop", "memory control: this kernel ignores " + WORD)
     elif enabled((facts["cmdline"] or "").split()):
-        say("note", "memory control is off until you reboot")
+        if strict:
+            say("stop", "memory control is off, type: sudo reboot")
+        else:
+            say("note", "memory control is off until you reboot")
+    elif strict:
+        say("stop", "memory control is off, type: sudo sh /root/claude/install.sh memory, then sudo reboot")
     else:
         say("note", "memory control is off: type install.sh memory")
     if facts["ram"] is None or facts["ram"] < 7500:
@@ -464,13 +478,15 @@ def report_users(facts, say):
                 say("stop", "/etc/%s: the range of %s holds users: %s" % (kind, name[:30], some(inside)))
 
 
-def report(facts):
+def report(facts, strict=False):
     lines = []
 
     def say(level, text):
         lines.append((level, text))
 
-    say("note", "containers cannot be switched on in this version yet")
+    since = facts.get("since")
+    say("note", "containers: " + ("off" if not facts.get("contained") else
+                                  "on since " + since if since else "on"))
     if facts["machine"] not in ("aarch64", "x86_64"):
         say("stop", "processor %s is not supported" % facts["machine"])
     if not facts["cgroup2"]:
@@ -482,14 +498,14 @@ def report(facts):
             say("stop", "%s is missing (package %s)" % (name, package))
     report_docker(facts, say)
     report_daemon(facts, say)
-    report_memory(facts, say)
+    report_memory(facts, say, strict)
     report_networks(facts, say)
     report_users(facts, say)
     return lines
 
 
-def check(facts):
-    lines = report(facts)
+def check(facts, strict=False):
+    lines = report(facts, strict)
     for level, text in lines:
         print("%-6s%s" % (level, text))
     stops = sum(level == "stop" for level, _ in lines)
@@ -500,12 +516,12 @@ def check(facts):
 
 def main(argv):
     try:
-        if argv == ["check"]:
-            return check(collect())
+        if argv in (["check"], ["ready"]):
+            return check(collect(), argv == ["ready"])
         if argv in (["memory"], ["memory", "undo"]):
             memory(len(argv) == 2)
             return 0
-        raise Refused("use: check, memory, memory undo")
+        raise Refused("use: check, ready, memory, memory undo")
     except (Refused, OSError) as error:
         print("Error: %s" % error, file=sys.stderr)
         return 1

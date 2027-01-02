@@ -1358,6 +1358,11 @@ def roadmap_run(args, environ):
         task = roadmap_find(data, rest[0])
         print(roadmap_line(task))
         approved = roadmap_approved(data, task, approvals)
+        if not approvals and environ.get("BOT_SOCKET") and environ.get("BOT_KEY"):    # only the bot has them
+            message = {"op": "task-approved", "id": task["id"], "digest": roadmap_digest(task),
+                       "key": environ["BOT_KEY"]}
+            done, answer = termbot_call(environ["BOT_SOCKET"], json.dumps(message).encode() + b"\n", 10)
+            approved = bool(done) and answer.get("ok") is True and answer.get("text") == "yes"
         shown = {k: task[k] for k in ("text", "plan", "result", "history", "notes", "terms", "areas") if k in task}
         print(json.dumps({**shown, "approved": approved}, indent=1, ensure_ascii=False))
     elif command == "close-check":
@@ -1547,7 +1552,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--projects"]:
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import updates  # noqa: E402
 
-__version__ = "0.39.3"
+__version__ = "0.40.0"
 REQUIRES_SYSTEM = 2
 
 
@@ -1569,13 +1574,17 @@ APPROVALS_FILE = STATE_DIR / "roadmap.json"    # the plans the user approved
 CONTEXT_FILE = STATE_DIR / "context.json"    # which session a message belongs to, short notes on sessions
 RUNS_FILE = STATE_DIR / "runs.jsonl"    # one line per run, numbers only
 TERMBOT_SOCKET = os.environ.get("TERMBOT_SOCKET") or "/run/termbot-approval.sock"    # the term bot
-BOT_SOCKET = str(STATE_DIR / "bot.sock")    # our own, for the tools in Claude's shell
+RUN = os.environ.get("CLAUDEBOT_RUN")    # set by "install.sh docker": kb.py and box.py run in containers
+CLAUDE_UID = int(os.environ["CLAUDEBOT_CLAUDE_UID"]) if RUN else None    # of box.py, as the host sees it
+SHARED = Path(RUN, "bot") if RUN else STATE_DIR    # sockets for Claude's side
+SOCKET_MODE = 0o660 if RUN else 0o600
+BOT_SOCKET, BOX_SOCKET = str(SHARED / "bot.sock"), str(SHARED / "box.sock")    # ours: for Claude's tools, box.py
 BOT_PATH = os.path.realpath(__file__)    # a tool of another copy refuses to work for a run of this one
 KB_FILE = Path(os.path.realpath(__file__)).parent / "kb.py"    # the knowledge service, a program of its own
 KB_DIR = STATE_DIR / "kb"
-KB_ADMIN, KB_RUN = str(KB_DIR / "admin.sock"), str(KB_DIR / "run.sock")    # for the bot, for Claude's tools
+KB_ADMIN, KB_RUN = (f"{RUN}/admin/admin.sock", f"{RUN}/kb/run.sock") if RUN \
+    else (str(KB_DIR / "admin.sock"), str(KB_DIR / "run.sock"))    # for the bot, for Claude's tools
 BOX_FILE = Path(os.path.realpath(__file__)).parent / "box.py"    # starts all programs, a program of its own
-BOX_SOCKET = str(STATE_DIR / "box.sock")
 TRANSCRIPTS = HOME / ".claude" / "projects"
 TRANSCRIPT_FOLDERS = 5000    # more are not searched
 CLAUDE = os.environ.get("CLAUDE_BIN") or "claude"
@@ -1614,7 +1623,8 @@ KB_LOST = "the knowledge service is not reachable"
 BOX_MESSAGE = 256 * 1024                  # bytes of one message to or from box.py
 BOX_LIMIT = 60.0                          # no answer for this long: it hangs and is replaced
 BOX_WAIT = number("BOX_WAIT", 20.0)       # a start waits this long for box.py
-BOX_DELAYS = (0.2, 1, 5, 30)              # before a lost one starts again
+BOX_DELAYS = (0.2, 1, 2, 5) if RUN else (0.2, 1, 5, 30)    # before a lost one starts again
+BOX_TELL = number("BOX_TELL", 180.0)      # RUN: so long without box.py, then the user is told
 BOX_SETTLED = 60.0                        # alive this long: the next loss counts as the first
 BOX_HELLO = 5.0                           # main() waits this long for the first answer
 FILE_MAX = 64 * 1024 * 1024               # all contents of one file request
@@ -1658,7 +1668,7 @@ PRIVATE_ENV = ("CREDENTIALS_DIRECTORY", "ALLOWED_USER", "NOTIFY_SOCKET", "STATE_
                "REFRESH_SETTLE", "REFRESH_GAP", "PASS_GRACE", "REFRESH_QUIET", "REFRESH_TICK", "COMMIT_DELAY",
                "HANG_FACTOR", "WATCH_TICK", "LOCK_WAIT", "AUDIT_EVERY",
                "KEYS_SETTLE", "KEYS_CHATS", "KEYS_GAP", "KEYS_COUNT", "KEYS_SOON", "KB_TICK", "KB_FACTOR",
-               "BOX_WAIT", "GO_EVERY")
+               "BOX_WAIT", "BOX_TELL", "GO_EVERY", "CLAUDEBOT_RUN", "CLAUDEBOT_CLAUDE_UID")
 
 MODES = {
     "auto": ("🤖 Auto", "Claude works on its own. Risky actions are checked."),
@@ -1935,14 +1945,12 @@ HELP = "\n".join(["**How it works**", "Write what Claude should do.", "The right
                       "Menu: progress, projects, autopilot, later, usage, settings.",
                       "Commands: /newproject, /clone, /rename, /in 5h, /at 18:30.",
                       "You can also send files and voice messages."))])
-WHATS_NEW = """**What's new in 0.39.3**
-Progress and tasks agree with Chats.
+WHATS_NEW = """**What's new in 0.40.0**
+Claude and knowledge can run in containers: a command on the Pi. Then only the button installs updates.
 Chats: one icon for each state.
 Solved chats leave after 30 minutes.
 Chats, Closed: tap to bring one back.
-A new chat offers free tasks.
-Or say: take #12 into work.
-Answer now interrupts, then it goes on."""
+A new chat offers free tasks."""
 WHATS_NEW_DEVELOP = "Changing this bot? Settings, Chats, This bot."    # only with the sources
 NEW_TITLE = "New chat"
 UNNAMED = (NEW_TITLE, "New session", "Neue Session")
@@ -2127,8 +2135,9 @@ def child_env():
 
 
 class BoxDown(OSError):
-    def __init__(self, text="The part of the bot that starts programs does not answer."):
-        super().__init__(text)
+    def __init__(self, text=None):
+        super().__init__(text or ("Claude's container does not answer. It starts again by itself." if RUN else
+                                  "The part of the bot that starts programs does not answer."))
 
 
 class RunLost(BaseException):
@@ -2358,6 +2367,9 @@ def box_run(args, cwd=None, temp=False, extra=None, data=None, err="pipe", timeo
                             found[ready.fileobj] += part
                         else:
                             wait.unregister(ready.fileobj)
+                    if RUN and sum(map(len, found.values())) > FILE_MAX:    # a container may be hostile
+                        proc.signal(signal.SIGKILL)
+                        raise OSError(errno.EFBIG, os.strerror(errno.EFBIG))
     finally:
         if clean:
             proc.signal(signal.SIGKILL)
@@ -2426,20 +2438,52 @@ def box_read(link):
                     os.close(fd)
 
 
-def box_open():
-    """Start box.py and wait for its call: the connection, after its hello."""
-    global box_child
-    if not BOX_FILE.is_file():
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(BOX_FILE))
-    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+def box_door():
+    """The socket box.py calls, listening."""
     try:
         os.unlink(BOX_SOCKET)
     except FileNotFoundError:
         pass
-    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as door:    # open for this moment only
+    door = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
         door.bind(BOX_SOCKET)
-        os.chmod(BOX_SOCKET, 0o600)
+        os.chmod(BOX_SOCKET, SOCKET_MODE)
         door.listen(4)
+    except BaseException:
+        door.close()
+        raise
+    return door
+
+
+def box_call():
+    """RUN: box.py in Claude's container calls by itself; only the user it runs as is let in."""
+    with box_door() as door:
+        end = time.monotonic() + BOX_WAIT
+        while not closing:
+            door.settimeout(max(0.01, min(0.1, end - time.monotonic())))
+            try:
+                link = door.accept()[0]
+            except TimeoutError:
+                pass
+            else:
+                peer = link.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                if struct.unpack("3i", peer)[1] == CLAUDE_UID:
+                    return link
+                link.close()
+            if time.monotonic() >= end:
+                raise TimeoutError("Claude's container did not call")
+    raise OSError("the bot is stopping")
+
+
+def box_open():
+    """Start box.py and wait for its call: the connection, after its hello."""
+    global box_child
+    if RUN:
+        return box_hello(box_call())
+    if not BOX_FILE.is_file():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(BOX_FILE))
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with box_door() as door:    # open for this moment only
         box_child = subprocess.Popen([sys.executable, "-I", str(BOX_FILE), BOX_SOCKET], env=child_env(),
                                      stdin=subprocess.DEVNULL, start_new_session=True)
         end = time.monotonic() + BOX_WAIT
@@ -2459,6 +2503,11 @@ def box_open():
             link.close()
             if time.monotonic() > end:
                 raise TimeoutError("box.py did not call")
+    return box_hello(link)
+
+
+def box_hello(link):
+    """The connection, once box.py has said who it is; else it is closed."""
     try:
         link.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * BOX_MESSAGE)
         link.settimeout(10)
@@ -2471,10 +2520,20 @@ def box_open():
     return link
 
 
+def box_tell():
+    """RUN: once for each outage. Never while holding lock."""
+    try:
+        send("\u26a0\ufe0f Claude's container does not run. Your chats wait until it is back.\n"
+             "To see why, on the Pi: `sudo journalctl -u claudebot-claude -n 20`", sound=True)
+    except Exception as e:
+        log("container note not sent:", repr(e))
+
+
 def box_watch():
     """Runs box.py for as long as the bot runs. A lost one takes its programs with it."""
     global box_link, box_seen, box_broken, box_doubt
     failures = 0
+    down, told = time.monotonic(), False    # RUN: since when there is no box.py, and whether the user knows
     while not closing:
         began, link = time.monotonic(), None
         try:
@@ -2487,6 +2546,7 @@ def box_watch():
             with box_guard:
                 box_link = link
             box_seen = True
+            down = None
             box_broken, box_doubt = False, 0.0
             box_up.set()
             report()
@@ -2520,6 +2580,12 @@ def box_watch():
         delay = BOX_DELAYS[min(failures, len(BOX_DELAYS) - 1)]
         log(f"box.py lost, programs: {len(gone)}, next start in {delay:g} s")
         failures += 1
+        if RUN:
+            if down is None:    # the next outage
+                down, told = time.monotonic(), False
+            elif not told and polled and time.monotonic() - down >= BOX_TELL:
+                told = True
+                box_tell()
         time.sleep(delay)
 
 
@@ -2811,8 +2877,21 @@ def kb_output(proc):
     proc.stderr.close()
 
 
+class Outside:
+    """RUN: stands for the service in its container, which systemd looks after. Nothing here starts or stops it."""
+    returncode = stdin = None
+
+    def poll(self):
+        return None
+
+    def terminate(self):
+        pass
+
+
 def kb_start():
     """The service gets nothing of the bot: no token, no keys. It ends when its stdin closes."""
+    if RUN:
+        return Outside()
     env = {k: os.environ[k] for k in ("PATH", "LANG", "HOME", "TZ") if k in os.environ}
     KB_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
     proc = subprocess.Popen([sys.executable, "-I", str(KB_FILE), "--serve", "--dir", str(KB_DIR)], env=env,
@@ -2823,6 +2902,8 @@ def kb_start():
 
 
 def kb_stop(proc):
+    if isinstance(proc, Outside):
+        return
     try:
         proc.stdin.close()
     except OSError:
@@ -2872,7 +2953,7 @@ def kb_watch():
                     answer, pinged = kb_call("ping"), now
                     if answer.get("ok"):
                         with kb_guard:
-                            if boot not in (None, answer.get("boot")):    # it lost what it knew
+                            if boot != answer.get("boot"):    # a new one; before the first ping it may be the second
                                 for run_ in kb_runs.values():
                                     run_["known"] = False
                             boot = answer.get("boot")
@@ -7982,6 +8063,10 @@ def lines(proc, done):
             *complete, buffer = (buffer + data).split(b"\n")
             for line in complete:
                 yield line.decode("utf-8", "replace")
+            if RUN and len(buffer) > FILE_MAX:    # a line without an end
+                terminate(proc, 2)
+                buffer = b""
+                break
         if done() or proc.poll() is not None:    # done() is polled all the time
             deadline = deadline or time.time() + EXIT_GRACE
         else:    # a new turn has started
@@ -8177,7 +8262,9 @@ def follow(sid, prompt, s, progress):
                     save()
                 extra = {}    # added to child_env(), which box.py was started with
                 if not foreign:
-                    extra.update(ROADMAP_DIR=str(PROJECTS / project), ROADMAP_APPROVALS=str(APPROVALS_FILE))
+                    extra["ROADMAP_DIR"] = str(PROJECTS / project)
+                    if not RUN:    # in a container the file is not there: the tool asks the bot
+                        extra["ROADMAP_APPROVALS"] = str(APPROVALS_FILE)
                 extra.update(BOT_SOCKET=BOT_SOCKET, BOT_KEY=run_key, BOT_TOOL=BOT_PATH)
                 if know:    # ROADMAP_TERMS: "note" asks for missing search words
                     extra.update(KB_SOCKET=KB_RUN, KB_KEY=run_key, ROADMAP_TERMS="ask")
@@ -8975,6 +9062,9 @@ def term_block(project, s):
                 "One line per command. No passwords or tokens anywhere. Only the user approves, in the term bot. "
                 "Do not wait or poll: end your answer, the result arrives as a message. "
                 f"`{termbot_command()} status` shows the state. If refused, do not retry."]
+        if RUN:
+            text.append("These commands run on the Pi, outside your container: your files are there below "
+                        "/var/lib/claudebot-home instead of /home/claudebot.")
     elif s.get("term"):
         text = ["Forwarding to the term bot is off now: do not use the --termbot command. Write commands only "
                 "the user may run in your answer."]
@@ -9235,6 +9325,16 @@ def term_serve(connection):
             log("term bot call failed:", repr(e))
 
 
+term_slots = threading.BoundedSemaphore(32)    # RUN: calls handled at once
+
+
+def term_serve_slot(connection):
+    try:
+        term_serve(connection)
+    finally:
+        term_slots.release()
+
+
 def term_listen(server):
     while True:
         try:
@@ -9242,7 +9342,10 @@ def term_listen(server):
         except OSError as e:
             log("term bot socket failed:", e)
             return
-        threading.Thread(target=term_serve, args=(connection,), daemon=True).start()
+        if RUN and not term_slots.acquire(blocking=False):
+            connection.close()
+            continue
+        threading.Thread(target=term_serve_slot if RUN else term_serve, args=(connection,), daemon=True).start()
 
 
 def term_start():
@@ -9261,7 +9364,7 @@ def term_start():
         Path(BOT_SOCKET).unlink(missing_ok=True)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(BOT_SOCKET)
-        os.chmod(BOT_SOCKET, 0o600)
+        os.chmod(BOT_SOCKET, SOCKET_MODE)
         server.listen()
         threading.Thread(target=term_listen, args=(server,), daemon=True).start()
     except OSError as e:
@@ -18023,8 +18126,21 @@ def tool_about(sid, run_key, message):
     return True, "noted"
 
 
+def tool_approved(sid, run_key, message):
+    """Did the user approve the task exactly as the tool sees it? For a tool that cannot read the approvals."""
+    with lock:
+        s = state["sessions"].get(sid)
+        project = s and s["project"]
+    if not s:
+        raise RoadmapError("the session no longer exists")
+    data = roadmap_load(PROJECTS / project)
+    task = roadmap_find(data, message.get("id"))
+    approved = roadmap_approved(data, task, APPROVALS_FILE) and message.get("digest") == roadmap_digest(task)
+    return True, "yes" if approved else "no"
+
+
 TASK_OPS = {"task-start": tool_start, "task-done": tool_done, "task-now": tool_now, "task-verdict": tool_verdict, "task-suggest": tool_suggest,
-            "task-about": tool_about}
+            "task-about": tool_about, "task-approved": tool_approved}
 
 
 # ---- the steps of a check
@@ -19649,6 +19765,8 @@ def update_section(name, status):
     if not status:
         return f"**{heading}**\nNo information yet.", []
     text = [f"**{heading}** {status.get('installed_version') or '?'} ({short(status.get('installed'))})"]
+    if RUN and name == "claudebot":
+        text.append("Containers: on")
     new, rows = status.get("candidate"), []
     if status.get("error"):
         text.append(f"⚠️ Last check failed: {str(status['error'])[:200]}")

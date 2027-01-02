@@ -78,7 +78,8 @@ PURE_ACCESS = {    # the part that is also run as a tool, in Claude's shell
 }
 BOT_ACCESS = {
     "<module>": (".read_text os.path.realpath", "the token and the folder of bot.py"),
-    "box_open": (".is_file .mkdir os.chmod os.unlink subprocess.Popen", "starts box.py, socket in the state"),
+    "box_open": (".is_file .mkdir subprocess.Popen", "starts box.py; the socket's folder in the state"),
+    "box_door": ("os.chmod os.unlink", "the socket for box.py, in the state or the run folder"),
     "kb_on": (".is_file", "kb.py beside bot.py"),
     "kb_wanted": (".is_file", "kb.py beside bot.py"),
     "kb_start": (".mkdir subprocess.Popen", "kb.py, the bot's own child, in the state folder"),

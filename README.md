@@ -88,11 +88,6 @@ the user `claudebot` if needed, stores token and settings in `/etc/claudebot`,
 installs the service and the updater, and restarts the bot once no Claude task
 is running.
 
-Containers are being prepared, nothing of it is installed. These install nothing:
-`sudo sh /root/claude/install.sh check` shows whether the Pi is ready,
-`sudo sh /root/claude/install.sh memory` switches memory limits on (then reboot),
-`sudo sh /root/claude/install.sh memory undo` takes that back.
-
 Then install Claude Code for that user and log in:
 
 ```sh
@@ -100,6 +95,62 @@ sudo -u claudebot -i
 # install Claude Code as described at https://code.claude.com/docs, then:
 claude        # log in, then exit
 ```
+
+## Containers (optional)
+
+Claude can run in a container. Then it no longer reaches the bot's token and state.
+
+What runs where:
+
+- The bot runs on the Pi, as before.
+- Claude, its programs and your projects are in the container `claudebot-claude`.
+  Its home `/home/claudebot` is the folder `/var/lib/claudebot-home` on the Pi.
+- The knowledge service is in the container `claudebot-kb`, without network.
+
+You need Docker 26 or newer, memory control and enough free space. The only other
+container that may exist is Home Assistant (with Docker's user mapping already on,
+others are left alone). The three commands:
+
+```sh
+sudo sh /root/claude/install.sh check
+sudo sh /root/claude/install.sh docker
+sudo sh /root/claude/install.sh nodocker
+```
+
+- `check` only reads. If memory control is off, type
+  `sudo sh /root/claude/install.sh memory` and then `sudo reboot`.
+- `docker` switches containers on. It builds the images first, then stops the bot
+  and copies its home. If anything fails, everything goes back.
+- `nodocker` goes back. What was made in the container is copied home. What was on
+  the Pi before moves to `/home/claudebot/before-nodocker-*`, also names you deleted
+  in the container. The moved Home Assistant container stays stopped, hidden in
+  Docker's other data folder. The old one runs again.
+- If the last step of `docker` fails, it goes back by itself. If even that fails
+  early, the containers stay on.
+
+Home Assistant pauses for some minutes during `docker` and `nodocker`. It is made
+anew with `userns=host`. When you later make it anew yourself, add `--userns=host`
+(in Compose: `userns_mode: host`). Otherwise Docker refuses to start it.
+
+Your login to Claude is copied. If Claude asks to log in again:
+
+```sh
+sudo claudebot-container shell
+claude        # log in, then exit twice
+```
+
+Good to know:
+
+- The old home and the old Home Assistant container are kept. Delete them yourself
+  when all works. Until then they need the space twice.
+- Only a fixed list of the home is copied (projects, Claude, Git, SSH, settings,
+  caches). The output names the rest; it stays on the Pi.
+- Update the bot with the button in the chat. Claude cannot start an update now.
+- Packages that Claude installs with `apt` are lost when the image changes.
+- Commands sent to the term bot run on the Pi, not in the container. There the
+  projects are below `/var/lib/claudebot-home`.
+- Self test: `sudo sh /root/claude/install.sh selftest`. With `selftest full` it
+  also restarts Docker, so chats are interrupted.
 
 ## Configuration
 
@@ -1157,12 +1208,18 @@ sudo git -C /root/claude pull
 sudo sh /root/claude/install.sh
 ```
 
+With containers this also renews their files. A version that cannot run in
+containers is refused.
+
 ## Way back
 
 ```sh
 sudo claudebot-update rollback   # previous version
 sudo claudebot-update legacy     # the service that existed before the first install
 ```
+
+With containers, leave them first: `sudo sh /root/claude/install.sh nodocker`.
+`legacy` and a `rollback` to an old version are refused until then.
 
 ## Security
 
@@ -1176,7 +1233,15 @@ sudo claudebot-update legacy     # the service that existed before the first ins
   also reads and writes the project files for the bot. It runs as the same user;
   this adds no protection yet.
 
-Remaining risks:
+With [containers](#containers-optional):
+
+- Claude cannot read the bot token or the bot's state. It reaches no service of
+  the Pi, no home network and no other container. The internet stays open.
+- Claude can still read its own login and your Git key: they are in its home.
+- Claude may use `sudo` inside its container. Containers share the kernel of the
+  Pi, so a kernel bug can break out of them.
+
+Remaining risks (what says "same user" is about the Pi without containers):
 
 - Claude runs as the same user as the bot, so it can read the bot token and the
   bot's state. Use a separate token for every bot.
@@ -1205,7 +1270,7 @@ Details of the units and the updater: [`system/README.md`](system/README.md).
   and writes project files, still as the same user
 - [`voice/`](voice): optional speech recognition
 - [`system/`](system): service, updater
-- [`docker/`](docker): images for containers, not used yet
+- [`docker/`](docker): images for the [containers](#containers-optional)
 - [`tests/`](tests): tests, without root, Telegram or Claude
 
 ```sh

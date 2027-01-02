@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Starts one container of the bot and watches it; systemd runs this as root.
 
-Not installed by anything yet. "run" also refuses until the program it starts says
+Installed by "install.sh docker"; its units call it. "run" refuses a program that does not say
 that it can live in a container. From the environment only NOTIFY_SOCKET is read.
 """
 import contextlib
@@ -32,7 +32,8 @@ CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID",
                 "KILL", "AUDIT_WRITE")
 OPTIONAL = ("/etc/claude-code", "/etc/git-policy", "/etc/gitconfig", "/usr/local/bin/git")
 RESERVED = ("HOME", "PATH", "LANG", "TZ", "NOTIFY_SOCKET", "STATE_DIRECTORY", "CREDENTIALS_DIRECTORY",
-            "TERMBOT_SOCKET", "UPDATE_SOCKET_DIR", "CLAUDEBOT_CONTAINER")
+            "TERMBOT_SOCKET", "UPDATE_SOCKET_DIR", "CLAUDEBOT_CONTAINER", "CLAUDEBOT_RUN",
+            "CLAUDEBOT_CLAUDE_UID")
 RESERVED_STARTS = ("DOCKER_", "LD_", "PYTHON")
 BRIDGE_NAME = "com.docker.network.bridge.name"
 STATUS = re.compile(rb"STATUS=(polling|starting)( busy=[0-9]{1,3})?")
@@ -152,7 +153,9 @@ def arguments(name, facts):
                           "PATH=/usr/local/bin:/home/claudebot/.local/bin:/usr/local/sbin:/usr/sbin:"
                           "/usr/bin:/sbin:/bin", "CLAUDEBOT_CONTAINER=1")
         rest += [image, "/usr/bin/python3", "-uI", program, "/run/claudebot/bot/box.sock"]
-    digest = hashlib.sha256("\0".join(head + rest).encode()).hexdigest()
+    # a rebuilt image or network keeps its name: only the ids tell, so a kept container is made anew
+    parts = head + rest + [facts["image_id"], facts["network_id"]]
+    digest = hashlib.sha256("\0".join(parts).encode()).hexdigest()
     return head + ["--label", "claudebot.args=" + digest] + rest
 
 
@@ -238,7 +241,8 @@ class Container:
         """What could not be found out is a placeholder or None; "run" refuses it."""
         bot, kb = self.user("claudebot"), self.user("claudebot-kb")
         facts = {"uid": "UID", "gid": "GID", "kb_uid": "KB_UID", "kb_gid": "KB_GID",
-                 "claude_uid": None, "claude_gid": None, "values": {}}
+                 "claude_uid": None, "claude_gid": None, "values": {},
+                 "image_id": "", "network_id": ""}
         if bot:
             facts["uid"], facts["gid"] = bot
         if kb:
@@ -315,8 +319,11 @@ class Container:
             raise Refused("%s cannot run in a container yet" % PROGRAMS[self.name])
         if self.name != "kb" and not self.firewall_ok():
             raise Refused("claudebot-firewall check failed")
-        for path, uid in (("/var/lib/claudebot", facts["uid"]), ("/var/lib/claudebot-kb", facts["kb_uid"]),
-                          ("/var/lib/claudebot-home", facts["claude_uid"])):
+        for owner, path, uid in (("bot", "/var/lib/claudebot", facts["uid"]),
+                                 ("kb", "/var/lib/claudebot-kb", facts["kb_uid"]),
+                                 ("claude", "/var/lib/claudebot-home", facts["claude_uid"])):
+            if self.name not in ("bot", owner):
+                continue
             try:
                 info = os.lstat(self.path(path))
             except OSError:
@@ -378,6 +385,17 @@ class Container:
         if problem:
             raise Refused("network %s: %s" % (self.container, problem))
 
+    def identify(self, facts):
+        """The ids of the image and the network, for the digest; call it after network()."""
+        wanted = [("image_id", "image", "%s:%s" % (IMAGES[self.name], IMAGE_VERSION))]
+        if self.name != "kb":
+            wanted.append(("network_id", "network", self.container))
+        for key, kind, what in wanted:
+            done = self.engine(kind, "inspect", "--format", "{{.Id}}", what)
+            if done.returncode != 0 or not done.stdout.strip():
+                raise Refused("no id of the " + kind)
+            facts[key] = done.stdout.strip()
+
     def command(self, words):
         """The docker command that runs the container; removes an outdated one."""
         if self.name == "claude":
@@ -406,6 +424,7 @@ class Container:
                 sock = self.listen(facts["uid"], facts["gid"])
             if self.name != "kb":
                 self.network()
+            self.identify(facts)
             command = self.command(arguments(self.name, facts))
             if self.signalled:
                 return 0
@@ -477,9 +496,24 @@ class Container:
                 self.sleep(1 if ready else 0.5)
 
 
+def shell():
+    """Replaces this program by a shell in Claude's container, to log in or to repair."""
+    os.execve(DOCKER[0], [*DOCKER, "exec", "--interactive", "--tty", "--user", "%d:%d" % (CLAUDE_UID, CLAUDE_GID),
+                          "--workdir", "/home/claudebot", "claudebot-claude", "/bin/bash"], CLEAN_ENV)
+
+
 def main(argv):
+    if argv == ["shell"]:
+        try:
+            if os.geteuid() != 0:
+                raise Refused("run it as root")
+            shell()
+        except (Refused, OSError) as e:
+            print("Error: %s" % e, file=sys.stderr)
+            return 1
+        return 0
     if len(argv) != 2 or argv[0] not in ("args", "run", "stop") or argv[1] not in NAMES:
-        print("use: claudebot-container args|run|stop bot|claude|kb", file=sys.stderr)
+        print("use: claudebot-container args|run|stop bot|claude|kb, or shell", file=sys.stderr)
         return 2
     command, name = argv
     container = Container(name)

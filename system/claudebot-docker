@@ -1,0 +1,1671 @@
+#!/usr/bin/python3 -I
+"""Switches the bot's knowledge service and Claude into containers, as root.
+
+Started by install.sh: preflight, docker, nodocker, refresh, recover, selftest.
+Every step is written to a journal before it begins, and every undo can be
+repeated and also works when its step was only half done: a failure and a power
+cut need the same code. The way back (nodocker) can only be undone before its
+step N3, after that it only goes forward. Below claudebot's folders only
+programs with claudebot's user change anything. It reads no environment variables.
+"""
+import contextlib
+import fcntl
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+# ----- places
+
+HOME = "/home/claudebot"
+BOT_STATE = "/var/lib/claudebot"
+NEW_HOME = "/var/lib/claudebot-home"
+NEW_KB = "/var/lib/claudebot-kb"
+FOLDER = "/var/lib/claudebot-docker"
+IMAGES_DIR = FOLDER + "/images"
+FILES_DIR = FOLDER + "/files"
+JOURNAL = FOLDER + "/journal.json"
+INSTALLED = FOLDER + "/installed.json"
+FOREIGN = FOLDER + "/foreign.json"
+LOG = FOLDER + "/log"
+UNITS = "/etc/systemd/system"
+DROPIN = UNITS + "/claudebot.service.d/container.conf"
+TMPFILES = "/etc/tmpfiles.d/claudebot.conf"
+DAEMON = "/etc/docker/daemon.json"
+CURRENT = "/opt/claudebot/current"
+UPDATE_STATE = "/var/lib/claudebot-update"
+UPDATE_STATUS = UPDATE_STATE + "/status.json"
+UPDATE_LOCK = UPDATE_STATE + "/private/lock"
+UPDATE = "/usr/local/bin/claudebot-update"
+FIREWALL = "/usr/local/bin/claudebot-firewall"
+SELFTEST = "/usr/local/sbin/claudebot-selftest"
+OLD_COPY = HOME + "/OLD-COPY.txt"
+RECOVER_UNIT = "claudebot-docker-recover.service"
+RUN_UNIT = "claudebot-docker-run"
+
+BACK_HOME = HOME + "/.from-containers"       # nodocker: the copy before it takes the place
+BACK_KB = BOT_STATE + "/kb.new"
+USER_TREES = (BACK_HOME, BACK_KB)            # removed as claudebot, and never after N3
+TREES = (NEW_HOME, NEW_HOME + ".new", NEW_KB, NEW_KB + ".new", IMAGES_DIR, *USER_TREES)
+BEFORE_N3 = (None, "N0", "N1", "N2")
+BINARIES = (("claudebot-container", "/usr/local/bin/claudebot-container"),
+            ("claudebot-firewall", FIREWALL))
+UNIT_NAMES = ("claudebot-firewall.service", "claudebot-kb.service", "claudebot-claude.service")
+OWN = tuple(path for _, path in BINARIES) + tuple(UNITS + "/" + n for n in UNIT_NAMES) + (TMPFILES, DAEMON)
+STAGED = (("claudebot-docker", "system/claudebot-docker"), ("claudebot-selftest", "system/claudebot-selftest"),
+          ("claudebot-container", "system/claudebot-container"), ("claudebot-firewall", "system/claudebot-firewall"),
+          *((n, "system/" + n) for n in (*UNIT_NAMES, RECOVER_UNIT)),
+          ("Dockerfile.base", "docker/base/Dockerfile"), ("Dockerfile.work", "docker/work/Dockerfile"))
+PROGRAMS = (("claudebot-docker", "/usr/local/sbin/claudebot-docker"), ("claudebot-selftest", SELFTEST))
+IMAGES = (("claudebot-base:1", "base"), ("claudebot-work:1", "work"))
+
+HOME_LIST = ("projects", ".claude", ".claude.json", ".ssh", ".gitconfig", ".config", ".local", ".cache", ".npm",
+             ".npmrc", ".cargo", ".rustup", ".bashrc", ".bash_logout", ".profile")
+CLAUDE_INSIDE = 1001        # Claude's uid and gid in its container
+MOVED = "claudebot.moved"
+PREFIX = "claudebot-"
+DOCKER = ("/usr/bin/docker", "--host", "unix:///run/docker.sock")
+DOCKER_SOCKET = "/run/docker.sock"
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+PATHS = ("usr/sbin", "usr/bin", "sbin", "bin")
+TOOLS = ("tar", "find", "setpriv", "useradd", "usermod", "systemd-tmpfiles", "systemd-run")
+CONTAINED = re.compile(r"^CONTAINER = 1$", re.M)
+GB = 1 << 30
+WAIT_IDLE = 6 * 3600
+POLLING_LIMIT = 180
+HEALTH_LIMIT = 600
+STEADY = 30
+QUIET_RUN = 60
+
+# Every field of HostConfig and Resources of moby v26.1.5, as JSON spells it.
+CARRIED = frozenset("""
+Binds ContainerIDFile LogConfig NetworkMode PortBindings RestartPolicy AutoRemove VolumeDriver VolumesFrom
+ConsoleSize Annotations CapAdd CapDrop CgroupnsMode Dns DnsOptions DnsSearch ExtraHosts GroupAdd IpcMode Cgroup
+Links OomScoreAdj PidMode Privileged PublishAllPorts ReadonlyRootfs SecurityOpt StorageOpt Tmpfs UTSMode
+UsernsMode ShmSize Sysctls Runtime Isolation Mounts MaskedPaths ReadonlyPaths Init CpuShares Memory NanoCpus
+CgroupParent BlkioWeight BlkioWeightDevice BlkioDeviceReadBps BlkioDeviceWriteBps BlkioDeviceReadIOps
+BlkioDeviceWriteIOps CpuPeriod CpuQuota CpuRealtimePeriod CpuRealtimeRuntime CpusetCpus CpusetMems Devices
+DeviceCgroupRules DeviceRequests KernelMemory KernelMemoryTCP MemoryReservation MemorySwap MemorySwappiness
+OomKillDisable PidsLimit Ulimits CpuCount CpuPercent IOMaximumIOps IOMaximumBandwidth
+""".split())
+
+DROPIN_TEXT = """# Written by install.sh docker. Removed by install.sh nodocker.
+[Unit]
+Wants=claudebot-kb.service claudebot-claude.service
+After=claudebot-kb.service claudebot-claude.service
+
+[Service]
+Environment=CLAUDEBOT_RUN=/run/claudebot CLAUDEBOT_CLAUDE_UID=%d
+WorkingDirectory=/
+ReadWritePaths=
+ReadWritePaths=-/run/claudebot/bot
+ProtectHome=yes
+MemoryHigh=400M
+MemoryMax=600M
+"""
+
+TMPFILES_TEXT = """# Written by install.sh docker.
+d /run/claudebot 0711 root root -
+d /run/claudebot/bot 2750 claudebot %d -
+d /run/claudebot/admin 2750 claudebot-kb claudebot -
+d /run/claudebot/kb 2750 claudebot-kb %d -
+"""
+
+OLD_COPY_TEXT = """The projects were moved into a container on %s. What you see here is the copy from before.
+Current files: /var/lib/claudebot-home (as root), or: sudo claudebot-container shell
+"""
+
+
+class Refused(Exception):
+    """One line for the user."""
+
+
+def as_user(user, group=None):
+    return ["setpriv", "--reuid=%s" % user, "--regid=%s" % (group or user), "--clear-groups"]
+
+
+def inside(path, folder):
+    return path == folder or path.startswith(folder + "/")
+
+
+# ----- the computer
+
+class UnixConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=60):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.socket_path)
+
+
+class Machine:
+    """Every effect on the computer; tests replace it."""
+
+    def __init__(self, root="/", clock=time.time, sleep=time.sleep):
+        self.root, self.clock, self.sleep = root, clock, sleep
+        self.locks = {}
+
+    def path(self, name):
+        return os.path.join(self.root, name.lstrip("/"))
+
+    # ----- programs
+
+    def call(self, *args, data=None, timeout=120, ok=(0,), env=None):
+        """(exit code, output). Refused names the program, never its arguments."""
+        name = os.path.basename(args[0])
+        try:
+            done = subprocess.run(list(args), env=dict(CLEAN_ENV, **(env or {})), input=data or b"",
+                                  capture_output=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise Refused("%s did not run (%s)" % (name, type(error).__name__)) from None
+        if ok is not None and done.returncode not in ok:
+            raise Refused("%s failed (code %d)" % (name, done.returncode))
+        return done.returncode, done.stdout.decode("utf-8", "replace")
+
+    def pipe(self, reader, writer, timeout=3600):
+        """Two programs, the first one writes into the second; both codes must be 0."""
+        try:
+            first = subprocess.Popen(list(reader), env=CLEAN_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+            try:
+                second = subprocess.Popen(list(writer), env=CLEAN_ENV, stdin=first.stdout,
+                                          stdout=subprocess.DEVNULL)
+            finally:
+                first.stdout.close()
+            codes = (second.wait(timeout), first.wait(timeout))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise Refused("copying did not run (%s)" % type(error).__name__) from None
+        if any(codes):
+            raise Refused("copying failed (codes %d and %d)" % (codes[1], codes[0]))
+
+    def docker(self, *args, data=None, timeout=120, ok=(0,)):
+        env = {"DOCKER_CONFIG": self.path(FOLDER + "/docker-config"),
+               "BUILDX_CONFIG": self.path(FOLDER + "/buildx-config")}
+        return self.call(*DOCKER, *args, data=data, timeout=timeout, ok=ok, env=env)
+
+    def create(self, name, body):
+        """A new container from the parts "docker inspect" gives; nothing shows in a process list."""
+        connection = UnixConnection(self.path(DOCKER_SOCKET))
+        try:
+            connection.request("POST", "/v1.45/containers/create?name=" + name, json.dumps(body).encode(),
+                               {"Content-Type": "application/json"})
+            answer = connection.getresponse()
+            data = answer.read()
+            if answer.status != 201:
+                raise Refused("Docker did not create the container (status %d)" % answer.status)
+            return json.loads(data)["Id"]
+        except (OSError, ValueError, KeyError, http.client.HTTPException) as error:
+            raise Refused("Docker did not create the container (%s)" % type(error).__name__) from None
+        finally:
+            connection.close()
+
+    # ----- files
+
+    def read(self, path):
+        try:
+            with open(self.path(path), "rb") as f:
+                return f.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+
+    def exists(self, path):
+        return os.path.lexists(self.path(path))
+
+    def chown(self, full, uid, gid):
+        os.chown(full, uid, gid)
+
+    def sync_folder(self, full):
+        fd = os.open(full, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def write(self, path, data, mode=0o644, uid=0, gid=0):
+        """Atomic and on the disk when it returns."""
+        full = self.path(path)
+        folder = os.path.dirname(full)
+        os.makedirs(folder, 0o755, exist_ok=True)
+        new = full + ".new"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new)
+        with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "wb") as f:
+            os.fchmod(f.fileno(), mode)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        self.chown(new, uid, gid)
+        os.replace(new, full)
+        self.sync_folder(folder)
+
+    def mkdir(self, path, mode, uid=0, gid=0):
+        full = self.path(path)
+        os.makedirs(os.path.dirname(full), 0o755, exist_ok=True)
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(full, 0o700)
+        if not stat.S_ISDIR(os.lstat(full).st_mode):
+            raise Refused("not a folder: " + path)
+        self.chown(full, uid, gid)
+        os.chmod(full, mode)
+
+    def rename(self, old, new):
+        os.rename(self.path(old), self.path(new))
+        self.sync_folder(os.path.dirname(self.path(new)))
+
+    def remove(self, path):
+        """Only trees and files of the constant lists."""
+        full = self.path(path)
+        if path in TREES:
+            if os.path.islink(full):
+                raise Refused("a link where a folder belongs: " + path)
+            if not os.path.exists(full):
+                return
+            if path in USER_TREES:
+                # caches hold folders without the right to write
+                self.call(*as_user("claudebot"), "chmod", "-R", "u+w", "--", full, ok=None, timeout=3600)
+                self.call(*as_user("claudebot"), "rm", "-rf", "--", full, timeout=3600)
+            else:
+                shutil.rmtree(full)
+        elif path in OWN or path in (DROPIN, INSTALLED):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(full)
+        else:
+            raise Refused("not a path this program removes: " + path)
+
+    def sync(self):
+        os.sync()
+
+    def free(self, path):
+        full = self.path(path)
+        while not os.path.exists(full) and full != os.path.dirname(full):
+            full = os.path.dirname(full)
+        return shutil.disk_usage(full).free
+
+    def lock(self, path, wait=0):
+        """Held until unlock(); returns at once when already held."""
+        if path in self.locks:
+            return
+        full = self.path(path)
+        os.makedirs(os.path.dirname(full), 0o700, exist_ok=True)
+        f = open(full, "a")
+        deadline = self.clock() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if self.clock() >= deadline:
+                    f.close()
+                    raise Refused("another run or an update is busy, try again later") from None
+                self.sleep(1)
+        self.locks[path] = f
+
+    def unlock(self, path):
+        f = self.locks.pop(path, None)
+        if f:
+            f.close()
+
+    # ----- the network
+
+    def answers(self, port):
+        """Does something on this port of the computer speak HTTP?"""
+        try:
+            with socket.create_connection(("127.0.0.1", port), 5) as sock:
+                sock.settimeout(5)
+                sock.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                return sock.recv(5) == b"HTTP/"
+        except OSError:
+            return False
+
+    def ports(self, container):
+        """TCP ports the container listens on, from what "docker inspect" gave."""
+        if container["HostConfig"].get("NetworkMode") != "host":
+            published = (container.get("NetworkSettings") or {}).get("Ports") or {}
+            return sorted({int(b["HostPort"]) for name, bindings in published.items() if name.endswith("/tcp")
+                           for b in bindings or [] if b.get("HostPort")})
+        _, text = self.docker("top", container["Id"], "-eo", "pid", ok=None)
+        inodes = set()
+        for pid in text.split()[1:]:
+            folder = self.path("/proc/%s/fd" % pid)
+            with contextlib.suppress(OSError):
+                for name in os.listdir(folder):
+                    with contextlib.suppress(OSError):
+                        target = os.readlink(os.path.join(folder, name))
+                        if target.startswith("socket:["):
+                            inodes.add(target[8:-1])
+        found = set()
+        for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+            for line in (self.read(table) or b"").decode().splitlines()[1:]:
+                parts = line.split()
+                if len(parts) > 9 and parts[3] == "0A" and parts[9] in inodes:
+                    found.add(int(parts[1].rpartition(":")[2], 16))
+        return sorted(found)
+
+
+# ----- the journal
+
+class Journal:
+    """What runs and what an undo needs; on the disk before anything changes."""
+
+    def __init__(self, machine):
+        self.m = machine
+        self.load()
+
+    def load(self):
+        text = self.m.read(JOURNAL)
+        try:
+            self.state = json.loads(text) if text else None
+        except ValueError:
+            raise Refused("the journal is not readable: " + JOURNAL) from None
+        return self.state
+
+    def save(self):
+        self.m.write(JOURNAL, json.dumps(self.state, indent=1).encode(), 0o600)
+
+    def begin(self, kind, run_id, **data):
+        self.state = {"kind": kind, "run": run_id, "step": None, "data": data, "result": None, "error": None}
+        self.save()
+
+    def step(self, name):
+        before, self.state["step"] = self.state["step"], name
+        try:
+            self.save()
+        except Exception:
+            self.state["step"] = before     # it is not on the disk: the step before still counts
+            raise
+
+    def put(self, **data):
+        self.state["data"].update(data)
+        self.save()
+
+    def end(self, result, error=None):
+        self.state.update(result=result, error=error)
+        self.save()
+
+    @property
+    def data(self):
+        return self.state["data"]
+
+    def open(self):
+        return bool(self.state) and self.state["result"] in (None, "stuck")
+
+
+# ----- the foreign container
+
+def plain_name(image):
+    return bool(re.fullmatch(r"(?!sha256:)[^@\s]+:[A-Za-z0-9_.-]+", image or "")
+                and ":" in image.rsplit("/", 1)[-1])
+
+
+def foreign_problem(container):
+    """Why this container cannot be moved, or None. Names keys, never values."""
+    config, host = container.get("Config") or {}, container.get("HostConfig") or {}
+    if not re.search("home-?assistant", config.get("Image") or "", re.I):
+        return "it is not Home Assistant"
+    if any(m.get("Type") != "bind" for m in container.get("Mounts") or []):
+        return "it has a mount that is not a folder of the Pi"
+    networks = (container.get("NetworkSettings") or {}).get("Networks") or {}
+    if set(networks) - {"bridge", "host", "none"}:
+        return "it is in a network of its own"
+    if host.get("AutoRemove"):
+        return "it is removed when it stops"
+    if host.get("Runtime") not in (None, "", "runc"):
+        return "it uses another runtime"
+    for key in ("VolumesFrom", "Links", "VolumeDriver", "Cgroup", "StorageOpt", "UsernsMode"):
+        if host.get(key):
+            return "the setting %s is used" % key
+    for key in ("IpcMode", "PidMode", "NetworkMode"):
+        if str(host.get(key) or "").startswith("container:"):
+            return "the setting %s points at another container" % key
+    for key, value in host.items():
+        if key not in CARRIED and value not in (None, "", 0, False, [], {}):
+            return "unknown setting " + re.sub("[^A-Za-z0-9_]", "", key)[:40]
+    return None
+
+
+def create_body(container, run_id):
+    config = dict(container["Config"])
+    if config.get("Hostname") == container["Id"][:12]:
+        del config["Hostname"]
+    if not plain_name(config.get("Image")):
+        config["Image"] = container["Image"]
+    config["Labels"] = dict(config.get("Labels") or {}, **{MOVED: run_id})
+    return dict(config, HostConfig=dict(container["HostConfig"], UsernsMode="host"))
+
+
+def difference(old, new):
+    """What a container made from create_body() does not have like the old one."""
+    def host(c):
+        return {k: v for k, v in c["HostConfig"].items() if k != "UsernsMode"}
+
+    def config(c):
+        found = {k: v for k, v in c["Config"].items() if k != "Hostname"}
+        found["Labels"] = {k: v for k, v in (found.get("Labels") or {}).items() if k != MOVED}
+        if not plain_name(old["Config"].get("Image")):
+            found.pop("Image", None)
+        return found
+
+    def mounts(c):
+        return sorted(json.dumps([m.get(k) for k in ("Type", "Source", "Destination", "RW", "Propagation")])
+                      for m in c.get("Mounts") or [])
+
+    if host(old) != host(new):
+        return "HostConfig"
+    if config(old) != config(new):
+        return "Config"
+    if mounts(old) != mounts(new):
+        return "Mounts"
+    if old["Image"] != new["Image"]:
+        return "Image"
+    return None
+
+
+# ----- the steps
+
+class Step:
+    def __init__(self, name, do, undo):
+        self.name, self.do, self.undo = name, do, undo
+
+
+class Switch:
+    def __init__(self, machine=None, source=None):
+        self.m = machine or Machine()
+        self.source = source
+        self.journal = Journal(self.m)
+        self.steps = [Step("D0", self.prepare, self.prepare_undo), Step("D1", self.images, self.images_undo),
+                      Step("D2", self.stop, self.stop_undo), Step("D3", self.copy, self.copy_undo),
+                      Step("D4", self.mapping, self.mapping_undo), Step("D5", self.units, self.units_undo),
+                      Step("D6", self.probe, self.probe_undo), Step("D7", self.live, self.live_undo),
+                      Step("D8", self.finish, self.nothing)]
+        self.way = [Step("N0", self.way_check, self.way_check_undo), Step("N1", self.way_stop, self.way_stop_undo),
+                    Step("N2", self.way_copy, self.way_copy_undo), Step("N3", self.leave, self.nothing),
+                    Step("N4", self.swap, self.nothing), Step("N5", self.start_bot, self.nothing),
+                    Step("N6", self.tidy, self.nothing), Step("N7", self.docker_back, self.nothing),
+                    Step("N8", self.way_finish, self.nothing)]
+
+    # ----- small helpers
+
+    def say(self, text):
+        line = "%s %s" % (time.strftime("%H:%M:%S", time.localtime(self.m.clock())), text)
+        print(line, flush=True)
+        with contextlib.suppress(OSError):
+            full = self.m.path(LOG)
+            os.makedirs(os.path.dirname(full), 0o700, exist_ok=True)
+            with os.fdopen(os.open(full, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as f:
+                f.write(line + "\n")
+
+    def nothing(self):
+        pass
+
+    def systemctl(self, *args, ok=(0,), timeout=300):
+        return self.m.call("systemctl", *args, ok=ok, timeout=timeout)
+
+    def ask_systemctl(self, *args):
+        return self.systemctl(*args, ok=None)[1].strip()
+
+    def unit(self, name, prop):
+        return self.ask_systemctl("show", name, "-p", prop, "--value")
+
+    def user(self, name):
+        for line in (self.m.read("/etc/passwd") or b"").decode("utf-8", "replace").splitlines():
+            parts = line.split(":")
+            if len(parts) == 7 and parts[0] == name:
+                return int(parts[2]), int(parts[3])
+        return None
+
+    def subids(self, kind):
+        found = []
+        for line in (self.m.read("/etc/sub%sid" % kind) or b"").decode("utf-8", "replace").splitlines():
+            parts = line.strip().split(":")
+            if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+                found.append((parts[0], int(parts[1]), int(parts[2])))
+        return found
+
+    def base(self):
+        """Start of dockremap's range, the same for users and groups; None if there is none."""
+        found = [next(((s, c) for n, s, c in self.subids(k) if n == "dockremap"), None) for k in "ug"]
+        if found == [None, None]:
+            return None
+        if None in found or found[0][0] != found[1][0] or found[0][0] <= 0 or min(found[0][1], found[1][1]) < 65536:
+            raise Refused("no usable dockremap range in /etc/subuid and /etc/subgid")
+        return found[0][0]
+
+    def claude_id(self):
+        base = self.base()
+        if base is None:
+            raise Refused("no usable dockremap range in /etc/subuid and /etc/subgid")
+        return base + CLAUDE_INSIDE
+
+    def contained(self):
+        return self.m.exists(DROPIN)
+
+    def entered(self):
+        """Has the bot possibly worked with the containers? Then only nodocker goes back."""
+        return self.journal.data.get("live", False) or self.contained()
+
+    def info(self):
+        """Docker's info, or None when it does not answer."""
+        code, text = self.m.docker("info", "--format", "{{json .}}", ok=None, timeout=60)
+        try:
+            data = json.loads(text) if code == 0 else None
+            return data if data and data.get("ServerVersion") and not data.get("ServerErrors") else None
+        except (ValueError, AttributeError):
+            return None
+
+    def mapped(self, info):
+        return "name=userns" in (info or {}).get("SecurityOptions", [])
+
+    def inspect(self, what, kind="container"):
+        code, text = self.m.docker(kind, "inspect", what, ok=None)
+        if code != 0:
+            return None
+        try:
+            return json.loads(text)[0]
+        except (ValueError, IndexError):
+            raise Refused("Docker gave an unreadable answer") from None
+
+    def foreign_ids(self):
+        _, text = self.m.docker("ps", "--all", "--no-trunc", "--format", "{{.ID}} {{.Names}}")
+        return [(p[0], p[1]) for p in (line.split() for line in text.splitlines())
+                if len(p) == 2 and not p[1].startswith(PREFIX)]
+
+    def set_update_state(self, state):
+        """The bot queues new work while the updater installs."""
+        try:
+            data = json.loads(self.m.read(UPDATE_STATUS) or b"{}")
+        except ValueError:
+            data = {}
+        if data.get("state", "idle") != state:
+            data["state"] = state
+            self.m.write(UPDATE_STATUS, json.dumps(data, indent=1).encode(), 0o644)
+
+    def wait_idle(self):
+        deadline = self.m.clock() + WAIT_IDLE
+
+        def busy():
+            if self.unit("claudebot.service", "ActiveState") != "active":
+                return False
+            found = re.search(r"\bbusy=(\d+)", self.unit("claudebot.service", "StatusText"))
+            return bool(found and int(found[1]))
+
+        while True:
+            if not busy():
+                self.set_update_state("installing")
+                self.m.sleep(3)
+                if not busy():
+                    return
+            self.set_update_state("waiting")
+            if self.m.clock() >= deadline:
+                raise Refused("a task of the bot is still running")
+            self.m.sleep(5)
+
+    def wait_polling(self):
+        deadline = self.m.clock() + POLLING_LIMIT
+        while not self.unit("claudebot.service", "StatusText").startswith("polling"):
+            if self.m.clock() >= deadline:
+                raise Refused("the bot does not answer, see: journalctl -u claudebot")
+            self.m.sleep(2)
+
+    # ----- running
+
+    def run(self, names):
+        """The steps in order; a failure goes back. Returns done, undone or stuck."""
+        name = names[0]
+        try:
+            for step in self.steps:
+                if step.name in names:
+                    name = step.name
+                    self.journal.step(name)
+                    self.say("step " + name)
+                    step.do()
+            return "done"
+        except Exception as error:
+            text = str(error) if isinstance(error, Refused) else "%s in step %s" % (type(error).__name__, name)
+            self.say("Error: " + text)
+            if self.journal.state is None:
+                return "undone"
+            if self.entered():
+                if self.journal.state["step"] == "D7":
+                    return self.way_back(text)
+                return self.stuck("step %s: %s" % (self.journal.state["step"], text))
+            return self.back(text)
+
+    def stuck(self, text):
+        with contextlib.suppress(Refused, OSError):       # without a result it is open as well
+            self.journal.end("stuck", text)
+        if self.journal.state["kind"] == "nodocker":
+            with contextlib.suppress(Refused, OSError):    # a bot that runs must not wait for an update
+                self.set_update_state("idle")
+        self.m.unlock(UPDATE_LOCK)
+        self.say("Not finished: %s" % text)
+        self.say("Try again: sudo systemctl start claudebot-docker-recover")
+        return "stuck"
+
+    def back(self, error):
+        """Undo from the journalled step backwards; goes on when one of them fails.
+
+        Never once the bot may have worked with the containers: only nodocker goes back then.
+        """
+        if self.entered():
+            return self.stuck(error)
+        last = self.journal.state["step"]
+        names = [s.name for s in self.steps]
+        failed = []
+        if last in names:
+            for step in reversed(self.steps[:names.index(last) + 1]):
+                try:
+                    self.say("undo " + step.name)
+                    step.undo()
+                except Exception as problem:
+                    failed.append(step.name)
+                    self.say("undo %s failed: %s" % (step.name, problem if isinstance(problem, Refused)
+                                                     else type(problem).__name__))
+        if failed:
+            return self.stuck("undo of %s failed (%s)" % (", ".join(failed), error))
+        if not self.close("undone", error):
+            return "stuck"
+        self.say("Nothing was changed for good: the bot runs as before.")
+        return "undone"
+
+    def close(self, result, error):
+        """End of an undone run. False: the recover unit has to do it again."""
+        try:
+            self.journal.end(result, error)
+        except (Refused, OSError) as problem:
+            self.say("Error: %s" % problem)
+            self.m.unlock(UPDATE_LOCK)
+            return False
+        self.m.unlock(UPDATE_LOCK)
+        with contextlib.suppress(Refused):      # a recover without open run disables itself
+            self.disable_recover()
+        return True
+
+    def disable_recover(self):
+        self.systemctl("disable", RECOVER_UNIT, ok=None)
+
+    def run_id(self):
+        return time.strftime("%Y%m%d-%H%M", time.localtime(self.m.clock()))
+
+    def docker(self):
+        """The part that runs in its own unit, after stage()."""
+        self.m.lock(FOLDER + "/lock")
+        self.journal.load()
+        if self.journal.open():
+            raise Refused("an earlier run is not finished: sudo systemctl start claudebot-docker-recover")
+        if self.contained():
+            raise Refused("containers are on already")
+        old = self.journal.state or {}
+        leftover = old.get("result") == "undone" and bool(old.get("data", {}).get("copy"))
+        try:
+            self.journal.begin("docker", self.run_id(), leftover=leftover)
+        except (Refused, OSError) as error:
+            self.say("Error: %s" % error)
+            return "undone"
+        result = self.run([s.name for s in self.steps])
+        if result == "done":
+            self.say("Containers are on. Updates and chats work as before. Back: "
+                     "sudo sh /root/claude/install.sh nodocker")
+            left = self.journal.data.get("left")
+            if left:
+                self.say("Not copied, still in %s: %s" % (HOME, ", ".join(left)))
+            self.say("The old container and the old home still exist.")
+        return result
+
+    def recover(self):
+        """After a power cut, or again after "stuck"."""
+        self.m.lock(FOLDER + "/lock", wait=60)
+        state = self.journal.load()
+        if not self.journal.open():
+            if state:
+                self.disable_recover()
+            return "done" if not state else state["result"]
+        step = state["step"]
+        if state["kind"] == "nodocker":
+            self.m.lock(UPDATE_LOCK, wait=WAIT_IDLE)
+            if step in BEFORE_N3:
+                return self.way_undo(state["error"] or "interrupted in step %s" % step)
+            return self.run_way(step)
+        if step in ("D2", "D3", "D4", "D5", "D6", "D7", "D8"):
+            self.m.lock(UPDATE_LOCK, wait=WAIT_IDLE)
+        if step == "D8" or step == "D7" and self.contained():
+            return self.forward()
+        return self.back(state["error"] or "interrupted in step %s" % step)
+
+    def forward(self):
+        """Finish a switch whose bot already runs with the containers."""
+        try:
+            if self.journal.state["step"] == "D7":
+                self.journal.put(live=True)
+                self.systemctl("daemon-reload")
+                try:
+                    self.systemctl("start", "claudebot.service")
+                    self.wait_polling()
+                    self.m.call(SELFTEST, "live", timeout=900)
+                except Refused as error:
+                    self.say("Error: %s" % error)
+                    return self.way_back(str(error))
+                self.journal.step("D8")
+            self.finish()
+        except Exception as error:
+            return self.stuck(str(error) if isinstance(error, Refused) else type(error).__name__)
+        return "done"
+
+    # ----- nodocker: the way back
+
+    def way_data(self, record):
+        """What the way back needs, from what installed.json says."""
+        foreign = record["foreign"]
+        return {"base": record["base"], "foreign": {"id": foreign} if foreign else None, "new_id": record["moved"],
+                "daemon_before": record["daemon_before"], "mapped_before": record["mapped_before"],
+                "timer": record["timer"], "docker_run": record["date"], "units": True}
+
+    def way_back(self, error):
+        """A failed D7: everything goes back through nodocker, from N1 on."""
+        self.say("going back")
+        try:
+            record = self.record()      # should the way back be undone, "nodocker" needs it
+            self.m.remove(IMAGES_DIR)
+            self.journal.begin("nodocker", self.run_id(), after=error, **self.way_data(record))
+        except Exception as problem:
+            with contextlib.suppress(Refused, OSError):
+                self.journal.load()
+            return self.stuck("going back did not begin (%s)" % type(problem).__name__)
+        return self.run_way("N1")
+
+    def check_way(self):
+        self.journal.load()
+        if self.journal.open():
+            raise Refused("an earlier run is not finished: sudo systemctl start claudebot-docker-recover")
+        if not self.contained():
+            raise Refused("nothing to go back: containers are off")
+
+    def nodocker(self):
+        """The part that runs in its own unit."""
+        self.m.lock(FOLDER + "/lock")
+        self.check_way()
+        try:
+            data = self.way_data(json.loads(self.m.read(INSTALLED)))
+        except (ValueError, TypeError, KeyError):
+            raise Refused("missing or not readable: " + INSTALLED) from None
+        try:
+            self.journal.begin("nodocker", self.run_id(), **data)
+        except (Refused, OSError) as error:
+            self.say("Error: %s" % error)
+            return "undone"
+        return self.run_way("N0")
+
+    def run_way(self, first):
+        names = [s.name for s in self.way]
+        name = first
+        try:
+            for step in self.way[names.index(first):]:
+                name = step.name
+                self.journal.step(name)
+                self.say("step " + name)
+                step.do()
+        except Exception as error:
+            text = str(error) if isinstance(error, Refused) else "%s in step %s" % (type(error).__name__, name)
+            self.say("Error: " + text)
+            if self.journal.state["step"] in BEFORE_N3:
+                return self.way_undo(text)
+            return self.stuck("step %s: %s" % (self.journal.state["step"], text))
+        self.say("Containers are off, the bot runs on the Pi again.")
+        self.say("What lay there before: %s/before-nodocker-%s" % (HOME, self.journal.state["run"]))
+        self.say("The containers' folders are kept as /var/lib/claudebot-*.before-*")
+        return self.journal.state["result"]
+
+    def way_undo(self, error):
+        """Before N3 only: the containers go on."""
+        names = [s.name for s in self.way]
+        last = self.journal.state["step"]
+        failed = []
+        for step in reversed(self.way[:names.index(last) + 1 if last else 1]):    # N0: also "idle"
+            try:
+                self.say("undo " + step.name)
+                step.undo()
+            except Exception as problem:
+                failed.append(step.name)
+                self.say("undo %s failed: %s" % (step.name, problem if isinstance(problem, Refused)
+                                                 else type(problem).__name__))
+        if failed:
+            return self.stuck("undo of %s failed (%s)" % (", ".join(failed), error))
+        # "on": the switch that failed could not be taken back, the containers stay
+        result = "on" if self.journal.data.get("after") else "undone"
+        if not self.close(result, error):
+            return "stuck"
+        self.say("Nothing was changed, the containers go on. To go back: sudo sh /root/claude/install.sh nodocker")
+        return result
+
+    # ----- N0 to N2: can be undone
+
+    def size(self, path):
+        total = 0
+        for folder, _, files in os.walk(self.m.path(path)):
+            for name in files:
+                with contextlib.suppress(FileNotFoundError):
+                    total += os.lstat(os.path.join(folder, name)).st_size
+        return total
+
+    def way_check(self):
+        self.systemctl("enable", RECOVER_UNIT)
+        need = self.size(NEW_HOME) + self.size(NEW_KB) + GB
+        if self.m.free(HOME) < need:
+            raise Refused("not enough free space, %d GB are needed" % (need // GB + 1))
+        self.m.lock(UPDATE_LOCK, wait=WAIT_IDLE)
+        self.wait_idle()
+
+    def way_check_undo(self):
+        self.set_update_state("idle")
+
+    def stop_services(self):
+        self.systemctl("stop", "claudebot.service", "claudebot-claude.service", "claudebot-kb.service")
+
+    def way_stop(self):
+        self.stop_services()
+
+    def way_stop_undo(self):
+        self.systemctl("enable", "claudebot.service")
+        self.systemctl("start", "claudebot-kb.service", "claudebot-claude.service", "claudebot.service", ok=None)
+
+    def as_claudebot(self, *args, ok=(0,)):
+        self.m.call(*as_user("claudebot"), *args, ok=ok, timeout=3600)
+
+    def way_copy(self):
+        if not self.journal.data.get("copy_back"):
+            for path in USER_TREES:
+                if self.m.exists(path):
+                    raise Refused("%s exists already, move it away" % path)
+        self.journal.put(copy_back=True)
+        for path in USER_TREES:
+            self.m.remove(path)
+        try:
+            found = os.listdir(self.m.path(NEW_HOME))
+        except OSError:
+            raise Refused("the containers' home cannot be read") from None
+        names = sorted(n for n in found if n != os.path.basename(BACK_HOME) and not n.startswith("before-nodocker-"))
+        self.journal.put(names=names)
+        self.as_claudebot("mkdir", "-m", "0700", "--", self.m.path(BACK_HOME))
+        if names:
+            self.say("copying the home folder back")
+            self.copy_tree(NEW_HOME, names, BACK_HOME, ("root", "root"), ("claudebot", "claudebot"))
+        # a file that sudo made in the container must not come back as a setuid program
+        self.as_claudebot("find", self.m.path(BACK_HOME), "!", "-type", "l", "-perm", "/6000",
+                          "-exec", "chmod", "ug-s", "{}", "+")
+        if self.m.exists(NEW_KB):
+            self.say("copying the knowledge base back")
+            self.as_claudebot("mkdir", "-m", "0700", "--", self.m.path(BACK_KB))
+            self.copy_tree(NEW_KB, ["."], BACK_KB, ("root", "root"), ("claudebot", "claudebot"),
+                           skip=("*.sock", "*.lock"))
+            if self.m.exists(NEW_KB + "/know.db"):
+                self.as_claudebot("python3", "-I", self.m.path(CURRENT + "/kb.py"), "--check",
+                                  "--dir", self.m.path(BACK_KB))
+        self.m.sync()
+        # Already here, not only in N3: a boot must never start the bot once N3 is on the
+        # disk, it would work in the containers after the copy was made.
+        self.systemctl("disable", "claudebot.service")
+
+    def way_copy_undo(self):
+        if self.journal.state["step"] not in BEFORE_N3:
+            raise Refused("the copies are needed now")
+        if self.journal.data.get("copy_back"):
+            for path in USER_TREES:
+                self.m.remove(path)
+
+    # ----- N3 to N8: only forward
+
+    def leave(self):
+        self.stop_services()
+        self.systemctl("disable", "claudebot.service")
+        self.m.remove(DROPIN)
+        self.systemctl("daemon-reload")
+
+    def free_name(self, path):
+        """path, or path.2, path.3 ...: what is there stays."""
+        found, number = path, 1
+        while self.m.exists(found):
+            number += 1
+            found = "%s.%d" % (path, number)
+        return found
+
+    def move(self, old, new):
+        self.as_claudebot("mv", "-n", "-T", "--", self.m.path(old), self.m.path(new))
+
+    def swap(self):
+        names = self.journal.data["names"]
+        before = "%s/before-nodocker-%s" % (HOME, self.journal.state["run"])
+        self.as_claudebot("mkdir", "-p", "--", self.m.path(before))
+        # what was deleted in the container must not come back from the old copy
+        gone = [n for n in HOME_LIST if n not in names]
+        for name in (*names, *gone):
+            new, here = "%s/%s" % (BACK_HOME, name), "%s/%s" % (HOME, name)
+            if name in names and not self.m.exists(new):
+                continue        # done
+            if self.m.exists(here):
+                self.move(here, self.free_name("%s/%s" % (before, name)))
+            if name in names:
+                self.move(new, here)
+        kb = BOT_STATE + "/kb"
+        if self.m.exists(BACK_KB):
+            if self.m.exists(kb):
+                self.move(kb, self.free_name("%s.before-%s" % (kb, self.journal.state["run"])))
+            self.move(BACK_KB, kb)
+        self.as_claudebot("rm", "-f", "--", self.m.path(OLD_COPY))
+        if self.m.exists(BACK_HOME):
+            self.as_claudebot("rmdir", "--", self.m.path(BACK_HOME), ok=None)
+        self.m.sync()
+
+    def restore_timer(self):
+        timer = self.journal.data.get("timer")
+        if timer:
+            if timer["enabled"]:
+                self.systemctl("enable", "git-later.timer")
+            if timer["active"]:
+                self.systemctl("start", "git-later.timer")
+
+    def start_bot(self):
+        self.systemctl("enable", "claudebot.service")
+        self.systemctl("start", "claudebot.service")
+        self.restore_timer()
+        self.wait_polling()
+
+    def tidy(self):
+        self.units_undo()
+        self.m.remove(IMAGES_DIR)
+        for path in (NEW_HOME, NEW_KB):
+            if self.m.exists(path):
+                self.m.rename(path, self.free_name("%s.before-%s" % (path, self.journal.state["run"])))
+
+    def write_daemon(self, text):
+        if text is None:
+            self.m.remove(DAEMON)
+        else:
+            self.m.write(DAEMON, text.encode(), 0o644)
+
+    def docker_back(self):
+        """Docker without user mapping again, if the other container is still the one made here."""
+        data = self.journal.data
+        if data["mapped_before"] or data.get("kept"):
+            return
+        if data.get("gave_up"):
+            return self.map_again()
+        if not data.get("restore"):
+            ids = [i for i, _ in self.foreign_ids()]
+            moved = data.get("new_id")
+            if ids and ids != [moved]:
+                self.journal.put(kept=True)
+                self.say("The other containers have changed: Docker keeps its user mapping and they go on untouched.")
+                return
+            foreign, running, ports = data.get("foreign"), False, []
+            if foreign and ids:
+                found = self.inspect(moved)
+                running = bool(found and found["State"]["Running"])
+                if running:
+                    ports = [p for p in self.m.ports(found) if self.m.answers(p)]
+            self.journal.put(restore=True, ports=ports,
+                             foreign=dict(foreign, running=running) if foreign else None)
+        foreign, moved = data["foreign"], data.get("new_id")
+        info = self.info()
+        if self.mapped(info) and moved:
+            self.m.docker("stop", "--time", "120", moved, timeout=180, ok=None)
+        self.write_daemon(data["daemon_before"])
+        if info is None or self.mapped(info):
+            self.restart_docker()
+            self.wait_docker(False)
+        if foreign and foreign["running"]:
+            try:
+                self.m.docker("start", foreign["id"])
+                self.healthy(foreign["id"], data["ports"])
+            except Refused as error:
+                self.say("The old container: %s" % error)
+                self.journal.put(gave_up=True)
+                self.map_again()
+
+    def map_again(self):
+        """The old container does not run any more: the one made here goes on, with the mapping."""
+        data = self.journal.data
+        foreign, moved = data["foreign"], data.get("new_id")
+        info = self.info()
+        if info and not self.mapped(info):
+            self.m.docker("stop", "--time", "120", foreign["id"], timeout=180, ok=None)
+        settings = json.loads(data["daemon_before"] or "{}") if (data["daemon_before"] or "").strip() else {}
+        settings["userns-remap"] = "default"
+        self.write_daemon(json.dumps(settings, indent=2) + "\n")
+        if not self.mapped(info):
+            self.restart_docker()
+            self.wait_docker(True)
+        if foreign["running"] and moved:
+            self.m.docker("start", moved)
+        self.say("Docker keeps its user mapping, the other container goes on as with containers.")
+
+    def way_finish(self):
+        self.m.remove(INSTALLED)
+        self.set_update_state("idle")
+        after = self.journal.data.get("after")
+        self.journal.end("undone" if after else "done", after)
+        self.m.unlock(UPDATE_LOCK)
+        self.disable_recover()
+
+    # ----- D0 prepare
+
+    def activate(self, refusal):
+        _, text = self.m.call(UPDATE, "activate", ok=None, timeout=8 * 3600)
+        found = re.findall(r"^result: (\w+)$", text, re.M)
+        if not found or found[-1] not in ("ok", "ok_offline"):
+            raise Refused(refusal)
+
+    def prepare(self):
+        self.systemctl("daemon-reload")
+        self.systemctl("enable", RECOVER_UNIT)
+        self.activate("the installed version did not start, containers stay off")
+        if not self.user("claudebot-kb"):
+            self.m.call("useradd", "--system", "--user-group", "--no-create-home", "--shell",
+                        "/usr/sbin/nologin", "claudebot-kb")
+        if not self.user("dockremap"):
+            self.m.call("useradd", "--system", "--user-group", "--no-create-home", "--shell",
+                        "/usr/sbin/nologin", "dockremap")
+        for kind, option in (("u", "--add-subuids"), ("g", "--add-subgids")):
+            if not any(n == "dockremap" for n, _, _ in self.subids(kind)):
+                other = next((s for n, s, _ in self.subids("g" if kind == "u" else "u") if n == "dockremap"), None)
+                start = other or max((s + c for k in "ug" for _, s, c in self.subids(k)), default=100000)
+                self.m.call("usermod", option, "%d-%d" % (start, start + 65535), "dockremap")
+        self.journal.put(base=self.claude_id() - CLAUDE_INSIDE)
+
+    def prepare_undo(self):
+        pass        # back() disables the recover unit once all is undone; the users stay
+
+    # ----- D1 images
+
+    def image_id(self, name):
+        code, text = self.m.docker("image", "inspect", "--format", "{{.Id}}", name, ok=None)
+        return text.strip() if code == 0 else None
+
+    def build_missing(self):
+        for image, which in IMAGES:
+            if not self.image_id(image):
+                text = self.m.read("%s/Dockerfile.%s" % (FILES_DIR, which))
+                if text is None:
+                    raise Refused("the Dockerfiles are missing, run install.sh docker again")
+                self.say("building " + image)
+                self.m.docker("build", "--tag", image, "-", data=text, timeout=3600)
+
+    def record_foreign(self):
+        ids = self.foreign_ids()
+        if not ids:
+            return None
+        if len(ids) > 1:
+            raise Refused("more than one other container: " + ", ".join(n[:40] for _, n in ids))
+        found = self.inspect(ids[0][0])
+        image = self.inspect(found["Image"], "image") if found else None
+        if not image:
+            raise Refused("the other container cannot be read")
+        problem = foreign_problem(found)
+        if problem:
+            raise Refused("the container %s cannot be moved: %s" % (ids[0][1][:40], problem))
+        self.m.write(FOREIGN, json.dumps({"container": found, "image": image}).encode(), 0o600)
+        host = found["HostConfig"]
+        self.say("container %s, image %s, network %s, %d mounts, privileged %s, restart %s" % (
+            ids[0][1][:40], found["Config"]["Image"][:80], host.get("NetworkMode"), len(found.get("Mounts") or []),
+            "yes" if host.get("Privileged") else "no", (host.get("RestartPolicy") or {}).get("Name") or "no"))
+        _, changes = self.m.docker("diff", found["Id"], ok=None)
+        self.say("%d files changed inside the container are not carried over" % len(changes.splitlines()))
+        return {"id": found["Id"], "name": found["Name"].lstrip("/"), "image": found["Image"],
+                "running": bool(found["State"]["Running"])}
+
+    def images(self):
+        info = self.info()
+        if not info:
+            raise Refused("Docker does not answer")
+        mapped = self.mapped(info)
+        # with the mapping already there, the other containers are not touched
+        foreign = None if mapped else self.record_foreign()
+        self.journal.put(mapped_before=mapped, foreign=foreign)
+        self.build_missing()
+        if mapped:
+            return
+        self.m.mkdir(IMAGES_DIR, 0o700)
+        for image, which in IMAGES:
+            self.m.docker("save", "--output", self.m.path("%s/%s.tar" % (IMAGES_DIR, which)), image, timeout=1800)
+        if foreign:
+            self.m.docker("save", "--output", self.m.path(IMAGES_DIR + "/foreign.tar"), foreign["image"],
+                          timeout=3600)
+        self.m.docker("image", "rm", *(image for image, _ in IMAGES))
+        self.m.sync()
+
+    def images_undo(self):
+        self.m.remove(IMAGES_DIR)
+
+    # ----- D2 stop
+
+    def timer_state(self):
+        if self.unit("git-later.timer", "LoadState") != "loaded":
+            return None
+        return {"enabled": self.ask_systemctl("is-enabled", "git-later.timer") == "enabled",
+                "active": self.ask_systemctl("is-active", "git-later.timer") == "active"}
+
+    def stop(self):
+        self.m.lock(UPDATE_LOCK, wait=WAIT_IDLE)
+        self.wait_idle()
+        self.journal.put(stopped=True, timer=self.timer_state())
+        self.systemctl("stop", "claudebot.service")
+        if self.journal.data["timer"]:
+            self.systemctl("stop", "git-later.timer")
+            self.systemctl("disable", "git-later.timer")
+            deadline = self.m.clock() + 900
+            while self.ask_systemctl("is-active", "git-later.service") in ("active", "activating"):
+                if self.m.clock() >= deadline:
+                    raise Refused("git-later is still running")
+                self.m.sleep(5)
+        names = self.busy_below_home()
+        if names:
+            raise Refused("a program of claudebot still works in %s, end it first" % ", ".join(names))
+
+    def busy_below_home(self):
+        uid = self.user("claudebot")[0]
+        proc, found = self.m.path("/proc"), set()
+        try:
+            pids = [p for p in os.listdir(proc) if p.isdigit()]
+        except OSError:
+            raise Refused("the running programs cannot be read") from None
+        for pid in pids:
+            try:
+                status = self.m.read("/proc/%s/status" % pid).decode("utf-8", "replace")
+                owner = int(re.search(r"^Uid:\s+(\d+)", status, re.M)[1])
+                folder = os.readlink(os.path.join(proc, pid, "cwd"))
+            except (OSError, AttributeError, TypeError):
+                continue        # the program has ended
+            if owner == uid:
+                found.update(n for n in HOME_LIST if inside(folder, self.m.path("%s/%s" % (HOME, n))))
+        return sorted(found)
+
+    def stop_undo(self):
+        data = self.journal.data
+        if data.get("stopped"):
+            self.restore_timer()
+            self.systemctl("start", "claudebot.service")
+        self.set_update_state("idle")
+        if data.get("stopped"):
+            self.wait_polling()
+
+    # ----- D3 copy
+
+    def count(self, user, group, paths, skip=()):
+        """(entries for each type, bytes) of what a user finds."""
+        words = [*as_user(user, group), "find", *paths, "!", "-type", "s"]
+        for pattern in skip:
+            words += ["!", "-name", pattern]
+        _, text = self.m.call(*words, "-printf", "%y %s\\n", timeout=3600)
+        kinds, total = {}, 0
+        for line in text.splitlines():
+            kind, size = line.split()
+            kinds[kind] = kinds.get(kind, 0) + 1
+            total += 0 if kind == "d" else int(size)
+        return kinds, total
+
+    def copy_tree(self, source, names, new, reader, writer, skip=()):
+        tar = ["tar", "--create", "--file=-", "--format=posix", "--directory=" + self.m.path(source),
+               *("--exclude=" + p for p in skip)]
+        self.m.pipe([*as_user(*reader), *tar, "--", *names],
+                    [*as_user(*writer), "tar", "--extract", "--file=-", "--preserve-permissions",
+                     "--directory=" + self.m.path(new)])
+        whole = names == ["."]
+        old_side = self.count(*reader, [self.m.path(source) if whole else self.m.path("%s/%s" % (source, n))
+                                        for n in names], skip)
+        new_side = self.count(*writer, [self.m.path(new) if whole else self.m.path("%s/%s" % (new, n))
+                                        for n in names], skip)
+        if old_side != new_side:
+            raise Refused("the copy of %s is not complete" % source)
+
+    def copy(self):
+        claude = self.claude_id()
+        kb = self.user("claudebot-kb")
+        if not kb:
+            raise Refused("the user claudebot-kb is missing")
+        if not self.journal.data.get("leftover") and any(self.m.exists(p) for p in (NEW_HOME, NEW_KB)):
+            raise Refused("%s or %s exists already" % (NEW_HOME, NEW_KB))
+        self.journal.put(copy=True)
+        for path in (NEW_HOME, NEW_HOME + ".new", NEW_KB, NEW_KB + ".new"):
+            self.m.remove(path)
+        names = [n for n in HOME_LIST if self.m.exists("%s/%s" % (HOME, n))]
+        self.journal.put(left=sorted(n for n in os.listdir(self.m.path(HOME)) if n not in HOME_LIST))
+        self.m.mkdir(NEW_HOME + ".new", 0o700, claude, claude)
+        if names:
+            self.say("copying the home folder")
+            self.copy_tree(HOME, names, NEW_HOME + ".new", ("claudebot", "claudebot"), (claude, claude))
+        self.m.mkdir(NEW_KB + ".new", 0o700, *kb)
+        if self.m.exists(BOT_STATE + "/kb"):
+            self.say("copying the knowledge base")
+            self.copy_tree(BOT_STATE + "/kb", ["."], NEW_KB + ".new", ("claudebot", "claudebot"),
+                           ("claudebot-kb", "claudebot-kb"), skip=("*.sock", "*.lock"))
+            if self.m.exists(BOT_STATE + "/kb/know.db"):
+                self.m.call(*as_user("claudebot-kb"), "python3", "-I", self.m.path(CURRENT + "/kb.py"),
+                            "--check", "--dir", self.m.path(NEW_KB + ".new"), timeout=900)
+        self.m.sync()
+        self.m.rename(NEW_HOME + ".new", NEW_HOME)
+        self.m.rename(NEW_KB + ".new", NEW_KB)
+
+    def copy_undo(self):
+        if self.entered():
+            raise Refused("the containers were in use: their files are not deleted")
+        if self.journal.data.get("copy"):
+            for path in (NEW_HOME, NEW_HOME + ".new", NEW_KB, NEW_KB + ".new"):
+                self.m.remove(path)
+
+    # ----- D4 mapping
+
+    def restart_docker(self):
+        self.systemctl("reset-failed", "docker.service", "docker.socket", ok=None)
+        self.systemctl("restart", "docker.service", timeout=600)
+
+    def wait_docker(self, mapped):
+        deadline = self.m.clock() + 60
+        while True:
+            info = self.info()
+            if info and self.mapped(info) is mapped:
+                return
+            if self.m.clock() >= deadline:
+                raise Refused("Docker does not answer %s user mapping" % ("with" if mapped else "without"))
+            self.m.sleep(2)
+
+    def ours(self, run_id=None):
+        """Containers this program made: of one run, or of any."""
+        label = MOVED + ("=" + run_id if run_id else "")
+        _, text = self.m.docker("ps", "--all", "--no-trunc", "--filter", "label=" + label, "--format", "{{.ID}}")
+        old = (self.journal.data.get("foreign") or {}).get("id")
+        return [i for i in text.split() if i != old]
+
+    def remove_ours(self, run_id=None):
+        for found in self.ours(run_id):
+            self.m.docker("stop", "--time", "120", found, timeout=180, ok=None)
+            self.m.docker("rm", "--force", found)
+
+    def running(self, container_id):
+        found = self.inspect(container_id)
+        if not found:
+            return None
+        return bool(found["State"]["Running"]), found.get("RestartCount", 0)
+
+    def healthy(self, container_id, ports):
+        """Runs, restarts nothing and answers on the ports it had."""
+        first = self.running(container_id)
+        baseline = first[1] if first else 0
+
+        def good():
+            now = self.running(container_id)
+            return bool(now and now[0] and now[1] == baseline and all(self.m.answers(p) for p in ports))
+
+        if not ports:
+            self.m.sleep(QUIET_RUN)
+            ok = good()
+        else:
+            deadline = self.m.clock() + HEALTH_LIMIT
+            while not good() and self.m.clock() < deadline:
+                self.m.sleep(5)
+            ok = good()
+            if ok:
+                self.m.sleep(STEADY)
+                ok = good()
+        if not ok:
+            raise Refused("the container does not run as before")
+
+    def load(self, which):
+        self.m.docker("load", "--input", self.m.path("%s/%s.tar" % (IMAGES_DIR, which)), timeout=3600)
+
+    def move_foreign(self, foreign):
+        old = json.loads(self.m.read(FOREIGN))["container"]
+        self.load("foreign")
+        if self.image_id(foreign["image"]) != foreign["image"]:
+            raise Refused("the loaded image is not the recorded one")
+        if plain_name(old["Config"]["Image"]):
+            self.m.docker("tag", foreign["image"], old["Config"]["Image"])
+        self.remove_ours()      # left by an earlier run, they would hold the name and the ports
+        new_id = self.m.create(foreign["name"], create_body(old, self.journal.state["run"]))
+        self.journal.put(new_id=new_id)
+        new = self.inspect(new_id)
+        problem = difference(old, new) if new else "missing"
+        if problem:
+            raise Refused("the new container differs from the old one: " + problem)
+        if foreign["running"]:
+            self.m.docker("start", new_id)
+            self.healthy(new_id, self.journal.data["ports"])
+
+    def mapping(self):
+        data = self.journal.data
+        if data["mapped_before"]:
+            return
+        foreign = data["foreign"]
+        before = self.m.read(DAEMON)
+        try:
+            settings = json.loads(before) if before and before.strip() else {}
+            settings["userns-remap"] = "default"
+        except (ValueError, TypeError):
+            raise Refused(DAEMON + " is not readable JSON") from None
+        ports = []
+        if foreign and foreign["running"]:
+            old = self.inspect(foreign["id"])
+            ports = [p for p in self.m.ports(old) if self.m.answers(p)]
+        self.journal.put(daemon_saved=True, daemon_before=None if before is None else before.decode(), ports=ports)
+        if foreign:
+            self.say("stopping " + foreign["name"][:40])
+            self.m.docker("stop", "--time", "120", foreign["id"], timeout=180)
+        self.m.write(DAEMON, (json.dumps(settings, indent=2) + "\n").encode(), 0o644)
+        self.restart_docker()
+        self.wait_docker(True)
+        if foreign:
+            self.move_foreign(foreign)
+        for _, which in IMAGES:
+            self.load(which)
+
+    def mapping_undo(self):
+        data = self.journal.data
+        if not data.get("daemon_saved"):
+            return
+        info = self.info()
+        if self.mapped(info):
+            self.remove_ours(self.journal.state["run"])
+        before = data["daemon_before"]
+        if before is None:
+            self.m.remove(DAEMON)
+        else:
+            self.m.write(DAEMON, before.encode(), 0o644)
+        if info is None or self.mapped(info):
+            self.restart_docker()
+            self.wait_docker(False)
+        foreign = data.get("foreign")
+        if foreign and foreign["running"]:
+            self.m.docker("start", foreign["id"])
+            self.healthy(foreign["id"], data.get("ports", []))
+
+    # ----- D5 units
+
+    def install_files(self):
+        """Programs, units and tmpfiles from the staged copies."""
+        claude = self.claude_id()
+        for name, target in (*BINARIES, *((n, UNITS + "/" + n) for n in UNIT_NAMES)):
+            data = self.m.read(FILES_DIR + "/" + name)
+            if data is None:
+                raise Refused("a file is missing, run install.sh docker again: " + name)
+            self.m.write(target, data, 0o644 if target.startswith(UNITS) else 0o755)
+        self.m.write(TMPFILES, (TMPFILES_TEXT % (claude, claude)).encode(), 0o644)
+
+    def units(self):
+        self.journal.put(units=True)
+        self.install_files()
+        self.m.call("systemd-tmpfiles", "--create", self.m.path(TMPFILES))
+        self.systemctl("daemon-reload")
+        self.systemctl("enable", "claudebot-firewall.service")
+        self.systemctl("start", "claudebot-firewall.service")
+        self.m.call(FIREWALL, "check")
+
+    def units_undo(self):
+        if not self.journal.data.get("units"):
+            return
+        self.systemctl("stop", "claudebot-claude.service", "claudebot-kb.service", ok=None)
+        self.m.docker("rm", "--force", "claudebot-claude", "claudebot-kb", ok=None)
+        self.m.docker("network", "rm", "claudebot-claude", ok=None)
+        self.systemctl("disable", "claudebot-firewall.service", ok=None)
+        self.systemctl("stop", "claudebot-firewall.service", ok=None)
+        if self.m.exists(FIREWALL):
+            self.m.call(FIREWALL, "remove")
+        for path in OWN:
+            if path != DAEMON:
+                self.m.remove(path)
+        self.systemctl("daemon-reload")
+
+    # ----- D6 probe
+
+    def probe(self):
+        self.journal.put(probed=True)
+        self.systemctl("start", "claudebot-kb.service", "claudebot-claude.service")
+        self.m.call(SELFTEST, "apart", timeout=900)
+
+    def probe_undo(self):
+        if self.journal.data.get("probed"):
+            self.systemctl("stop", "claudebot-claude.service", "claudebot-kb.service", ok=None)
+
+    # ----- D7 live
+
+    def live(self):
+        claude = self.claude_id()
+        self.journal.put(old_copy=True)
+        date = time.strftime("%Y-%m-%d", time.localtime(self.m.clock()))
+        self.m.call(*as_user("claudebot"), "tee", "--", self.m.path(OLD_COPY), data=(OLD_COPY_TEXT % date).encode())
+        self.m.write(DROPIN, (DROPIN_TEXT % claude).encode(), 0o644)
+        self.journal.put(live=True)
+        self.systemctl("daemon-reload")
+        self.systemctl("start", "claudebot.service")
+        self.wait_polling()
+        self.m.call(SELFTEST, "live", timeout=900)
+
+    def live_undo(self):      # never once the bot may have worked there, see back()
+        if self.journal.data.get("old_copy"):
+            self.m.call(*as_user("claudebot"), "rm", "-f", "--", self.m.path(OLD_COPY))
+
+    # ----- D8 finish
+
+    def record(self):
+        """installed.json: what nodocker will need."""
+        data = self.journal.data
+        foreign = data.get("foreign") or {}
+        record = {"base": data["base"], "foreign": foreign.get("id"), "moved": data.get("new_id"),
+                  "daemon_before": data.get("daemon_before"), "mapped_before": data["mapped_before"],
+                  "timer": data.get("timer"), "date": self.journal.state["run"]}
+        self.m.write(INSTALLED, json.dumps(record, indent=1).encode(), 0o600)
+        return record
+
+    def finish(self):
+        self.record()
+        self.m.remove(IMAGES_DIR)
+        self.set_update_state("idle")
+        self.journal.end("done")
+        self.m.unlock(UPDATE_LOCK)
+        self.disable_recover()
+
+    # ----- preflight, reading only
+
+    def preflight(self):
+        """The first problem ends it. True when the containers are already on."""
+        if self.source is None:
+            raise Refused("run it from the clone: sudo sh /root/claude/install.sh docker")
+        code, text = self.m.call("python3", "-IB", os.path.join(self.source, "system", "claudebot-setup"),
+                                 "ready", ok=None)
+        if code != 0:
+            print(text, end="")
+            raise Refused("this computer is not ready for containers, see above")
+        self.journal.load()
+        if self.journal.open():
+            raise Refused("an earlier run is not finished: sudo systemctl start claudebot-docker-recover")
+        if self.contained():
+            return True
+        ids = [] if self.mapped(self.info()) else self.foreign_ids()
+        if len(ids) > 1:
+            raise Refused("more than one other container: " + ", ".join(n[:40] for _, n in ids))
+        images = 0
+        if ids:
+            found = self.inspect(ids[0][0])
+            problem = foreign_problem(found) if found else "it cannot be read"
+            if problem:
+                raise Refused("the container %s cannot be moved: %s" % (ids[0][1][:40], problem))
+            images = (self.inspect(found["Image"], "image") or {}).get("Size", 0)
+        if self.unit("claudebot.service", "ActiveState") != "active" or \
+                not self.unit("claudebot.service", "StatusText").startswith("polling"):
+            raise Refused("the bot is not running: sudo systemctl status claudebot")
+        self.fits()
+        home = self.look_at_home()
+        old = self.journal.state or {}
+        leftover = old.get("result") == "undone" and bool(old.get("data", {}).get("copy"))
+        for path in (NEW_HOME, NEW_KB):
+            if self.m.exists(path) and not leftover:
+                raise Refused("%s exists already, move it away" % path)
+        need = 2 * home + 4 * images + 8 * GB
+        if self.m.free("/var/lib") < need:
+            raise Refused("not enough free space, %d GB are needed" % (need // GB + 1))
+        for tool in TOOLS:
+            if not any(os.access(self.m.path("%s/%s" % (d, tool)), os.X_OK) for d in PATHS):
+                raise Refused("%s is missing" % tool)
+        return False
+
+    def fits(self):
+        for name, mark in (("bot.py", re.compile("CLAUDEBOT_RUN")), ("kb.py", CONTAINED), ("box.py", CONTAINED)):
+            try:
+                with open(os.path.join(self.source, "bot", name), encoding="utf-8") as f:
+                    text = f.read()
+            except OSError:
+                text = ""
+            if not mark.search(text):
+                raise Refused("%s of the clone cannot run in containers: sudo git -C /root/claude pull" % name)
+
+    def look_at_home(self):
+        """Bytes of what would be copied; refuses what is not claudebot's or is mounted."""
+        uid = self.user("claudebot")[0]
+        for line in (self.m.read("/proc/self/mountinfo") or b"").decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if len(parts) > 4 and any(inside(parts[4], "%s/%s" % (HOME, n)) for n in HOME_LIST):
+                raise Refused("something is mounted below %s, unmount it" % HOME)
+        total, todo = 0, [self.m.path("%s/%s" % (HOME, n)) for n in HOME_LIST]
+        while todo:
+            path = todo.pop()
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if info.st_uid != uid:
+                raise Refused("not owned by claudebot: " + os.path.relpath(path, self.m.path(HOME)))
+            if stat.S_ISDIR(info.st_mode):
+                todo += [e.path for e in os.scandir(path)]
+            else:
+                total += info.st_size
+        return total
+
+    # ----- the clone's files
+
+    def stage(self):
+        """Copies what is needed: from then on the clone is not read any more."""
+        files = {}
+        for name, source in STAGED:
+            try:
+                with open(os.path.join(self.source, source), "rb") as f:
+                    files[name] = f.read()
+            except OSError:
+                raise Refused("missing in the clone: " + source) from None
+        for name, data in files.items():
+            self.m.write(FILES_DIR + "/" + name, data, 0o600)
+        for name, target in PROGRAMS:
+            self.m.write(target, files[name], 0o755)
+        self.m.write(UNITS + "/" + RECOVER_UNIT, files[RECOVER_UNIT], 0o644)
+
+    # ----- start, follow, refresh
+
+    def start(self, kind="docker"):
+        """"docker" or "nodocker" typed by hand: stage, run in a unit of its own and follow it."""
+        if kind == "nodocker":
+            self.check_way()
+        elif self.preflight():
+            self.say("containers are on already: new files and a self test")
+            self.refresh()
+            self.activate("the installed version did not start in the containers, see: journalctl -u claudebot")
+            self.m.call(SELFTEST, "live", timeout=900)
+            return "done"
+        if self.source:
+            self.stage()
+        before = self.m.read(JOURNAL)
+        shown = len(self.m.read(LOG) or b"")
+        self.m.call("systemd-run", "--unit=" + RUN_UNIT, "--collect", "/usr/bin/python3", "-IB",
+                    PROGRAMS[0][1], "run", kind)
+        return self.follow(before, shown)
+
+    def follow(self, before, shown):
+        started = self.m.clock()
+        while True:
+            log = self.m.read(LOG) or b""
+            if len(log) > shown:
+                print(log[shown:].decode("utf-8", "replace"), end="", flush=True)
+                shown = len(log)
+            text = self.m.read(JOURNAL)
+            if text and text != before:
+                result = json.loads(text).get("result")
+                if result:
+                    return result
+            if self.m.clock() - started > 10 and \
+                    self.ask_systemctl("is-active", RUN_UNIT) not in ("active", "activating"):
+                raise Refused("the run ended without a result: journalctl -u " + RUN_UNIT)
+            self.m.sleep(1)
+
+    def refresh(self):
+        """New files for a Pi that runs with containers. Restarts nothing."""
+        if not self.contained():
+            raise Refused("containers are off")
+        self.m.lock(FOLDER + "/lock")
+        self.journal.load()
+        if self.journal.open():
+            raise Refused("an earlier run is not finished: sudo systemctl start claudebot-docker-recover")
+        self.stage()
+        self.install_files()
+        self.m.call("systemd-tmpfiles", "--create", self.m.path(TMPFILES))
+        self.systemctl("daemon-reload")
+        self.build_missing()
+        text = (DROPIN_TEXT % self.claude_id()).encode()
+        if self.m.read(DROPIN) != text:
+            self.m.write(DROPIN, text, 0o644)
+            self.systemctl("daemon-reload")
+
+
+# ----- command line
+
+USAGE = "use: claudebot-docker preflight|docker|nodocker|refresh|recover|selftest [full]"
+
+
+def main(argv, machine=None):
+    words = tuple(argv)
+    # "idle" is for install.sh only: exit 1 while a run is open. It reads and changes nothing.
+    if words not in (("idle",), ("preflight",), ("docker",), ("nodocker",), ("refresh",), ("recover",), ("selftest",),
+                     ("selftest", "full"), ("run", "docker"), ("run", "nodocker")):
+        print(USAGE, file=sys.stderr)
+        return 2
+    # A stop of the computer ends it like a power cut: the recover unit takes over.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(1))
+    os.umask(0o022)
+    here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    source = here if os.path.isfile(os.path.join(here, "system", "claudebot-setup")) else None
+    try:
+        if machine is None and os.geteuid() != 0:
+            raise Refused("run it as root")
+        switch = Switch(machine, source)
+        if words == ("idle",):
+            return 1 if switch.journal.open() else 0
+        if words == ("preflight",):
+            switch.preflight()
+        elif words in (("docker",), ("nodocker",)):
+            return 0 if switch.start(words[0]) == "done" else 1
+        elif words == ("run", "docker"):
+            return 0 if switch.docker() == "done" else 1
+        elif words == ("recover",):
+            return 0 if switch.recover() in ("done", "undone") else 1
+        elif words == ("run", "nodocker"):
+            return 0 if switch.nodocker() == "done" else 1
+        elif words == ("refresh",):
+            switch.refresh()
+        else:
+            if not switch.contained():
+                raise Refused("containers are off")
+            # "apart" plays the bot and is only for a switch while the bot is off.
+            os.execv(SELFTEST, [SELFTEST, "full" if "full" in words else "live"])
+    except KeyboardInterrupt:
+        print("\nThe run goes on. Its result: sudo journalctl -u " + RUN_UNIT, file=sys.stderr)
+        return 1
+    except (Refused, OSError) as error:
+        print("Error: %s" % error, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

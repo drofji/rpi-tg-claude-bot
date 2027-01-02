@@ -203,7 +203,10 @@ class ReportTest(unittest.TestCase):
 
     def test_good(self):
         self.assertEqual(self.lines("stop"), [])
-        self.assertIn("yet", setup.report(good())[0][1])
+        self.assertEqual(setup.report(good())[0], ("note", "containers: off"))
+        on = setup.report(dict(good(), contained=True, since="2027-01-01"))[0]
+        self.assertEqual(on, ("note", "containers: on since 2027-01-01"))
+        self.assertEqual(setup.report(dict(good(), contained=True))[0], ("note", "containers: on"))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(setup.check(good()), 0)
@@ -231,12 +234,31 @@ class ReportTest(unittest.TestCase):
     def test_foreign(self):
         names = ["a%d" % n for n in range(7)]
         for kind in ("containers", "images", "volumes"):
-            self.has("stop", "would hide these %s: a0, a1, a2, a3, a4 and 2 more" % kind, **{kind: names})
+            level = "stop" if kind == "containers" else "note"
+            self.has(level, "would hide these %s: a0, a1, a2, a3, a4 and 2 more" % kind, **{kind: names})
             self.has("stop", "cannot list", **{kind: None})
             mapped = self.docker(SecurityOptions=["name=seccomp,profile=builtin", "name=userns"])
             self.has("note", "would hide", docker=mapped, **{kind: names})
             self.assertEqual(self.lines("stop", docker=mapped, **{kind: names}), [])
         self.has("note", "networks: other", networks=["bridge", "claudebot-bot", "other"])
+
+    def test_one_container(self):
+        self.has("note", "containers: homeassistant", containers=["homeassistant", "claudebot-kb"])
+        self.assertEqual(self.lines("stop", containers=["homeassistant"], images=["x:1"], volumes=["v"]), [])
+        self.has("stop", "containers: homeassistant, other", containers=["homeassistant", "other"])
+
+    def test_ready(self):
+        def stops(**changes):
+            return [t for level, t in setup.report(dict(good(), **changes), True) if level == "stop"]
+
+        off = {"controllers": ["cpu"]}
+        self.assertEqual(stops(), [])
+        self.assertEqual(stops(**off), ["memory control is off, type: sudo sh /root/claude/install.sh memory,"
+                                        " then sudo reboot"])
+        self.assertEqual(stops(cmdline=LINE + " " + WORD, **off), ["memory control is off, type: sudo reboot"])
+        with mock.patch.object(setup, "collect", return_value=dict(good(), **off)):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual((setup.main(["check"]), setup.main(["ready"])), (0, 2))
 
     def test_daemon(self):
         self.has("ok", "no daemon.json")
@@ -302,6 +324,28 @@ class CollectTest(unittest.TestCase):
         self.assertTrue(setup.report(facts))
 
 
+class SinceTest(unittest.TestCase):
+    def test_from_the_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            def put(name, text):
+                path = os.path.join(root, name)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as f:
+                    f.write(text)
+
+            def found():
+                facts = setup.collect(run=lambda args: None, root=root)
+                return facts["contained"], facts["since"]
+
+            self.assertEqual(found(), (False, None))
+            put(setup.DROPIN, "")
+            self.assertEqual(found(), (True, None))
+            put(setup.INSTALLED, '{"date": "20270101-0930"}')
+            self.assertEqual(found(), (True, "2027-01-01"))
+            put(setup.INSTALLED, '{"date": 5}')
+            self.assertEqual(found(), (True, None))
+
+
 class InstallTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -340,7 +384,8 @@ class InstallTest(unittest.TestCase):
         return done, calls
 
     def test_unknown_word(self):
-        for words in (["docker"], ["memory", "redo"], ["check", "x"], ["memory", "undo", "x"], [""]):
+        for words in (["ready"], ["memory", "redo"], ["check", "x"], ["memory", "undo", "x"], [""],
+                      ["docker", "x"], ["nodocker", "x"], ["selftest", "x"], ["refresh"], ["preflight"]):
             done, calls = self.run_script(*words)
             self.assertEqual((done.returncode, calls), (1, []), words)
             self.assertIn("use:", done.stderr)
@@ -352,6 +397,109 @@ class InstallTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual([c for c in calls if c.startswith("python3")],
                              ["python3 " + " ".join(["-IB", setup_path, *words])])
+
+    def test_words_reach_docker(self):
+        program = os.path.join(os.path.realpath(self.tmp), "system", "claudebot-docker")
+        for words in (["nodocker"], ["selftest"], ["selftest", "full"]):
+            done, calls = self.run_script(*words)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual([c for c in calls if c.startswith("python3")],
+                             ["python3 " + " ".join(["-IB", program, *words])])
+
+    def whole(self, preflight=0, contained=False, idle=None):
+        """install.sh with its places in the temporary folder and every program a stub."""
+        stubs = os.path.join(self.tmp, "stubs")
+        note = 'echo "${0##*/} $*" >> "%s"\n' % self.log
+
+        def stub(name, body=""):
+            path = os.path.join(stubs, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + note + body)
+            os.chmod(path, 0o755)
+
+        stub("python3", 'case "$*" in\n*preflight) exit %d ;;\n*idle) exit %d ;;\nesac\n'
+             % (preflight, idle or 0))
+        for name in ("setpriv", "systemd-run", "systemctl", "getent", "useradd", "claudebot-update"):
+            stub(name)
+        stub("install", 'case "$1" in\n-d) for last; do :; done; %s -p "$last" ;;\nesac\n'
+             % shutil.which("mkdir"))
+        places = {"etc": "etc", "opt": "opt", "var": "var", "units": "units", "journal": "journal.json"}
+        with open(self.script) as f:
+            lines = f.read().splitlines(True)
+        for n, line in enumerate(lines):
+            name = line.partition("=")[0]
+            if name in places:
+                lines[n] = "%s=%s\n" % (name, os.path.join(self.tmp, places[name]))
+        script = os.path.join(self.tmp, "whole.sh")
+        with open(script, "w") as f:
+            f.write("".join(lines).replace("/usr/local/bin/$name-update", stubs + "/$name-update")
+                    .replace("/var/lib/$name/", self.tmp + "/home-state/"))
+        os.makedirs(os.path.join(self.tmp, "etc"), exist_ok=True)
+        os.makedirs(os.path.join(self.tmp, "units", "claudebot.service.d"), exist_ok=True)
+        for name in ("token", "config.env"):
+            with open(os.path.join(self.tmp, "etc", name), "w") as f:
+                f.write("x\n")
+        if idle is not None:
+            open(os.path.join(self.tmp, "journal.json"), "w").close()
+        if contained:
+            open(os.path.join(self.tmp, "units", "claudebot.service.d", "container.conf"), "w").close()
+        return script
+
+    def order(self, calls):
+        """The calls that matter, as short words in their order."""
+        words = []
+        for call in calls:
+            program, _, rest = call.partition(" ")
+            if program == "python3":
+                words.append(rest.split()[-1])
+            elif program == "claudebot-update":
+                words.append(rest.split()[0])
+            elif program == "systemd-run":
+                words.append("activate later")
+        return words
+
+    def test_docker(self):
+        done, calls = self.run_script("docker", script=self.whole())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(calls), ["preflight", "bootstrap", "docker"])
+        self.assertIn("preflight", [c for c in calls if c.split()[0] not in ("id", "find", "git")][0])
+        self.assertNotIn("Installed.", done.stdout)
+
+    def test_docker_stops_at_the_preflight(self):
+        done, calls = self.run_script("docker", script=self.whole(preflight=1))
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(self.order(calls), ["preflight"])
+        self.assertEqual({c.split()[0] for c in calls}, {"id", "find", "git", "python3"})
+
+    def test_plain_install(self):
+        done, calls = self.run_script(script=self.whole())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(calls), ["bootstrap", "activate later"])
+
+    def test_plain_install_with_containers(self):
+        done, calls = self.run_script(script=self.whole(contained=True))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(calls), ["bootstrap", "refresh", "activate later"])
+
+    def test_open_run_stops_every_install(self):
+        script = self.whole(idle=1)
+        for words in ([], ["docker"]):
+            done, calls = self.run_script(*words, script=script)
+            self.assertEqual(done.returncode, 1, words)
+            self.assertIn("an earlier run is not finished: sudo systemctl start claudebot-docker-recover",
+                          done.stderr)
+            self.assertEqual(self.order(calls), ["idle"], words)
+            self.assertEqual({c.split()[0] for c in calls}, {"id", "find", "git", "python3"}, words)
+        # the other words install nothing and go on
+        for words in (["check"], ["nodocker"], ["selftest"]):
+            done, calls = self.run_script(*words, script=script)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertNotIn("idle", self.order(calls), words)
+
+    def test_closed_run_installs(self):
+        done, calls = self.run_script(script=self.whole(idle=0))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.order(calls), ["idle", "bootstrap", "activate later"])
 
     def test_no_word_goes_on(self):
         done, calls = self.run_script()

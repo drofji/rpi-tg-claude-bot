@@ -30,6 +30,8 @@ import tempfile
 import threading
 import time
 
+# claudebot-container starts only programs with this line
+CONTAINER = 1
 VERSION = 2
 MESSAGE = 256 * 1024
 DIAL = 60.0       # so long the bot may take to listen
@@ -43,6 +45,11 @@ PIECE = 1024 * 1024
 NAMES = 128 * 1024             # so much JSON a list may take
 LOCK_WAIT = 5.0
 UMASK = 0o22                   # main() reads the real one
+INSIDE = False                 # in Claude's container; main() reads it
+LATER = "/etc/git-policy/git-later"
+LATER_FIRST = 60.0             # so long after the start its first run
+LATER_EVERY = 300.0
+LATER_LIMIT = 600.0
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
 closed_area = "/"              # the bot's state folder, set by main(); until then every root is refused
 
@@ -885,13 +892,35 @@ class Box:
 
 # ---------------------------------------------------------------- command line
 
+def deferred():
+    """In the container no timer of the system makes the commits that wait for the evening."""
+    wait = LATER_FIRST
+    while True:
+        time.sleep(wait)
+        wait = LATER_EVERY
+        try:
+            if os.access(LATER, os.X_OK):
+                subprocess.run([LATER, "run"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=LATER_LIMIT)
+        except Exception as e:
+            log("git-later:", e)
+
+
 def main(path):
-    global UMASK, closed_area
+    global UMASK, INSIDE, closed_area
     UMASK = os.umask(0o22)    # before any thread
     os.umask(UMASK)
     closed_area = os.path.realpath(os.path.dirname(os.path.abspath(path)))
+    INSIDE = os.environ.get("CLAUDEBOT_CONTAINER") == "1"
+    ended = []
+    if INSIDE:    # the bot may be away for long: wait for it, until the container is stopped
+        signal.signal(signal.SIGTERM, lambda *_: ended.append(True))
+        try:
+            threading.Thread(target=deferred, daemon=True).start()
+        except RuntimeError as e:
+            log("no thread:", e)
     end = time.monotonic() + DIAL
-    while True:
+    while not ended:
         link = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         link.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * MESSAGE)
         try:
@@ -899,9 +928,11 @@ def main(path):
             break
         except OSError:
             link.close()
-            if time.monotonic() > end:
+            if not INSIDE and time.monotonic() > end:
                 return 1
             time.sleep(0.5)
+    else:
+        return 0
 
     def stop(*_):
         try:
@@ -916,6 +947,8 @@ def main(path):
     signal.set_wakeup_fd(wake)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if ended:    # stopped between the connection and the new handler
+        return 0
 
     def watch():
         while os.read(woken, 1)[0] not in (signal.SIGTERM, signal.SIGINT):

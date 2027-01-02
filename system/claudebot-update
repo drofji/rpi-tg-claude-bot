@@ -26,7 +26,7 @@ import unicodedata
 NAME = "claudebot"
 REPO_URL = "https://github.com/drofji/rpi-tg-claude-bot"
 BRANCH = "main"
-SYSTEM_VERSION = 2
+SYSTEM_VERSION = 3
 FILES = ("bot.py", "updates.py")
 OPTIONAL = ("kb.py", "box.py")   # installed when the commit has them
 SOCKET_MAY_INSTALL = True       # anyone in the socket's group may install the reviewed candidate
@@ -48,6 +48,7 @@ GIT_ENV = dict(CLEAN_ENV, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null"
                GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
 NOBODY = ("/usr/bin/setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs")
 COMPILE = "import sys; compile(sys.stdin.buffer.read(), sys.argv[1], 'exec', dont_inherit=True)"
+CONTAINED = re.compile(rb"^CONTAINER = 1$", re.M)   # an optional file that can run in a container
 
 
 class Refused(Exception):
@@ -176,6 +177,14 @@ class Updater:
                 self.set_status(state="idle")
             yield
 
+    # ----- containers
+
+    def contained(self):    # written by "install.sh docker"
+        return os.path.lexists(os.path.join(self.unit_dir, self.name + ".service.d", "container.conf"))
+
+    def fits(self, files):  # {name: content}: with containers every optional file must be there and say so
+        return not self.contained() or all(CONTAINED.search(files.get(n) or b"") for n in self.optional)
+
     # ----- git (objects only, never a checkout)
 
     def git(self, *args, ok=(0,)):
@@ -239,6 +248,8 @@ class Updater:
             raise Refused("__version__ or REQUIRES_SYSTEM missing")
         for name, data in files.items():
             self.check_syntax(name, data)
+        if not self.fits(files):
+            raise Refused("this version cannot run in containers")
         return files, version[1], int(requires[1])
 
     def check_syntax(self, name, data):
@@ -475,6 +486,8 @@ class Updater:
             os.unlink(self.path("transaction.json"))
 
     def restore_legacy(self):
+        if self.contained():
+            raise Refused("containers are on; first: install.sh nodocker")
         saved = read_bytes(os.path.join(self.backup, self.name + ".service"))
         if saved is None:
             raise Refused("no saved old unit")
@@ -622,6 +635,8 @@ class Updater:
             old, new = self.installed(), self.previous()
             if not new or new == old:
                 raise Refused("there is no previous release")
+            if not self.fits({n: read_bytes(os.path.join(self.releases, new, n)) for n in self.optional}):
+                raise Refused("the previous version cannot run in containers; first: install.sh nodocker")
             self.point(new)
             write_file(self.path("previous"), old.encode(), 0o600)
             self.finish("manual_rollback", old)

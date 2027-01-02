@@ -13211,7 +13211,7 @@ class PilotPageTests(InProcess, unittest.TestCase):
                 mock.patch.object(bot, "send_keyboard", lambda: True):
             bot.welcome()
         said += sent
-        self.assertIn("What's new in 0.39.3", sent[0])
+        self.assertIn("What's new in 0.40.0", sent[0])
         for text in said:
             for word in ("develop", "review", bot.SUGGEST_ALSO, "This bot"):
                 self.assertNotIn(word.lower(), text.lower())

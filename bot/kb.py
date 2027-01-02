@@ -9,6 +9,9 @@ import re
 import sys
 import time
 
+# claudebot-container starts only programs with this line
+CONTAINER = 1
+
 # ---------------------------------------------------------------- text rules
 
 # The same patterns as SECRETS in bot.py (a test keeps them equal); replacements are not needed, we refuse.
@@ -1957,8 +1960,12 @@ def next_night(now):
             return moment
 
 
-def serve(folder):
-    """Runs until SIGTERM or until stdin ends: the bot holds that pipe, so the service goes with the bot."""
+def serve(folder, admin=None, tools=None):
+    """Runs until SIGTERM or until stdin ends: the bot holds that pipe, so the service goes with the bot.
+
+    admin, tools: existing folders for the two sockets, which their group may then use (containers). Their owner
+    and mode are not ours to set.
+    """
     import fcntl
     import select
     import signal
@@ -1982,13 +1989,14 @@ def serve(folder):
     store = Store(os.path.join(folder, "know.db"))
     service = Service(store)
     listeners = {}
-    for name, handler in (("admin.sock", service.admin_request), ("run.sock", service.run_request)):
-        path = os.path.join(folder, name)
+    for where, name, handler in ((admin or folder, "admin.sock", service.admin_request),
+                                 (tools or folder, "run.sock", service.run_request)):
+        path = os.path.join(os.path.abspath(where), name)
         if os.path.lexists(path):
             os.unlink(path)    # stale: the lock says nobody else serves here
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(path)
-        os.chmod(path, 0o600)
+        os.chmod(path, 0o660 if admin else 0o600)
         listener.listen(64)
         listeners[listener] = handler
     stop, slots, running = threading.Event(), threading.BoundedSemaphore(CONNECTIONS), set()
@@ -2128,6 +2136,7 @@ USAGE = """usage: kb.py --check --dir DIR
        kb.py --restore FILE --dir DIR     (stop the service first)
        kb.py --measure
        kb.py --serve --dir DIR            (the service; ends when stdin ends)
+             [--admin-dir A --tools-dir T] (both or none: the sockets go there, for their group)
        kb.py --mcp                        (tools for Claude; KB_SOCKET and KB_KEY)"""
 VOCABULARY = """queue session limit resume worker commit message button keyboard token update install service socket
 backup restore search index record area task roadmap budget usage window reset retry timeout process thread lock
@@ -2237,11 +2246,13 @@ def main(argv):
     def option(name):
         return argv[argv.index(name) + 1] if name in argv and argv.index(name) + 1 < len(argv) else None
     folder, source = option("--dir"), option("--restore")
+    admin, tools = option("--admin-dir"), option("--tools-dir")
+    split = "--admin-dir" in argv or "--tools-dir" in argv
     try:
         if "--mcp" in argv:
             mcp()
-        elif "--serve" in argv and folder:
-            serve(folder)
+        elif "--serve" in argv and folder and (not split or admin and tools):
+            serve(folder, admin, tools)
         elif "--measure" in argv:
             for name, (p50, p95) in measure().items():
                 print("%-6s p50 %6.1f ms   p95 %6.1f ms" % (name, p50, p95))

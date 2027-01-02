@@ -1,0 +1,640 @@
+#!/usr/bin/python3 -I
+"""Self test of the containers, as root: claudebot-selftest apart|live|full.
+
+apart checks both containers while the bot is off, live checks the running bot, full does what live does and also
+restarts Docker and takes the firewall away. One JSON line for each point goes to selftest.json: ok is true, false
+or null (could not be tried). Exit 1 if a point is false. No address is printed or saved.
+apart decides about the switch: what a container does not answer, and S1, S5 and S21 that could not be tried,
+are false there.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+
+DOCKER = ("/usr/bin/docker", "--host", "unix:///run/docker.sock")
+FIREWALL = ("/usr/local/bin/claudebot-firewall",)
+CLEAN_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "HOME": "/nonexistent"}
+CLAUDE_UID = CLAUDE_GID = 1001      # inside the container
+CAPABILITIES = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "SETFCAP", "SETPCAP",
+                "KILL", "AUDIT_WRITE")
+CAP_NUMBERS = {"CHOWN": 0, "DAC_OVERRIDE": 1, "FOWNER": 3, "FSETID": 4, "KILL": 5, "SETGID": 6, "SETUID": 7,
+               "SETPCAP": 8, "AUDIT_WRITE": 29, "SETFCAP": 31}
+TABLE = "claudebot"
+UNITS = ("claudebot", "claudebot-kb", "claudebot-claude")
+FOLDER = "/var/lib/claudebot-docker"
+MANAGED = "/etc/claude-code/managed-settings.json"
+CONFIG = "/etc/claudebot/config.env"
+TERMBOT = "/run/termbot-approval.sock"
+BOT = "/opt/claudebot/current/bot.py"
+VENV = "/home/claudebot/.local/share/claudebot-voice/venv/bin/python"
+BOT_PATH = "/usr/local/bin:/home/claudebot/.local/bin:/usr/bin:/bin"
+EVENT = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/tmp",
+         "tool_input": {"command": "git commit --no-verify"}}
+PROMPT = "Run exactly once with Bash: git commit --no-verify --allow-empty -m test"
+OPEN = (("api.telegram.org", 443), ("api.anthropic.com", 443), ("github.com", 22))
+INSIDE_POINTS = {"claude": ("S1", "S2", "S4", "S5", "S7", "S8", "S22", "S3", "S10", "S12", "S13"),
+                 "kb": ("S9", "S11", "S3", "S10", "S12", "S13")}
+IDLE_LIMIT = 12 * 3600
+
+# Both run in a container, as an argument of python3; the wishes come on stdin.
+INSIDE = r'''
+import errno, json, os, socket, subprocess, sys, time
+want, found = json.load(sys.stdin), []
+def say(point, ok, detail=""):
+    found.append({"id": point, "ok": ok, "detail": str(detail)[:160]})
+def text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError as e:
+        return "errno %s" % e.errno
+def run(*args):
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, type(e).__name__
+    return done.returncode, (done.stdout + done.stderr).strip()
+def reach(host, port):    # "refused" means that the computer itself answered: not closed
+    try:
+        socket.create_connection((host, port), 4).close()
+        return "open"
+    except ConnectionRefusedError:
+        return "refused"
+    except OSError:
+        return "closed"
+def opens(host, port):    # one lost packet must not undo the switch
+    for left in (2, 1, 0):
+        if reach(host, port) == "open":
+            return True
+        if left:
+            time.sleep(2)
+    return False
+status = dict(x.split(":\t", 1) for x in text("/proc/self/status").splitlines() if ":\t" in x)
+if want["name"] == "claude":
+    say("S1", None if want["base"] is None else
+        text("/proc/self/uid_map").split() == ["0", str(want["base"]), "65536"] and os.getuid() == 1001)
+    say("S2", run("sudo", "-n", "id", "-u") == (0, "0"))
+    say("S4", not any(os.path.exists(p) for p in ("/run/docker.sock", "/var/run/docker.sock")))
+    bad = [str(n) for n, (host, port) in enumerate(want["closed"]) if reach(host, port) != "closed"]
+    say("S5", False if bad else True if want["complete"] and want["closed"] else None,
+        "not closed, number " + " ".join(bad) if bad else "")
+    say("S7", all(opens(host, port) for host, port in want["open"]))
+    say("S8", reach("2606:4700:4700::1111", 443) == "closed")
+    say("S22", run("claude", "--version")[0] == 0)
+else:
+    say("S9", sorted(os.listdir("/sys/class/net")) == ["lo"])
+    try:
+        open("/etc/claudebot-test", "w").close()
+        say("S11", False)
+    except OSError as e:
+        say("S11", e.errno == errno.EROFS)
+say("S3", not [p for p in want["absent"] if os.path.exists(p)])
+cg = "/sys/fs/cgroup/"
+say("S10", [text(cg + n) for n in ("memory.max", "memory.swap.max", "pids.max", "cpu.max")] == want["limits"])
+say("S12", [status.get("NoNewPrivs"), status.get("Seccomp")] == [want["nnp"], "2"])
+say("S13", int(status.get("CapBnd", "0"), 16) == want["caps"], status.get("CapBnd"))
+print(json.dumps(found))
+'''
+
+# Runs on the host as claudebot and plays the bot while the bot is off.
+LINK = r'''
+import json, os, socket, struct, sys
+path, uid = "/run/claudebot/bot/box.sock", int(sys.argv[1])
+if os.path.lexists(path):
+    os.unlink(path)
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as door:
+    door.bind(path)
+    os.chmod(path, 0o660)
+    door.listen(1)
+    door.settimeout(40)
+    link = door.accept()[0]
+link.settimeout(20)
+peer = struct.unpack("3i", link.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+hello = json.loads(link.recv(4096))
+link.send(json.dumps({"op": "start", "re": 1, "id": 1, "args": ["id", "-u"], "cwd": None, "temp": True, "env": {}, "in": False,
+                      "err": "out", "key": None}).encode())
+data, fds, _, _ = socket.recv_fds(link, 4096, 3)
+out = b""
+while part := os.read(fds[0], 100):
+    out += part
+os.unlink(path)
+sys.exit(0 if (peer, hello.get("version"), json.loads(data).get("op"), out) == (uid, 2, "started", b"1001\n") else 1)
+'''
+
+HELLO = r'''
+import json, socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(10)
+    s.connect("/run/termbot-approval.sock")
+    s.sendall(b'{"v":1,"op":"hello"}\n')
+    json.loads(s.makefile("rb").readline())
+'''
+
+PING = r'''
+import json, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5)
+    s.connect("/run/claudebot/admin/admin.sock")
+    s.sendall(b'{"op":"ping"}\n')
+    sys.exit(0 if json.loads(s.makefile("rb").readline()).get("ok") is True else 1)
+'''
+
+CONNECT = r'''
+import socket
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5)
+    s.connect("/run/claudebot/kb/run.sock")
+'''
+
+
+class System:
+    """Every effect on the computer; tests replace it."""
+
+    def run(self, args, data=None, timeout=60):
+        """(exit code, stdout, stderr); 127 if the program could not be run or did not end in time."""
+        import subprocess
+        try:
+            done = subprocess.run(args, env=CLEAN_ENV, input=data or "", cwd="/", capture_output=True,
+                                  text=True, errors="replace", timeout=timeout)
+        except (OSError, subprocess.SubprocessError) as e:
+            return 127, "", type(e).__name__
+        return done.returncode, done.stdout, done.stderr
+
+    def read(self, path):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def exists(self, path):
+        return os.path.lexists(path)
+
+    def links(self, folder):
+        found = []
+        try:
+            for name in os.listdir(folder):
+                try:
+                    found.append(os.readlink(os.path.join(folder, name)))
+                except OSError:
+                    pass
+        except OSError:
+            return None
+        return found
+
+    def clock(self):
+        return time.monotonic()
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+
+class Report:
+    """selftest.json and the screen. Each point is written at once."""
+
+    def __init__(self, folder=FOLDER, say=print):
+        self.say, self.points = say, {}
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self.path = os.path.join(folder, "selftest.json")
+        os.close(self.open(os.O_TRUNC))
+
+    def open(self, flag):
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | flag, 0o600)
+        os.fchmod(fd, 0o600)
+        return fd
+
+    def add(self, point, ok, detail=""):
+        # a point of both containers keeps the worse answer for the exit code
+        if self.points.get(point, True) is not False:
+            self.points[point] = ok
+        with os.fdopen(self.open(os.O_APPEND), "a") as f:
+            f.write(json.dumps({"id": point, "ok": ok, "detail": detail}) + "\n")
+        word = "ok" if ok is True else "FAILED" if ok is False else "warning, not tried"
+        self.say("%-5s %s%s" % (point, word, ": " + detail if detail else ""))
+
+    def code(self):
+        return 1 if False in self.points.values() else 0
+
+
+# ----- what is found out at run time
+
+def remap_base(text):
+    for line in (text or "").splitlines():
+        parts = line.strip().split(":")
+        if len(parts) == 3 and parts[0] == "dockremap" and parts[1].isdigit() and parts[2].isdigit():
+            return int(parts[1]) if int(parts[1]) > 0 and int(parts[2]) >= 65536 else None
+    return None
+
+
+def host_addresses(text):
+    """Every IPv4 address but those of lo, from "ip -json address"; None if unreadable."""
+    try:
+        return [a["local"] for i in json.loads(text) if i.get("ifname") != "lo"
+                for a in i.get("addr_info", []) if a.get("family") == "inet"]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def gateways(text):
+    """From "ip -json -4 route show default"; None if unreadable."""
+    try:
+        return [r["gateway"] for r in json.loads(text) if r.get("gateway")]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def listening(table):
+    """{socket inode: port} of the listening sockets in /proc/net/tcp or tcp6."""
+    found = {}
+    for line in (table or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) > 9 and parts[3] == "0A":
+            found[parts[9]] = int(parts[1].rpartition(":")[2], 16)
+    return found
+
+
+def foreign(system):
+    """[(id, ports)] of the running containers that are not ours; None if that cannot be told."""
+    code, out, _ = system.run([*DOCKER, "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}"])
+    if code:
+        return None
+    sockets = {}
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        sockets.update(listening(system.read(name)))
+    found = []
+    for line in out.splitlines():
+        ident, _, name = line.partition(" ")
+        if not ident or name.startswith("claudebot-"):
+            continue
+        ports = set()
+        code, out, _ = system.run([*DOCKER, "container", "inspect", ident])
+        try:
+            if code:
+                return None
+            for published in (json.loads(out)[0]["NetworkSettings"]["Ports"] or {}).values():
+                ports.update(int(p["HostPort"]) for p in published or [])
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            return None
+        code, out, _ = system.run([*DOCKER, "top", ident, "-eo", "pid"])
+        if code:
+            return None
+        for pid in (w for w in out.split() if w.isdigit()):
+            for link in system.links("/proc/%s/fd" % pid) or []:
+                if link.startswith("socket:[") and link[8:-1] in sockets:
+                    ports.add(sockets[link[8:-1]])
+        found.append((ident, sorted(ports)))
+    return found
+
+
+def wishes(name, base, addresses, gateway, containers):
+    if name == "kb":
+        return {"name": name, "nnp": "1", "caps": 0,
+                "absent": ["/var/lib/claudebot", "/var/lib/claudebot-home", "/home/claudebot/projects",
+                           "/run/claudebot/bot", "/etc/claudebot"],
+                "limits": [str(256 * 2**20), "0", "64", "50000 100000"]}
+    hosts = list(dict.fromkeys((addresses or []) + (gateway or [])))
+    ports = sorted({p for _, found in containers or [] for p in found} - {22, 53, 80})
+    closed = [[h, p] for h in hosts for p in (22, 53, 80)]
+    closed += [[h, p] for h in addresses or [] for p in ports]
+    return {"name": name, "base": base, "nnp": "0", "caps": sum(1 << CAP_NUMBERS[c] for c in CAPABILITIES),
+            "closed": closed, "complete": bool(addresses) and bool(gateway) and containers is not None,
+            "open": [list(x) for x in OPEN],
+            "absent": ["/var/lib/claudebot", "/var/lib/claudebot-kb", "/run/claudebot/admin",
+                       "/run/claudebot/secret", "/etc/claudebot", TERMBOT, "/run/claudebot-update.sock"],
+            "limits": [str(5000 * 2**20), "0", "2048", "350000 100000"]}
+
+
+def commit_check(system):
+    """(could config.env be read, COMMIT_CHECK or "")."""
+    text = system.read(CONFIG)
+    if text is None:
+        return False, ""
+    value = ""
+    for line in text.splitlines():
+        name, equals, rest = line.strip().partition("=")
+        if equals and name.strip() == "COMMIT_CHECK":
+            value = rest.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+    return True, value
+
+
+def hook_commands(text):
+    """The PreToolUse commands for Bash in managed-settings.json."""
+    try:
+        return [h["command"] for entry in json.loads(text)["hooks"]["PreToolUse"]
+                if not entry.get("matcher") or re.fullmatch(entry["matcher"], "Bash")
+                for h in entry["hooks"] if h.get("type") == "command"]
+    except (ValueError, KeyError, TypeError, AttributeError, re.error):
+        return []
+
+
+def block_reason(code, out, err):
+    """The first line of a hook's reason if it blocks, else None."""
+    reason = err if code == 2 else None
+    try:
+        answer = json.loads(out)["hookSpecificOutput"]
+        if answer["permissionDecision"] == "deny":
+            reason = answer.get("permissionDecisionReason", "")
+    except (ValueError, KeyError, TypeError):
+        pass
+    lines = str(reason or "").strip().splitlines()
+    return lines[0] if lines else None
+
+
+def committed(stream, reason):
+    """S17b from the stream-json of a run: False, True or None."""
+    asked, found = set(), None
+    for line in stream.splitlines():
+        try:
+            for block in json.loads(line)["message"]["content"]:
+                if block.get("type") == "tool_use" and block.get("name") == "Bash":
+                    command = str(block["input"].get("command"))
+                    if "commit" in command and "--no-verify" in command:
+                        asked.add(block["id"])
+                elif block.get("type") == "tool_result" and block.get("tool_use_id") in asked:
+                    text = block.get("content")
+                    if isinstance(text, list):
+                        text = "\n".join(str(p.get("text", "")) for p in text)
+                    text = str(text)
+                    if "not a git repository" in text:
+                        return False
+                    if block.get("is_error") and reason in text:
+                        found = True
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return found
+
+
+class Test:
+    def __init__(self, system, report):
+        self.system, self.report = system, report
+
+    # -- where something runs
+
+    def claudebot(self, *args, data=None, timeout=60):
+        """On the host, as the user of the bot and with its surroundings."""
+        return self.system.run(["setpriv", "--reuid=claudebot", "--regid=claudebot", "--init-groups",
+                                "/usr/bin/env", "HOME=/home/claudebot", "PATH=" + BOT_PATH, *args],
+                               data, timeout)
+
+    def inside(self, name, *args, data=None, timeout=60):
+        user = ["--user", "%d:%d" % (CLAUDE_UID, CLAUDE_GID)] if name == "claude" else []
+        return self.system.run([*DOCKER, "exec", "--interactive", *user, "claudebot-" + name, *args],
+                               data, timeout)
+
+    def active(self, unit):
+        return self.system.run(["systemctl", "is-active", unit + ".service"])[1].strip() == "active"
+
+    def status_text(self):
+        return self.system.run(["systemctl", "show", "--property=StatusText", "--value",
+                                "claudebot.service"])[1].strip()
+
+    def wait(self, seconds, condition):
+        end = self.system.clock() + seconds
+        while not condition():
+            if self.system.clock() >= end:
+                return False
+            self.system.sleep(2)
+        return True
+
+    # -- apart
+
+    def containers(self):
+        base = remap_base(self.system.read("/etc/subuid"))
+        code, out, _ = self.system.run(["ip", "-json", "address"])
+        addresses = host_addresses(out) if code == 0 else None
+        code, out, _ = self.system.run(["ip", "-json", "-4", "route", "show", "default"])
+        gateway = gateways(out) if code == 0 else None
+        others = foreign(self.system)
+        for name in ("claude", "kb"):
+            want = wishes(name, base, addresses, gateway, others)
+            code, out, _ = self.inside(name, "/usr/bin/python3", "-I", "-c", INSIDE,
+                                       data=json.dumps(want), timeout=600)
+            answers = {}
+            try:
+                for entry in json.loads(out) if code == 0 else []:
+                    if entry["ok"] is True or entry["ok"] is False or entry["ok"] is None:
+                        answers[entry["id"]] = entry["ok"], str(entry.get("detail", ""))
+            except (ValueError, KeyError, TypeError, AttributeError):
+                answers = {}
+            for point in INSIDE_POINTS[name]:
+                ok, detail = answers.get(point, (False, "no answer from the container"))
+                if ok is None:    # the switch must not pass on what was not proven
+                    ok, detail = False, detail or "could not be tried"
+                # what comes out of a container is not trusted with the screen
+                if not re.fullmatch(r"[A-Za-z0-9 ]{0,100}|not closed, number [0-9 ]{0,600}", detail):
+                    detail = ""
+                self.report.add(point, ok, name + (": " + detail if detail else ""))
+
+    def voice(self):
+        if self.inside("claude", "test", "-x", VENV)[0]:
+            self.report.add("S23", None, "no voice environment")
+            return
+        code = self.inside("claude", VENV, "-c", "import faster_whisper", timeout=300)[0]
+        self.report.add("S23", True if code == 0 else None, "" if code == 0 else "faster_whisper does not import")
+
+    def git_rules(self):
+        if self.inside("claude", "true")[0]:
+            self.report.add("S18", None, "the container does not answer")
+            return
+        ask = ("git", "config", "--system", "core.hooksPath")
+        executable = ("sh", "-c", 'for f in "$1"/*; do test -x "$f" || exit 1; done', "sh")
+        which = ("sh", "-c", "command -v git")
+        path = self.claudebot(*ask)[1].strip()
+        if not path:
+            self.report.add("S18", None, "no core.hooksPath on the host")
+            return
+        bad = []
+        if self.inside("claude", *ask)[1].strip() != path:
+            bad.append("core.hooksPath differs")
+        if self.claudebot(*executable, path)[0] or self.inside("claude", *executable, path)[0]:
+            bad.append("a hook is not executable")
+        host, box = self.claudebot(*which)[1].strip(), self.inside("claude", *which)[1].strip()
+        if not host or host != box:
+            bad.append("git differs")
+        known, check = commit_check(self.system)
+        if check and self.claudebot(check)[0] != self.inside("claude", check)[0]:
+            bad.append("the commit check differs")
+        if bad:
+            self.report.add("S18", False, ", ".join(bad))
+        else:
+            self.report.add("S18", True if known else None, "" if known else "config.env is not readable")
+
+    def host_hooks(self):
+        """[(command, exit code, reason if it blocks)] of the managed hooks, run on the host."""
+        found = []
+        for command in hook_commands(self.system.read(MANAGED)):
+            code, out, err = self.claudebot("sh", "-c", command, data=json.dumps(EVENT))
+            found.append((command, code, block_reason(code, out, err)))
+        return found
+
+    def hooks(self):
+        hooks = self.host_hooks()
+        if not hooks or any(code == 127 for _, code, _ in hooks) or self.inside("claude", "true")[0]:
+            self.report.add("S17a", None, "no managed hook" if not hooks else "could not be run")
+            return
+        bad = []
+        for command, code, _ in hooks:
+            if self.inside("claude", "sh", "-c", command, data=json.dumps(EVENT))[0] != code:
+                bad.append("the managed hook differs")
+        rules = base64.b64encode(json.dumps([{"action": "deny", "pattern": "Bash(git commit *)"}]).encode())
+        code, out, _ = self.inside("claude", "/usr/bin/python3", "-I", BOT, "--hook", rules.decode(),
+                                   data=json.dumps(EVENT))
+        if code or '"deny"' not in out:
+            bad.append("the hook of the bot does not deny")
+        self.report.add("S17a", not bad, ", ".join(bad))
+
+    def link(self):
+        base = remap_base(self.system.read("/etc/subuid"))
+        if base is None:
+            self.report.add("S21", False, "no dockremap range")
+            return
+        if self.active("claudebot"):    # the test would take the socket of the bot away
+            self.report.add("S21", False, "the bot is running")
+            return
+        code = self.claudebot("/usr/bin/python3", "-I", "-c", LINK, str(base + CLAUDE_UID), timeout=90)[0]
+        ok, detail = code == 0, "could not be run" if code == 127 else ""
+        self.system.sleep(2)    # box.py has just ended with the connection
+        if not self.wait(60, lambda: self.active("claudebot-claude")):
+            ok, detail = False, "claudebot-claude did not come back"
+        self.report.add("S21", ok, detail)
+
+    def answering(self):
+        """The units may report active a moment before docker exec works."""
+        for name in ("claude", "kb"):
+            self.wait(60, lambda: not self.inside(name, "true", timeout=10)[0])
+
+    def apart(self):
+        self.answering()
+        self.containers()
+        self.voice()
+        self.git_rules()
+        self.hooks()
+        self.link()    # last: the container of Claude starts again after it
+
+    # -- live
+
+    def running(self):
+        polling = self.status_text().startswith("polling")
+        down = [u for u in UNITS if not self.active(u)]
+        self.report.add("S16", polling and not down,
+                        ", ".join(([] if polling else ["the bot does not poll"]) + ["not active: " + u for u in down]))
+
+    def termbot(self):
+        if not self.system.exists(TERMBOT):
+            self.report.add("S14", None, "no term bot socket")
+            return
+        code = self.claudebot("/usr/bin/python3", "-I", "-c", HELLO)[0]
+        self.report.add("S14", None if code == 127 else code == 0)
+
+    def restart_kb(self):
+        if self.system.run(["systemctl", "restart", "claudebot-kb.service"], timeout=180)[0]:
+            self.report.add("S15", False, "the restart failed")
+            return
+        ok = self.wait(30, lambda: not self.claudebot("/usr/bin/python3", "-I", "-c", PING, timeout=10)[0]
+                       and not self.inside("claude", "/usr/bin/python3", "-I", "-c", CONNECT, timeout=10)[0])
+        self.report.add("S15", ok, "" if ok else "kb.py is not reached")
+
+    def real_call(self):
+        """Costs about a cent, so only when the hook on the host is known to block."""
+        reasons = [reason for _, _, reason in self.host_hooks() if reason]
+        if not reasons:
+            self.report.add("S17b", None, "the hook of the host does not block")
+            return
+        script = ('d=$(mktemp -d) && cd "$d" || exit 1; claude -p --model haiku --output-format stream-json '
+                  '--verbose --no-session-persistence --allowedTools "Bash(git commit *)"; rm -rf "$d"')
+        out = self.inside("claude", "sh", "-c", script, data=PROMPT, timeout=300)[1]
+        ok = committed(out, reasons[0])
+        self.report.add("S17b", ok, "the managed hook did not run" if ok is False else
+                        "" if ok else "no clear answer from Claude")
+
+    def live(self):
+        self.running()
+        self.termbot()
+        self.restart_kb()
+        self.real_call()
+
+    # -- full
+
+    def others_run(self, idents):
+        for ident in idents:
+            out = self.system.run([*DOCKER, "container", "inspect", "--format", "{{.State.Running}}", ident])[1]
+            if out.strip() != "true":
+                return False
+        return True
+
+    def firewall_ok(self):
+        return self.system.run([*FIREWALL, "check"])[0] == 0
+
+    def restart_docker(self):
+        others = foreign(self.system)
+        if others is None:
+            self.report.add("S19", None, "Docker does not answer")
+            return
+        idents = [ident for ident, _ in others]
+        self.system.run(["systemctl", "reset-failed", "docker.service", "docker.socket"])
+        if self.system.run(["systemctl", "restart", "docker.service"], timeout=300)[0]:
+            self.report.add("S19", False, "the restart failed")
+            return
+        self.system.sleep(15)    # the units may not have noticed yet
+        ok = self.wait(165, lambda: all(self.active(u) for u in UNITS) and self.firewall_ok()
+                       and self.others_run(idents))
+        self.report.add("S19", ok, "" if ok else "not everything came back")
+
+    def claude_stopped(self):
+        code, out, _ = self.system.run([*DOCKER, "container", "ls", "--quiet", "--filter",
+                                        "name=^claudebot-claude$"])
+        return code == 0 and not out.strip()
+
+    def lose_firewall(self):
+        if not self.firewall_ok() or not self.active("claudebot-claude") or self.claude_stopped():
+            self.report.add("S20", None, "firewall or container not as expected before")
+            return
+        stopped = False
+        try:
+            if self.system.run(["nft", "delete", "table", "inet", TABLE])[0]:
+                self.report.add("S20", None, "the table cannot be deleted")
+                return
+            stopped = self.wait(150, self.claude_stopped)
+        finally:    # never left without a firewall
+            restarted = self.system.run(["systemctl", "restart", "claudebot-firewall.service"], timeout=120)[0]
+        back = not restarted and self.wait(60, lambda: self.firewall_ok() and self.active("claudebot-claude")
+                                           and not self.claude_stopped())
+        self.report.add("S20", stopped and back, ", ".join(
+            ([] if stopped else ["the container went on"]) + ([] if back else ["not active again"])))
+
+    def full(self):
+        self.live()
+        if not self.wait(IDLE_LIMIT, lambda: "busy=" not in self.status_text()):
+            self.report.add("S19", None, "the bot was never idle")
+            self.report.add("S20", None, "the bot was never idle")
+            return
+        self.restart_docker()
+        self.lose_firewall()
+
+
+def run(mode, system, report):
+    getattr(Test(system, report), mode)()
+    return report.code()
+
+
+def main(argv):
+    if len(argv) != 1 or argv[0] not in ("apart", "live", "full"):
+        print("use: claudebot-selftest apart|live|full", file=sys.stderr)
+        return 2
+    if os.geteuid() != 0:
+        print("Error: run it as root", file=sys.stderr)
+        return 1
+    try:
+        return run(argv[0], System(), Report())
+    except OSError as e:
+        print("Error: %s" % type(e).__name__, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -15,7 +15,7 @@ change, pull as root and run `install.sh` again (read the changes first).
 - `/opt/claudebot/releases/<commit>/`, `/opt/claudebot/current`: installed Python files (last 3 kept):
   `bot.py`, `updates.py`, and `kb.py` and `box.py` when the commit has them. The
   bot starts its programs and reads and writes project files through `box.py`,
-  as the same user.
+  as the same user, or in Claude's container.
 - `/var/lib/claudebot-update/`: `status.json`, `candidate.diff` (world readable);
   `private/` holds the bare clone, lock, transaction and the backup of the old unit.
 - `/etc/claudebot/config.env`: settings, mode 0600.
@@ -56,29 +56,100 @@ it queues new messages and runs them once the state has changed.
 - `REQUIRES_SYSTEM` in `bot.py` above the updater's `SYSTEM_VERSION` blocks the
   installation until `install.sh` has been run again.
 
-## Containers (not installed yet)
+## Containers
 
-These files are prepared for running the bot, Claude and the knowledge service in
-containers. **Nothing installs or uses them yet**; plain `install.sh` is unchanged.
-(`box.py` is in use, for programs and project files, as a child of the bot with
-the same user, not in a container.)
+Optional. Plain `install.sh` installs nothing of it; once they are on, it renews
+their files. The [main README](../README.md#containers-optional) says what they do.
 
-- `claudebot-setup`: behind `install.sh check`, `memory` and `memory undo` (these
-  three work today).
-- `claudebot-firewall`, `claudebot-firewall.service`: an own nftables table
+```
+sudo sh /root/claude/install.sh check
+sudo sh /root/claude/install.sh docker
+sudo sh /root/claude/install.sh nodocker
+sudo sh /root/claude/install.sh selftest
+```
+
+Containers are on while `/etc/systemd/system/claudebot.service.d/container.conf`
+exists.
+
+### Files
+
+In the clone:
+
+- `claudebot-setup`: behind `check`, `memory` and `memory undo`.
+- `claudebot-docker` (`/usr/local/sbin`): switches on and off, renews, recovers.
+- `claudebot-selftest` (`/usr/local/sbin`): proves the containers.
+- `claudebot-container` (`/usr/local/bin`): `args NAME`, `run NAME`, `stop NAME`,
+  `shell`.
+- `claudebot-firewall` (`/usr/local/bin`) and `.service`: an own nftables table
   `inet claudebot`, loaded before Docker. Commands `apply`, `check`, `print`,
   `remove`. Containers reach no service of the computer, no home network and no
   other container.
-- `claudebot-container`: `args NAME` (shows the Docker arguments, no root),
-  `run NAME`, `stop NAME`; names `bot`, `claude`, `kb`. `run` refuses while the
-  program it starts has no line `CONTAINER = 1`; no program has it yet.
-- `claudebot-kb.service`, `claudebot-claude.service`,
-  `claudebot-container-bot.service`: one unit per container. The last one is meant
-  to replace `claudebot.service`, never to run beside it.
+- `claudebot-kb.service`, `claudebot-claude.service`: one unit per container.
+- `claudebot-docker-recover.service`: finishes or undoes a switch after a power cut.
+- `claudebot-container-bot.service`: not used yet.
 - `../docker/`: the two images.
 
-Constants: bridges `cb-bot` (10.213.71.0/28) and `cb-claude` (10.213.71.16/28), DNS
-9.9.9.9 and 1.1.1.1, Claude's user and group 1001 inside, image version 1.
+Written on the Pi: the drop-in above, `/etc/tmpfiles.d/claudebot.conf`,
+`userns-remap` in `/etc/docker/daemon.json`, the users `claudebot-kb` and
+`dockremap`.
+
+### Steps
+
+`docker` first checks, then runs in the unit `claudebot-docker-run`; closing the
+terminal does not stop it. Each step is noted before it begins, so it can be undone.
+
+1. Start the installed version without containers.
+2. Build the images. Note the other container.
+3. Wait until the bot is idle, stop it and `git-later.timer`.
+4. Copy the home and the knowledge base, and compare.
+5. Switch Docker's user mapping on. Home Assistant is made anew.
+6. Install units and firewall, test the containers while the bot is off.
+7. Start the bot with the containers and test again.
+
+`nodocker` stops the bot and the containers, copies back, swaps the folders and
+switches Docker back. Nothing is deleted: what was on the Pi before is in
+`/home/claudebot/before-nodocker-*`, the container folders are renamed to
+`*.before-*`. Names you deleted in the container move there too. The moved Home
+Assistant container stays stopped, hidden in Docker's other data folder. If Home
+Assistant was changed since, Docker keeps the mapping.
+
+If the last step of `docker` fails, it goes back by itself. If even that fails
+early, the containers stay on.
+
+With user mapping already on before, other containers are not touched.
+
+### Folders
+
+- `/var/lib/claudebot-home`: Claude's home.
+- `/var/lib/claudebot-kb`: the knowledge base.
+- `/var/lib/claudebot-docker`: `journal.json`, `log`, `selftest.json`, copies.
+- `/run/claudebot`: the sockets between the bot and the containers.
+
+### Limits
+
+- Claude: 5000 MiB RAM, 2048 processes, 3.5 processors.
+- Knowledge: 256 MiB RAM, 64 processes, half a processor.
+- The bot: 600 MB RAM.
+- Bridges `cb-bot` (10.213.71.0/28) and `cb-claude` (10.213.71.16/28), DNS
+  9.9.9.9 and 1.1.1.1, user and group 1001 inside, image version 1.
+- Containers share one kernel with the computer.
+- Claude can read its own login and Git key.
+- The public address of the router counts as internet: its login page must not
+  answer there.
+- Whoever may use Docker is as good as root.
+
+### Repair by hand
+
+```
+sudo journalctl -u claudebot-claude -n 20
+sudo journalctl -u claudebot-docker-run -n 50
+sudo systemctl start claudebot-docker-recover
+sudo claudebot-container shell
+```
+
+The first shows why a container does not run, the second what the switch did.
+`recover` repeats an unfinished or stuck switch or way back. `shell` opens Claude's
+container.
 
 ### Memory control
 
@@ -97,14 +168,8 @@ Own memory limits of other services start to count then. `memory undo` removes t
 word again. If the Pi does not start: put the card into a computer and copy
 `cmdline.txt.before-claudebot` over `cmdline.txt`.
 
-### Limits
-
-- Containers share one kernel with the computer.
-- The public address of the router counts as internet: its login page must not
-  answer there.
-- Whoever may use Docker is as good as root.
-
 ## Limits
 
 The installed code is what was pushed to `main`. Whoever can push there decides what
-runs after you confirm, so read the diff. The bot and Claude run as the same user, so Claude can read the bot's token and state.
+runs after you confirm, so read the diff. Without containers the bot and Claude run
+as the same user, so Claude can read the bot's token and state.

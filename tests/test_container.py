@@ -55,8 +55,17 @@ note("calls", json.dumps(ARGS))
 if ARGS[0] == "info":
     show("info")
 if ARGS[:2] == ["image", "inspect"]:
-    sys.exit(1 if has("noimage") else 0)
+    if has("noimage"):
+        sys.exit(1)
+    if "--format" in ARGS:
+        print(open(os.path.join(HERE, "image_id")).read() if has("image_id") else "sha256:image")
+    sys.exit(0)
 if ARGS[:2] == ["network", "inspect"]:
+    if "--format" in ARGS:
+        if has("nonetworkid"):
+            sys.exit(1)
+        print(open(os.path.join(HERE, "network_id")).read() if has("network_id") else "network")
+        sys.exit(0)
     show("network")
 if ARGS[:2] == ["container", "inspect"]:
     if "--format" in ARGS:
@@ -97,7 +106,8 @@ sys.exit(1 if str(count) in failing else 0)
 VALUE = "value-that-stays-private"
 INFO = {"SecurityOptions": ["name=seccomp,profile=builtin", "name=userns"]}
 FACTS = {"uid": 990, "gid": 991, "kb_uid": 992, "kb_gid": 993, "claude_uid": 232073, "claude_gid": 232073,
-         "zone": "Europe/Berlin", "config": ["ALLOWED_USER", "MAX_PARALLEL"], "present": set(cc.OPTIONAL)}
+         "zone": "Europe/Berlin", "config": ["ALLOWED_USER", "MAX_PARALLEL"], "present": set(cc.OPTIONAL),
+         "image_id": "", "network_id": ""}
 
 
 def bind(source, target=None, readonly=False):
@@ -182,6 +192,78 @@ def option(words, name):
     return [words[i + 1] for i, word in enumerate(words) if word == name]
 
 
+class ConstantsTest(unittest.TestCase):
+    """The programs are installed one by one and import nothing of each other: what they
+    share is written in each of them."""
+
+    def setUp(self):
+        names = ("container", "setup", "docker", "selftest", "firewall")
+        self.box, self.setup, self.switch, self.selftest, self.wall = (load("claudebot-" + n) for n in names)
+
+    def same(self, *values):
+        for value in values[1:]:
+            self.assertEqual(value, values[0])
+
+    def test_programs_and_folders(self):
+        box, setup, switch, selftest, wall = self.box, self.setup, self.switch, self.selftest, self.wall
+        self.same(box.DOCKER, setup.DOCKER, switch.DOCKER, selftest.DOCKER)
+        self.same(box.CLEAN_ENV, setup.CLEAN_ENV, switch.CLEAN_ENV, selftest.CLEAN_ENV, wall.CLEAN_ENV)
+        self.same(setup.PATHS, switch.PATHS)
+        self.same(box.FIREWALL[0], switch.FIREWALL, selftest.FIREWALL[0])
+        self.same(dict(switch.BINARIES)["claudebot-container"], "/usr/local/bin/claudebot-container")
+        self.same(dict(switch.BINARIES)["claudebot-firewall"], switch.FIREWALL)
+        self.same(dict(switch.PROGRAMS)["claudebot-selftest"], switch.SELFTEST)
+        self.same(switch.FOLDER, selftest.FOLDER)
+        self.same(switch.DROPIN, "/" + setup.DROPIN)
+        self.same(switch.INSTALLED, "/" + setup.INSTALLED)
+        self.same(box.CURRENT, switch.CURRENT, os.path.dirname(selftest.BOT))
+        self.same(setup.PREFIX, switch.PREFIX, "claudebot-")
+        self.same(wall.TABLE, selftest.TABLE)
+        self.same(selftest.UNITS, ("claudebot", *("claudebot-" + n for n in ("kb", "claude"))))
+        self.same(switch.UNIT_NAMES, ("claudebot-firewall.service", "claudebot-kb.service",
+                                      "claudebot-claude.service"))
+
+    def test_users_images_and_networks(self):
+        box, switch, selftest = self.box, self.switch, self.selftest
+        self.same((box.CLAUDE_UID, box.CLAUDE_GID), (selftest.CLAUDE_UID, selftest.CLAUDE_GID),
+                  (switch.CLAUDE_INSIDE, switch.CLAUDE_INSIDE))
+        self.same(box.CAPABILITIES, selftest.CAPABILITIES)
+        self.same(set(selftest.CAP_NUMBERS), set(box.CAPABILITIES))
+        self.same({image for image, _ in switch.IMAGES},
+                  {"%s:%s" % (name, box.IMAGE_VERSION) for name in box.IMAGES.values()})
+        self.same(self.wall.BRIDGES, self.setup.BRIDGES, tuple(bridge for bridge, _ in box.NETWORKS.values()))
+        self.same(self.setup.SUBNETS, tuple(subnet for _, subnet in box.NETWORKS.values()))
+        files = {}
+        for image, which in switch.IMAGES:
+            with open(os.path.join(ROOT, "docker", which, "Dockerfile"), encoding="utf-8") as f:
+                files[which] = f.read()
+            self.assertIn("LABEL claudebot.image=%s\n" % box.IMAGE_VERSION, files[which])
+            self.same(image, "claudebot-%s:%s" % (which, box.IMAGE_VERSION))
+        self.same(*(re.search(r"^FROM (\S+)$", text, re.M)[1] for text in files.values()))
+        for part in ("groupadd --gid %d claudebot" % box.CLAUDE_GID,
+                     "useradd --uid %d --gid %d " % (box.CLAUDE_UID, box.CLAUDE_GID),
+                     "\nUSER %d:%d\n" % (box.CLAUDE_UID, box.CLAUDE_GID), "\nWORKDIR /home/claudebot\n"):
+            self.assertIn(part, files["work"])
+
+    def test_limits_and_mounts(self):
+        facts = {"zone": None, "present": set(), "uid": 1, "gid": 1, "kb_uid": 2, "kb_gid": 2, "config": [],
+                 "image_id": "", "network_id": ""}
+        for name in ("claude", "kb"):
+            words = self.box.arguments(name, facts)
+            after = lambda option: words[words.index(option) + 1]
+            want = self.selftest.wishes(name, None, [], [], [])["limits"]
+            memory = str(int(after("--memory").rstrip("m")) * 2**20)
+            self.same(want, [memory, "0", after("--pids-limit"),
+                             "%d 100000" % (float(after("--cpus")) * 100000)])
+        mounted = " ".join(self.box.arguments("claude", facts) + self.box.arguments("kb", facts))
+        for path in (self.switch.NEW_HOME, self.switch.NEW_KB):
+            self.assertIn("src=%s," % path, mounted)
+        made = re.findall(r"^d (\S+) ", self.switch.TMPFILES_TEXT, re.M)
+        for path in made[1:]:
+            self.assertIn("src=%s," % path, mounted)
+        self.assertIn("CLAUDEBOT_RUN=%s " % made[0], self.switch.DROPIN_TEXT)
+
+
 class ArgumentTest(unittest.TestCase):
     def test_exact_arguments(self):
         for name, expected in EXPECTED.items():
@@ -194,6 +276,20 @@ class ArgumentTest(unittest.TestCase):
         self.assertEqual(split(cc.arguments("claude", FACTS))[1], first)
         other = dict(FACTS, zone="Etc/UTC")
         self.assertNotEqual(split(cc.arguments("claude", other))[1], first)
+
+    def test_digest_follows_image_and_network(self):
+        for name in cc.NAMES:
+            words, first = split(cc.arguments(name, FACTS))
+            digests = {first}
+            for key in ("image_id", "network_id"):
+                other, label = split(cc.arguments(name, dict(FACTS, **{key: "sha256:new"})))
+                self.assertEqual(other, words)
+                digests.add(label)
+            self.assertEqual(len(digests), 3, name)
+
+    def test_args_command_asks_docker_for_no_id(self):
+        facts = cc.Container("claude", root="/nonexistent").facts()
+        self.assertEqual((facts["image_id"], facts["network_id"]), ("", ""))
 
     def test_optional_paths_may_be_absent(self):
         facts = dict(FACTS, present=set())
@@ -251,6 +347,7 @@ class PureTest(unittest.TestCase):
     def test_reserved_names(self):
         names = [*cc.RESERVED, "DOCKER_HOST", "LD_PRELOAD", "PYTHONPATH"]
         self.assertEqual(cc.config_env("".join("%s=1\n" % n for n in names) + "OK=1\n"), {"OK": "1"})
+        self.assertLessEqual({"CLAUDEBOT_RUN", "CLAUDEBOT_CLAUDE_UID"}, set(cc.RESERVED))
 
     def test_remap_base(self):
         self.assertEqual(cc.remap_base("a:100000:65536\ndockremap:231072:65536\ndockremap:400000:65536\n"), 231072)
@@ -298,8 +395,25 @@ class PureTest(unittest.TestCase):
         for argv in ([], ["args"], ["args", "x"], ["start", "bot"], ["run", "bot", "x"]):
             with mock.patch("sys.stderr"):
                 self.assertEqual(cc.main(argv), 2)
+        with mock.patch("sys.stderr"):
+            self.assertEqual(cc.main(["shell", "claude"]), 2)
         with mock.patch("sys.stderr"), mock.patch.object(cc.os, "geteuid", lambda: 1000):
             self.assertEqual(cc.main(["run", "kb"]), 1)
+
+
+class ShellTest(unittest.TestCase):
+    def test_arguments(self):
+        with mock.patch.object(cc.os, "geteuid", lambda: 0), mock.patch.object(cc.os, "execve") as execve:
+            self.assertEqual(cc.main(["shell"]), 0)
+        execve.assert_called_once_with("/usr/bin/docker", [
+            "/usr/bin/docker", "--host", "unix:///run/docker.sock", "exec", "--interactive", "--tty",
+            "--user", "1001:1001", "--workdir", "/home/claudebot", "claudebot-claude", "/bin/bash"], cc.CLEAN_ENV)
+
+    def test_needs_root(self):
+        with mock.patch.object(cc.os, "geteuid", lambda: 1000), mock.patch.object(cc.os, "execve") as execve:
+            with mock.patch("sys.stderr"):
+                self.assertEqual(cc.main(["shell"]), 1)
+        execve.assert_not_called()
 
 
 class RunTest(unittest.TestCase):
@@ -419,10 +533,14 @@ class RunTest(unittest.TestCase):
         self.refused("claude", "cannot run in a container")
 
     def test_todays_programs_are_refused(self):
-        for name, program in (("bot", "bot.py"), ("kb", "kb.py")):
+        for program in ("bot.py", "box.py", "kb.py"):
             shutil.copy(os.path.join(ROOT, "bot", program),
                         os.path.join(self.root, "opt/claudebot/current", program))
-            self.refused(name, "cannot run in a container")
+        self.refused("bot", "cannot run in a container")
+        self.fake("exit")
+        for name in ("claude", "kb"):
+            self.assertEqual(self.run_it(name), 1, name)
+        self.assertEqual(len(self.started()), 2)
 
     def test_firewall(self):
         self.fake("firewall", "#!/bin/sh\nexit 1\n")
@@ -437,6 +555,28 @@ class RunTest(unittest.TestCase):
         self.refused("kb", "missing")
         os.symlink(self.tmp, path)
         self.refused("kb", "not a folder")
+
+    def test_only_the_own_data_folders(self):
+        folders = {"kb": "claudebot-kb", "claude": "claudebot-home", "bot": "claudebot"}
+        self.fake("exit")
+        for name, own in folders.items():
+            for other in folders.values():
+                path = os.path.join(self.root, "var/lib", other)
+                inode = os.lstat(path).st_ino
+                uid = self.owners.pop(inode)
+                if self.lines("calls"):
+                    os.unlink(os.path.join(self.tmp, "calls"))
+                if name == "bot" or other == own:
+                    self.refused(name, "wrong owner: /var/lib/%s$" % other)
+                else:
+                    self.assertEqual(self.run_it(name), 1, (name, other))
+                self.owners[inode] = uid
+
+    def test_no_network_id(self):
+        self.fake("nonetworkid")
+        with self.assertRaisesRegex(cc.Refused, "id of the network"):
+            self.run_it("claude")
+        self.assertEqual(self.started(), [])
 
     def test_token_missing(self):
         os.unlink(os.path.join(self.root, "etc/claudebot/token"))
@@ -567,6 +707,21 @@ class RunTest(unittest.TestCase):
         self.run_it("claude")
         self.assertEqual(self.calls("rm"), [["rm", "--force", "claudebot-claude"]])
         self.assertEqual(self.calls("run")[0][1:], words)
+
+    def test_rebuilt_image_or_network_makes_claude_new(self):
+        self.fake("exit")
+        self.run_it("claude")
+        words = self.calls("run")[0][1:]
+        label = split(words)[1].partition("=")[2]
+        self.fake("container", json.dumps([{"Config": {"Labels": {"claudebot.args": label}}}]))
+        for changed in ("image_id", "network_id"):
+            self.fake(changed, "sha256:rebuilt")
+            os.unlink(os.path.join(self.tmp, "calls"))
+            self.run_it("claude")
+            self.assertEqual(self.calls("start"), [], changed)
+            self.assertEqual(self.calls("rm"), [["rm", "--force", "claudebot-claude"]], changed)
+            self.assertEqual(split(self.calls("run")[0][1:])[0], split(words)[0])
+            os.unlink(os.path.join(self.tmp, changed))
 
     def test_existing_network(self):
         self.fake("exit")

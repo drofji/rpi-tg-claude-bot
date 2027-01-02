@@ -1,0 +1,13 @@
+[Unit]
+Description=Finishes or undoes an interrupted switch of the bot to containers
+Wants=network-online.target
+After=docker.service network-online.target
+ConditionPathExists=/var/lib/claudebot-docker/journal.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/claudebot-docker recover
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

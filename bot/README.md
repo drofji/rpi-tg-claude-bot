@@ -122,6 +122,9 @@ on anywhere and `kb.py` is beside `bot.py`, `kb_watch()` runs
 `kb.py --serve --dir $STATE_DIRECTORY/kb` as a child with only `PATH`, `LANG`,
 `HOME` and `TZ`. It ends when its stdin closes. A crashed service starts again
 after 1, 5, 30, then 300 s (from the start again after 10 minutes of life).
+With `CLAUDEBOT_RUN` the bot starts and stops nothing: the service runs in its
+own container, which systemd looks after; the sockets are `admin/admin.sock` and
+`kb/run.sock` below that folder.
 
 `kb_call()` sends one request to `admin.sock` and never raises; it is never
 called under `lock`. A run of a
@@ -258,6 +261,27 @@ time, `files` (`BoxFiles`) reads and writes files. Never call `start()`, `end()`
   (`main()` waits up to 5 s for it). Without a working `box.py` the menu still
   works, starting a program fails with an error, and a new release is rolled
   back by the updater.
+
+### In containers (`CLAUDEBOT_RUN`)
+
+`box.py` and `kb.py` then run in containers of their own and the bot starts
+neither. `bot.sock` and `box.sock` are in `$CLAUDEBOT_RUN/bot` (mode 0660);
+the bot listens on `box.sock` and accepts only a `box.py` running as the user
+`CLAUDEBOT_CLAUDE_UID`. A lost one is awaited again after 0.2, 1, 2 or 5 s.
+Claude gets no `ROADMAP_APPROVALS`: `--roadmap show` asks the bot. What comes
+from the container is limited: 64 MiB of output of a program, 64 MiB for one
+line, 32 calls on `bot.sock` at once.
+
+When a container is missing or restarting:
+
+- Starting a program and file requests wait up to `BOX_WAIT`, then fail.
+- Chats that were working end as lost and offer `Continue`.
+- Knowledge tools ask Claude to try again; runs are registered again once the
+  service is back.
+- Menu, settings and updates keep working. At the start the bot reports
+  `polling` only once `box.py` has called.
+- After `BOX_TELL` without `box.py` the user is told once for each outage, with
+  the command that shows the log of the container.
 
 ## Behaviour
 
@@ -626,6 +650,11 @@ Optional:
 - `CLAUDE_BIN` (default `claude`), `TELEGRAM_API`
 - `BOX_WAIT` (default 20 s): how long a start or a file request waits for
   `box.py`
+- `CLAUDEBOT_RUN` (e.g. `/run/claudebot`) and `CLAUDEBOT_CLAUDE_UID` (e.g.
+  `1234`): set by the installer when `box.py` and `kb.py` run in containers; see
+  Programs and files
+- `BOX_TELL` (default 180 s): with `CLAUDEBOT_RUN`, so long without `box.py`
+  before the user is told
 - `ROUTE_MODEL` (`haiku`, `sonnet` or `off`, default `haiku`): default of the
   setting "Choosing the chat"
 - `TASK_EVERY` (default 60 s), `PUSH_POLL` (default 300 s): looks at open task
@@ -660,5 +689,6 @@ Claude and other child processes do not get `ALLOWED_USER`,
 `COMMIT_CHECK`, `MAX_PARALLEL`, `TASK_EVERY`, `PUSH_POLL`, `TERMBOT_SOCKET`, `TERMBOT_POLL`,
 `ROUTE_MODEL`, `PILOT_EVERY`, `PILOT_NIGHT`, `TAP_GUARD`, `MENU_GRACE`,
 `TOUCH_GRACE`, `COMMIT_DELAY`, `GO_EVERY`, `HANG_FACTOR`, `WATCH_TICK`, `LOCK_WAIT`,
-`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR`, `BOX_WAIT`, `PASS_GRACE` or
+`AUDIT_EVERY`, `KB_TICK`, `KB_FACTOR`, `BOX_WAIT`, `BOX_TELL`, `PASS_GRACE`,
+`CLAUDEBOT_RUN`, `CLAUDEBOT_CLAUDE_UID` or
 `REFRESH_*`.

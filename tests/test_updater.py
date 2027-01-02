@@ -64,7 +64,7 @@ class Service:
         return subprocess.CompletedProcess(args, 0, out, "")
 
 
-class UpdaterTest(unittest.TestCase):
+class UpdaterCase(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -126,6 +126,8 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(self.updater.status()["candidate"], new)
         return new
 
+
+class UpdaterTest(UpdaterCase):
     def test_bootstrap_and_install(self):
         first = self.installed_first()
         self.assertEqual(self.updater.installed(), first)
@@ -448,6 +450,90 @@ class UpdaterTest(unittest.TestCase):
         with mock.patch.dict(os.environ, GIT_DIR="/nonexistent", GIT_CONFIG_PARAMETERS="'a.b=c'"):
             self.updater.bootstrap(first)
         self.assertEqual(self.updater.installed(), first)
+
+
+class ContainerTest(UpdaterCase):
+    """The drop-in of "install.sh docker": only releases that run in containers."""
+
+    def switch_on(self):
+        folder = self.dir("units", up.NAME + ".service.d")
+        with open(os.path.join(folder, "container.conf"), "w") as f:
+            f.write("[Service]\n")
+
+    def able(self, **changes):
+        files = {"bot/" + name: "CONTAINER = 1\n" for name in up.OPTIONAL}
+        files.update({"bot/%s.py" % name: text for name, text in changes.items()})
+        return files
+
+    def refused(self, files):
+        self.commit("1.1.0", files=files)
+        self.assertEqual(self.check(), {"error": "this version cannot run in containers"})
+        status = self.updater.status()
+        self.assertEqual(status["error"], "this version cannot run in containers")
+        self.assertNotIn("candidate", status)
+
+    def test_commit_without_the_line_is_refused(self):
+        self.updater.bootstrap(self.commit(files=self.able()))
+        self.switch_on()
+        self.refused(self.able(box="X = 1\n"))
+        self.refused(self.able(box="# CONTAINER = 1\nCONTAINER = 10\n"))
+
+    def test_missing_optional_file_is_refused(self):
+        self.updater.bootstrap(self.commit(files=self.able()))
+        self.switch_on()
+        self.git("rm", "-q", "bot/kb.py")
+        self.git("commit", "-q", "-m", "without")
+        self.assertEqual(self.check(), {"error": "this version cannot run in containers"})
+
+    def test_commit_with_the_line_is_installed(self):
+        self.updater.bootstrap(self.commit(files=self.able()))
+        self.switch_on()
+        new = self.candidate(files=self.able())
+        self.assertEqual(self.updater.run_install(new), "ok")
+        self.assertEqual(self.updater.installed(), new)
+        self.updater.rollback()
+        self.assertEqual(self.updater.status()["failed"], new)
+
+    def test_candidate_from_before_the_switch_is_refused(self):
+        first = self.installed_first()
+        new = self.candidate()
+        self.switch_on()
+        with self.assertRaisesRegex(up.Refused, "cannot run in containers"):
+            self.updater.run_install(new)
+        with self.assertRaisesRegex(up.Refused, "cannot run in containers"):
+            self.updater.bootstrap(new)
+        self.assertEqual(self.updater.installed(), first)
+
+    def test_rollback_is_refused(self):
+        self.installed_first()
+        new = self.candidate(files=self.able())
+        self.assertEqual(self.updater.run_install(new), "ok")
+        self.switch_on()
+        with self.assertRaisesRegex(up.Refused, "previous version cannot run in containers; first: install.sh nodocker"):
+            self.updater.rollback()
+        self.assertEqual(self.updater.installed(), new)
+
+    def old_unit(self):
+        os.makedirs(self.updater.backup, exist_ok=True)
+        with open(os.path.join(self.updater.backup, up.NAME + ".service"), "w") as f:
+            f.write("old unit")
+
+    def test_legacy_is_refused(self):
+        self.old_unit()
+        self.updater.bootstrap(self.commit(files=self.able()))
+        self.switch_on()
+        with self.assertRaisesRegex(up.Refused, "containers are on; first: install.sh nodocker"):
+            self.updater.legacy()
+        self.assertFalse(os.path.exists(os.path.join(self.units, up.NAME + ".service")))
+
+    def test_failed_first_activation_keeps_the_unit(self):
+        self.old_unit()
+        first = self.commit(files=self.able())
+        self.updater.bootstrap(first)
+        self.switch_on()
+        self.service.bad = {first}
+        self.assertEqual(self.updater.activate(), "failed")
+        self.assertFalse(os.path.exists(os.path.join(self.units, up.NAME + ".service")))
 
 
 class ClientTest(unittest.TestCase):

@@ -8,12 +8,18 @@ python3 -m unittest discover -s tests
 
 - `test_updater.py`: the root updater with a local Git repository; paths, `systemctl`
   and the clock are passed to the constructor. Also the client side in `bot/updates.py`.
-- `test_setup.py` (`system/claudebot-setup` and the new words of `install.sh`),
+- `test_setup.py` (`system/claudebot-setup` and the words of `install.sh`, which
+  also runs as a whole with every program replaced),
   `test_firewall.py` (`system/claudebot-firewall`; the real load only where an own
   network namespace is allowed) and `test_container.py`
   (`system/claudebot-container` with a fake Docker, the units' constants and the
-  Dockerfiles). Real Docker is not covered, and the container parts are not
-  installed or used yet.
+  Dockerfiles). Real Docker is not covered.
+- `test_docker.py`: `system/claudebot-docker` on the fake computer of
+  `fake_machine.py`, with failures and power cuts at every step.
+- `test_selftest.py`: `system/claudebot-selftest` with fake commands; the part that
+  runs inside a container is only compiled.
+- `test_outside.py`: a running bot with `box.py` and `kb.py` started outside of
+  it, as with containers.
 - `test_box.py`: `bot/box.py` on its own: processes and families, the protocol
   with the real program, ending, command line.
 - `BoxClientTests` (in process, the bot's side of `box.py`), `BoxLossTests` and

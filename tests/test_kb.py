@@ -917,6 +917,82 @@ class LifeTests(Served):
         self.assertLess(time.monotonic() - start, 2)
 
 
+class SocketFolderTests(unittest.TestCase):
+    """--admin-dir and --tools-dir: the sockets in folders of their own."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.folder, self.admin_dir, self.tools_dir = (os.path.join(temporary.name, n) for n in ("kb", "a", "t"))
+        for path in (self.admin_dir, self.tools_dir):
+            os.mkdir(path)
+            os.chmod(path, 0o750)
+        self.admin = os.path.join(self.admin_dir, "admin.sock")
+        self.tools = os.path.join(self.tools_dir, "run.sock")
+
+    def arguments(self, *more):
+        return [sys.executable, "-I", SCRIPT, "--serve", "--dir", self.folder, *more]
+
+    def start(self, *more):
+        child = subprocess.Popen(self.arguments(*more), stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(child.communicate, timeout=10)
+        return child
+
+    def split(self):
+        return self.start("--admin-dir", self.admin_dir, "--tools-dir", self.tools_dir)
+
+    def wait_for(self, path):
+        for _ in range(500):
+            try:
+                return kb.ask_line(path, {"op": "ping"})
+            except OSError:
+                time.sleep(0.02)
+        self.fail("the service did not start")
+
+    @staticmethod
+    def mode(path):
+        return os.stat(path).st_mode & 0o7777
+
+    def test_sockets_in_their_folders(self):
+        for _ in range(2):    # the second time over the stale sockets
+            child = self.split()
+            self.assertTrue(self.wait_for(self.admin)["ok"])
+            self.assertFalse(self.wait_for(self.tools)["ok"])
+            self.assertEqual((self.mode(self.admin), self.mode(self.tools)), (0o660, 0o660))
+            self.assertEqual((self.mode(self.admin_dir), self.mode(self.tools_dir)), (0o750, 0o750))
+            self.assertEqual((os.listdir(self.admin_dir), os.listdir(self.tools_dir)), (["admin.sock"], ["run.sock"]))
+            self.assertFalse([n for n in os.listdir(self.folder) if n.endswith(".sock")])
+            self.assertTrue(os.path.exists(os.path.join(self.folder, "know.db")))
+            child.communicate(timeout=10)
+            self.assertEqual(child.returncode, 0)
+
+    def test_without_the_options_as_before(self):
+        self.start()
+        admin, tools = (os.path.join(self.folder, n) for n in ("admin.sock", "run.sock"))
+        self.assertTrue(self.wait_for(admin)["ok"])
+        self.wait_for(tools)
+        self.assertEqual((self.mode(admin), self.mode(tools)), (0o600, 0o600))
+        self.assertEqual(os.listdir(self.admin_dir) + os.listdir(self.tools_dir), [])
+
+    def test_one_option_alone(self):
+        for more in (["--admin-dir", self.admin_dir], ["--tools-dir", self.tools_dir],
+                     ["--tools-dir", self.tools_dir, "--admin-dir"]):
+            done = subprocess.run(self.arguments(*more), input=b"", capture_output=True, timeout=20)
+            self.assertEqual(done.returncode, 2, more)
+            self.assertIn(b"usage:", done.stderr)
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_missing_folder_is_not_made(self):
+        os.rmdir(self.tools_dir)
+        done = subprocess.run(self.arguments("--admin-dir", self.admin_dir, "--tools-dir", self.tools_dir),
+                              input=b"", capture_output=True, timeout=20)
+        self.assertEqual(done.returncode, 1)
+        self.assertFalse(os.path.exists(self.tools_dir))
+
+    def test_has_the_container_line(self):
+        self.assertRegex(Path(SCRIPT).read_text(), re.compile("^CONTAINER = 1$", re.M))
+
+
 class ShimTests(Served):
     def shim(self, *lines, path=None, key="one"):
         env = dict(os.environ, KB_SOCKET=path or self.run_socket, KB_KEY=key)

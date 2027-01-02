@@ -1,13 +1,19 @@
 # Container images
 
-**Not used yet.** Nothing builds or installs these images; the bot still runs
-directly on the computer.
+Used only with containers: `sudo sh /root/claude/install.sh docker` builds them
+(see the [main README](../README.md#containers-optional)). Without that the bot
+runs directly on the computer.
 
 - `base/`: for the bot and the knowledge service (`claudebot-base:1`):
   ca-certificates, python3, tzdata; user `nobody` unless the start says otherwise.
 - `work/`: for Claude (`claudebot-work:1`): build tools, git, Node, Python, ffmpeg,
   ripgrep and more; user `claudebot` (1001) with `sudo` without password inside the
   container. Claude Code is not in the image, it lives in the home folder.
+
+`system/claudebot-container` keeps Claude's container and makes it anew when its
+arguments, its image or its network changed; what was installed in it with apt is
+then gone. As root, `claudebot-container shell` opens a shell in the running
+container as user `claudebot`, to log in to Claude or to repair something.
 
 Requirements: Docker 26 or newer, about 3 GB of free space. There is nothing to
 configure.

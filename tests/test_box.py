@@ -871,6 +871,96 @@ class EndTests(unittest.TestCase):
         self.check(lambda peer: peer.child.send_signal(signal.SIGTERM))
 
 
+INNER = """import importlib.util, sys
+spec = importlib.util.spec_from_file_location("box", sys.argv[1])
+box = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(box)
+box.DIAL, box.LATER, box.LATER_FIRST, box.LATER_EVERY = 0.1, sys.argv[3], 0.05, 0.1
+sys.exit(box.main(sys.argv[2]))
+"""
+
+
+class ContainerTests(unittest.TestCase):
+    """box.py with CLAUDEBOT_CONTAINER=1."""
+
+    def setUp(self):
+        self.folder = temporary(self)
+        self.path = str(self.folder / "box.sock")
+        self.calls = self.folder / "calls"
+        self.later = self.folder / "git-later"
+
+    def script(self, code=0):
+        self.later.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.calls}'\necho noise\nexit {code}\n")
+        self.later.chmod(0o755)
+
+    def start(self, inside=True):
+        env = dict(os.environ, CLAUDEBOT_CONTAINER="1" if inside else "")
+        child = subprocess.Popen([sys.executable, "-I", "-c", INNER, str(BOX_FILE), self.path, str(self.later)],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.addCleanup(child.communicate)
+        self.addCleanup(child.kill)
+        return child
+
+    def door(self):
+        door = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.addCleanup(door.close)
+        door.bind(self.path)
+        door.listen(1)
+        door.settimeout(20)
+        return door
+
+    def wait_calls(self, count):
+        for _ in range(1000):
+            if self.calls.exists() and len(self.calls.read_text().splitlines()) >= count:
+                return self.calls.read_text().splitlines()
+            time.sleep(0.02)
+        self.fail("git-later was not called")
+
+    def test_dials_without_end_and_connects(self):
+        child = self.start()
+        time.sleep(1.2)    # long after DIAL
+        self.assertIsNone(child.poll())
+        link = self.door().accept()[0]
+        with link:
+            link.settimeout(20)
+            self.assertEqual(json.loads(link.recv(1000)), {"op": "hello", "version": 2})
+        self.assertEqual(child.wait(15), 0)
+
+    def test_sigterm_while_dialling(self):
+        self.script()
+        child = self.start()
+        self.wait_calls(1)    # the handler is set before this thread starts
+        child.send_signal(signal.SIGTERM)
+        self.assertEqual(child.wait(10), 0)
+
+    def test_git_later_again_and_again_even_if_it_fails(self):
+        self.script(1)
+        child = self.start()
+        self.assertEqual(self.wait_calls(3)[:3], ["run"] * 3)
+        child.send_signal(signal.SIGTERM)
+        out, err = child.communicate(timeout=10)
+        self.assertEqual((child.returncode, out, err), (0, b"", b""))
+
+    def test_git_later_that_cannot_start_is_only_logged(self):
+        self.later.write_text("#!/nowhere\n")
+        self.later.chmod(0o755)
+        child = self.start()
+        self.assertEqual(child.stderr.readline(), b"box: git-later: FileNotFoundError\n")
+        self.assertEqual(child.stderr.readline(), b"box: git-later: FileNotFoundError\n")
+        self.assertIsNone(child.poll())
+
+    def test_without_the_variable(self):
+        self.script()
+        child = self.start(inside=False)
+        self.assertEqual(child.wait(10), 1)
+        door = self.door()
+        child = self.start(inside=False)
+        with door.accept()[0]:
+            time.sleep(0.5)
+            self.assertFalse(self.calls.exists())
+        self.assertEqual(child.wait(15), 0)
+
+
 class CommandTests(unittest.TestCase):
     def test_no_listener_gives_up(self):
         path = str(temporary(self) / "box.sock")
@@ -882,11 +972,11 @@ class CommandTests(unittest.TestCase):
             done = subprocess.run([sys.executable, "-I", str(BOX_FILE), *args], capture_output=True, timeout=20)
             self.assertEqual((done.returncode, done.stderr), (2, b"usage: box.py SOCKET\n"))
 
-    def test_no_container_line(self):
-        """claudebot-container must refuse it until it can run in a container."""
+    def test_has_the_container_line(self):
+        """claudebot-container starts only programs with it."""
         script = (ROOT / "system" / "claudebot-container").read_text()
         pattern = re.search(r're\.search\(r"([^"]*CONTAINER[^"]*)", [^\n]*re\.M\)', script)[1]
-        self.assertIsNone(re.search(pattern, BOX_FILE.read_text(), re.M))
+        self.assertIsNotNone(re.search(pattern, BOX_FILE.read_text(), re.M))
 
 
 if __name__ == "__main__":
